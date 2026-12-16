@@ -1198,6 +1198,13 @@ pub(crate) fn launching(app: AppState, state: ReviewState) -> bool {
 }
 
 pub(crate) fn progress_label(summary: &ReviewGroupSummary) -> String {
+    use perch_core::ReviewGroupStatus;
+    match summary.group.status {
+        ReviewGroupStatus::Preparing => return "Preparing review…".into(),
+        ReviewGroupStatus::Reconciling => return "Reconciling findings…".into(),
+        ReviewGroupStatus::Stopping => return "Stopping review…".into(),
+        _ => {}
+    }
     let total = summary.attempts.len();
     let complete = summary
         .attempts

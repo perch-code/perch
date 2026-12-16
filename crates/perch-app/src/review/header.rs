@@ -1,22 +1,10 @@
-//! The bar above the item view.
-//!
-//! The bar is the window's title bar. It holds what is open, the switch
-//! between Conversation and Code, and the things a reader reaches for from
-//! anywhere in an item, as Codex's bar has them: its details, which are
-//! its page on GitHub, where it stands in the inbox, its branches, its
-//! worktree, what GitHub says about it and every item's agents, each with
-//! what can be done about it; Merge on a pull request the reader may
-//! merge; Review on anything with files; and closing the item.
-//! The item's state and number, its checks and who opened it are
-//! `review::summary`, one line under Conversation's title.
+//! The item title opens its details on either tab. The right drawer belongs to Code.
 
 use std::rc::Rc;
 
-use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
-use floem::text::TextOverflowChanged;
-use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
+use floem::views::{dyn_container, Container, Decorators, Empty, Label, ScrollExt, Stack};
 
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
@@ -27,7 +15,7 @@ use crate::review::summary::subject_state;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::items::web_url;
-use crate::ui::titlebar::{part_of_bar, title_bar};
+use crate::ui::titlebar::title_bar;
 use crate::ui::widgets::{
     icon_button, shortcut_overhang, shortcut_width, sidebar_glyph, without_shortcuts, ShortcutHint,
 };
@@ -54,7 +42,7 @@ pub fn header(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
                 let tab_space = if available >= tabs { tabs } else { 0.0 };
                 s.apply_if(available - tab_space < arrows + lane, without_shortcuts)
             }),
-            crate::review::switch::switch(state).style(move |s| {
+            crate::review::switch::switch(app, state).style(move |s| {
                 s.apply_if(spare() < key_widths.get().0, |s| {
                     s.class(ShortcutHint, |s| s.hide())
                 })
@@ -65,7 +53,17 @@ pub fn header(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
     )
     // Floem bounds z-index to sibling stacking contexts. Review and the
     // Agents dropdown open from this bar, so the bar sits above the item.
-    .style(|s| bar_style(s).z_index(2))
+    .style(move |s| {
+        bar_style(s)
+            .z_index(2)
+            .apply_if(compact(app), |s| s.gap(4.0))
+    })
+}
+
+/// At minimum width leave room for the native reference and both actions
+/// even with a merge method picker and the history arrows visible.
+fn compact(app: AppState) -> bool {
+    app.window_width.get() - app.sidebar_shown_width() < theme::MAIN_MIN_WIDTH + 120.0
 }
 
 pub(crate) fn bar_style(s: floem::style::Style) -> floem::style::Style {
@@ -101,55 +99,146 @@ fn side(s: floem::style::Style) -> floem::style::Style {
 fn leading(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     Stack::horizontal((
         crate::ui::sidebar::pane_lights_lane(app),
-        crate::ui::history::buttons(app, state, backend),
-        state_glyph(state),
-        item_title(state),
+        crate::ui::history::buttons(app, state, backend.clone()),
+        item_title(app, state, backend),
     ))
-    .style(|s| {
+    .style(move |s| {
         side(s)
             .flex_grow(1.0_f32)
             .flex_basis(0.0)
             .min_width(0.0)
-            .gap(8.0)
+            .gap(if compact(app) { 4.0 } else { 8.0 })
     })
 }
 
-/// The title, cut short with an ellipsis when the bar has no room for all
-/// of it. Hovering shows the pull request's or issue's number with the full
-/// title, or the full title of a local branch when it is cut short. It takes
-/// the pointer only when the tip has something to add, and a press on it
-/// still drags the window.
-///
-/// The tip, not just the label, takes the pointer then. floem passes over
-/// a view whose `pointer_events` is none, in capture as well as at the
-/// target, and the setting is inherited: the tip sits in a side of the bar
-/// that lets the pointer through, so it never heard the pointer rest and
-/// never opened. The label inherits the tip's setting.
-fn item_title(state: ReviewState) -> impl IntoView {
-    let cut_short = RwSignal::new(false);
-    let label = Label::derived(move || title(state))
-        .debug_name("item title")
-        .on_event(
-            TextOverflowChanged::listener(),
-            move |_, change: &TextOverflowChanged| {
-                cut_short.set(change.is_overflowing);
-                EventPropagation::Continue
-            },
-        )
+pub(crate) fn close_details(state: ReviewState, restore_focus: bool) {
+    if !state.details_open.get_untracked() {
+        return;
+    }
+    state.details_open.set(false);
+    if restore_focus {
+        if let Some(id) = state.details_opener.get_untracked() {
+            id.request_focus();
+        }
+    }
+    state.details_opener.set(None);
+}
+
+/// The repository gives way before the number. A local worktree keeps its
+/// own title. The full title stays in the tooltip.
+fn item_title(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+    let name = Label::derived(move || {
+        if subject_reference(state).is_some() {
+            state
+                .item
+                .with(|item| {
+                    item.as_ref()
+                        .map(|i| i.subject_repo().display_name().to_owned())
+                })
+                .unwrap_or_default()
+        } else {
+            title(state)
+        }
+    })
+    .debug_name("item title")
+    .style(move |s| {
+        s.font_size(theme::TEXT_META)
+            .font_weight(theme::weight_emphasis())
+            .color(theme::fg())
+            .text_ellipsis()
+            .min_width(0.0)
+            .selectable(false)
+            .apply_if(
+                compact(app) && state.has_files() && subject_reference(state).is_some(),
+                |s| s.hide(),
+            )
+    });
+    let reference = Label::derived(move || subject_reference(state).unwrap_or_default())
+        .debug_name("item reference")
         .style(move |s| {
             s.font_size(theme::TEXT_META)
-                .color(theme::fg())
-                .text_ellipsis()
-                .min_width(0.0)
+                .color(theme::fg_muted())
+                .flex_shrink(0.0_f32)
+                .selectable(false)
+                .apply_if(subject_reference(state).is_none(), |s| s.hide())
         });
-    tip_with(part_of_bar(label), move || title_tip(state))
-        .debug_name("title tip")
+    let button = Container::new(
+        Stack::horizontal((
+            state_glyph(state),
+            name,
+            reference,
+            sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle)
+                .style(|s| s.size(10.0, 10.0).flex_shrink(0.0_f32)),
+        ))
         .style(move |s| {
-            s.min_width(0.0)
-                .apply_if(cut_short.get() || subject_reference(state).is_some(), |s| {
-                    s.pointer_events_auto()
+            s.items_center()
+                .gap(if compact(app) { 3.0 } else { 5.0 })
+                .min_width(0.0)
+                .pointer_events_none()
+        }),
+    );
+    let id = button.view_id();
+    let toggle = move || {
+        if state.details_open.get_untracked() {
+            close_details(state, true);
+        } else if state.item.with_untracked(Option::is_some) {
+            crate::ui::agents::dropdown::close(state, false);
+            crate::review::review_menu::close(state, false);
+            crate::ui::usage::close(state, false);
+            crate::ui::feedback::close(state, false);
+            state.details_opener.set(Some(id));
+            state.details_open.set(true);
+        }
+    };
+    let button =
+        crate::ui::widgets::on_press(button.debug_name("details-button"), toggle).style(move |s| {
+            s.height(30.0)
+                .min_width(0.0)
+                .padding_horiz(if compact(app) { 3.0 } else { 6.0 })
+                .items_center()
+                .border_radius(7.0)
+                .hover(|s| s.background(theme::canvas_hover()))
+                .apply_if(state.details_open.get(), |s| {
+                    s.background(theme::badge_bg())
                 })
-        })
+        });
+    let stack = Stack::new((
+        tip_with(button, move || title_tip(state))
+            .debug_name("title tip")
+            .style(|s| s.min_width(0.0)),
+        dyn_container(
+            move || state.details_open.get(),
+            move |open| {
+                if !open {
+                    return Empty::new().into_any();
+                }
+                let contents = crate::review::summary::details(app, state, backend.clone())
+                    .scroll()
+                    .style(move |s| {
+                        s.width_full().max_height(
+                            (app.window_height.get() - theme::REVIEW_HEADER_HEIGHT - 12.0)
+                                .clamp(100.0, 560.0),
+                        )
+                    });
+                Container::new(contents)
+                    .debug_name("details-popover")
+                    .style(|s| crate::ui::menu::panel_surface(s).width(364.0).flex_col())
+                    .into_any()
+            },
+        )
+        .style(|s| s.absolute().inset_top(34.0).inset_left(0.0).z_index(100)),
+    ));
+    let anchor = stack.view_id();
+    floem::reactive::Effect::new(move |_| {
+        if state.details_open.get() {
+            state.details_anchor.set(Some(anchor))
+        }
+    });
+    stack.style(|s| {
+        s.min_width(0.0)
+            .position(floem::style::Position::Relative)
+            .pointer_events_auto()
+    })
 }
 
 /// The pull request's or the issue's title. A worktree of the reader's own
@@ -169,7 +258,7 @@ fn title(state: ReviewState) -> String {
 
 /// The pull request's or the issue's native reference (`#812`, `!812`), or
 /// `None` for a worktree of the reader's own.
-fn subject_reference(state: ReviewState) -> Option<String> {
+pub(crate) fn subject_reference(state: ReviewState) -> Option<String> {
     let (kind, number) = state
         .pull_request
         .with(|p| {
@@ -220,8 +309,7 @@ fn state_glyph(state: ReviewState) -> impl IntoView {
     .style(|s| s.flex_shrink(0.0_f32))
 }
 
-/// What is reached for from anywhere in an item: its details and every
-/// item's agents, Merge, Review, and closing it.
+/// The global agent list, Merge, Review and Close stay on the right.
 /// Bug reports and plan usage are the app's, and sit in the drawer's
 /// footer.
 fn trailing(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
@@ -234,7 +322,7 @@ fn trailing(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Int
     .style(move |s| {
         side(s)
             .flex_shrink(0.0_f32)
-            .gap(8.0)
+            .gap(if compact(app) { 4.0 } else { 8.0 })
             .justify_end()
             .apply_if(state.has_files(), |s| s.flex_grow(1.0_f32).flex_basis(0.0))
     })
@@ -518,7 +606,7 @@ pub(crate) mod tests {
 
     /// Open the bar's details, as a press on their button does.
     pub(crate) fn open_details(harness: &mut HeadlessHarness, state: ReviewState) {
-        state.agents_dropdown_open.set(true);
+        state.details_open.set(true);
         harness.rebuild();
         harness.paint();
     }
@@ -596,7 +684,9 @@ pub(crate) mod tests {
             (arrows.width() - 2.0 * 26.0).abs() < 0.5,
             "the arrows keep their size until the keys take the icons' place"
         );
-        assert_eq!(title.x0, arrows.x1 + 8.0 + 16.0 + 8.0);
+        let trigger = rect(&harness, "details-button");
+        assert_eq!(trigger.x0, arrows.x1 + 8.0);
+        assert!(within(title, trigger) && within(rect(&harness, "item reference"), trigger));
         // The switch is at the bar's centre, with the drawer open and
         // with it shut.
         for open in [true, false] {
@@ -658,97 +748,24 @@ pub(crate) mod tests {
         (harness, app, state)
     }
 
-    /// A title with something to add on hover — a pull request or issue
-    /// number, or a local branch title that is cut short — takes the pointer.
-    /// A local branch title that fits stays the bar's own surface.
     #[test]
-    fn only_a_title_with_a_tip_takes_the_pointer() {
-        let (harness, _, _) = worktree_harness("Short branch");
-        let title = rect(&harness, "item title").center();
-        let hit = harness.element_id_at(title.x, title.y).unwrap();
-        assert_eq!(
-            hit.owning_id(),
-            named(harness.root_id(), "item bar").unwrap(),
-            "a local branch title that fits took the pointer"
-        );
-
-        let (mut harness, _, _) =
-            worktree_harness(&"Add tracing spans to every read path, ".repeat(8));
-        harness.rebuild();
-        harness.paint();
-        let title = rect(&harness, "item title").center();
-        let hit = harness.element_id_at(title.x, title.y).unwrap();
-        assert_eq!(
-            hit.owning_id(),
-            named(harness.root_id(), "item title").unwrap(),
-            "a local branch title cut short let the pointer through"
-        );
-
-        let (harness, _, _) = pull_request_harness();
-        let title = rect(&harness, "item title").center();
-        let hit = harness.element_id_at(title.x, title.y).unwrap();
-        assert_eq!(
-            hit.owning_id(),
-            named(harness.root_id(), "item title").unwrap(),
-            "a pull request title let the pointer through instead of offering its number on hover"
-        );
-
-        let (harness, _, _) = issue_harness();
-        let title = rect(&harness, "item title").center();
-        let hit = harness.element_id_at(title.x, title.y).unwrap();
-        assert_eq!(
-            hit.owning_id(),
-            named(harness.root_id(), "item title").unwrap(),
-            "an issue title let the pointer through instead of offering its number on hover"
-        );
-    }
-
-    /// floem hands a pointer event to no view whose `pointer_events` is
-    /// none, the tip's capture included, so a tip that inherits the bar's
-    /// none never hears the pointer rest. Headless runs fire no timers, so
-    /// the tip's opening cannot be watched; what it hears can.
-    #[test]
-    fn the_tip_hears_the_pointer_for_a_numbered_item_or_cut_short_title() {
-        let (mut harness, _, state) = worktree_harness("Short branch");
-        let tip = named(harness.root_id(), "title tip").unwrap();
-        assert!(
-            tip.pointer_events_none(),
-            "a local branch title that fits took the pointer"
-        );
-
-        // Opening a pull request on that worktree gives the tip a number to show.
-        state.pull_request.set(Some(Arc::new(pull_request(812))));
-        harness.rebuild();
-        harness.paint();
-        let tip = named(harness.root_id(), "title tip").unwrap();
-        assert!(
-            !tip.pointer_events_none(),
-            "the tip stayed deaf after the worktree gained a pull request"
-        );
-
-        let (mut harness, _, _) =
-            worktree_harness(&"Add tracing spans to every read path, ".repeat(8));
-        harness.rebuild();
-        harness.paint();
-        let tip = named(harness.root_id(), "title tip").unwrap();
-        assert!(
-            !tip.pointer_events_none(),
-            "the tip of a title cut short is deaf to the pointer"
-        );
-
-        let (harness, _, _) = pull_request_harness();
-        let tip = named(harness.root_id(), "title tip").unwrap();
-        assert!(
-            !tip.pointer_events_none(),
-            "the tip of a pull request title is deaf to the pointer"
-        );
-
-        let (harness, _, _) = issue_harness();
-        let tip = named(harness.root_id(), "title tip").unwrap();
-        assert!(
-            !tip.pointer_events_none(),
-            "the tip of an issue title is deaf to the pointer"
-        );
+    fn the_item_title_opens_details_for_every_kind_of_item() {
+        fn check((mut harness, _, state): (HeadlessHarness, AppState, ReviewState)) {
+            let title = rect(&harness, "item title").center();
+            harness.click(title.x, title.y);
+            harness.rebuild();
+            harness.paint();
+            assert!(state.details_open.get());
+            assert!(!state.agents_dropdown_open.get());
+            assert!(!named(harness.root_id(), "title tip")
+                .unwrap()
+                .pointer_events_none());
+            assert!(rect(&harness, "details-popover").height() > 0.0);
+        }
+        check(worktree_harness("Short branch"));
+        check(worktree_harness(&"Long branch name ".repeat(20)));
+        check(pull_request_harness());
+        check(issue_harness());
     }
 
     #[test]
@@ -1028,47 +1045,55 @@ pub(crate) mod tests {
         assert!(details.x1 <= close.x0);
     }
 
-    /// The details open from the list in the bar: the item's rows over
-    /// the agents' runs, and a press outside puts them away.
     #[test]
-    fn the_details_open_from_the_bar_over_the_agents() {
+    fn the_details_open_under_their_button_on_both_tabs() {
         let (mut harness, _, state) = pull_request_harness();
-        assert!(named(harness.root_id(), "item details").is_none());
-        let button = rect(&harness, "agents-button").center();
-        harness.click(button.x, button.y);
-        harness.rebuild();
-        harness.paint();
-        assert!(state.agents_dropdown_open.get());
-        let popover = rect(&harness, "agents-dropdown");
-        let details = rect(&harness, "item details");
-        assert!(details.height() > 0.0);
-        assert!(
-            within(details, popover),
-            "the details at {details:?} are not in {popover:?}"
-        );
-        assert_eq!(
-            details.y0,
-            popover.y0 + 1.0,
-            "the details are not on top, under the border"
-        );
-        let branch = rect(&harness, "summary row Branch");
-        let worktree = rect(&harness, "worktree menu");
-        assert!(within(branch, details));
-        assert!(
-            within(worktree, rect(&harness, "summary row Worktree")),
-            "the worktree at {worktree:?} is not on its row"
-        );
-        assert!(
-            worktree.x1 <= details.x1,
-            "{worktree:?} runs past {details:?}"
-        );
+        for tab in [
+            crate::review::model::ItemTab::Conversation,
+            crate::review::model::ItemTab::Code,
+        ] {
+            state.show_tab(tab);
+            harness.rebuild();
+            harness.paint();
+            assert!(named(harness.root_id(), "item details").is_none());
+            let button = rect(&harness, "details-button");
+            harness.click(button.center().x, button.center().y);
+            harness.rebuild();
+            harness.paint();
+            assert!(state.details_open.get());
+            assert!(!state.agents_dropdown_open.get());
+            let popover = rect(&harness, "details-popover");
+            assert!((popover.x0 - button.x0).abs() < 1.0 && popover.y0 >= button.y1);
+            let details = rect(&harness, "item details");
+            assert!(details.height() > 0.0);
+            assert!(
+                within(details, popover),
+                "the details at {details:?} are not in {popover:?}"
+            );
+            assert_eq!(
+                details.y0,
+                popover.y0 + 1.0,
+                "the details are not on top, under the border"
+            );
+            let branch = rect(&harness, "summary row Branch");
+            let worktree = rect(&harness, "worktree menu");
+            assert!(within(branch, details));
+            assert!(
+                within(worktree, rect(&harness, "summary row Worktree")),
+                "the worktree at {worktree:?} is not on its row"
+            );
+            assert!(
+                worktree.x1 <= details.x1,
+                "{worktree:?} runs past {details:?}"
+            );
 
-        let title = rect(&harness, "item title").center();
-        harness.click(title.x, title.y);
-        harness.rebuild();
-        harness.paint();
-        assert!(!state.agents_dropdown_open.get());
-        assert!(named(harness.root_id(), "item details").is_none());
+            let title = rect(&harness, "item title").center();
+            harness.click(title.x, title.y);
+            harness.rebuild();
+            harness.paint();
+            assert!(!state.details_open.get());
+            assert!(named(harness.root_id(), "item details").is_none());
+        }
     }
 
     /// The X closes the item, as Cmd-[ does.

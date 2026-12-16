@@ -990,6 +990,9 @@ fn place(anchor: Anchor, size: Size, window: Size) -> Point {
 struct Level {
     key: u64,
     depth: usize,
+    /// The original menu that opened this panel, unchanged when `search_rows`
+    /// swaps in dynamic results, so parent submenu matching stays stable.
+    source: Rc<Menu>,
     menu: Rc<Menu>,
     anchor: Anchor,
     highlight: RwSignal<Option<usize>>,
@@ -1001,6 +1004,9 @@ struct Level {
     changed: RwSignal<usize>,
     /// What is in the filter box, for a menu with one.
     query: RwSignal<String>,
+    /// The filter input for this panel, if any, so opening and collapsing
+    /// submenus can move keyboard focus between panels.
+    focus: Rc<Cell<Option<ViewId>>>,
 }
 
 /// The menu while it is up.
@@ -1016,6 +1022,9 @@ struct Host {
     /// What had the keyboard before, to have it back.
     restore: Option<ViewId>,
     overlay: Cell<Option<ViewId>>,
+    /// The overlay root, which takes keyboard focus when the active panel
+    /// has no filter box of its own.
+    root: Cell<Option<ViewId>>,
     /// The view that has the keyboard while the menu is up.
     keys: Cell<Option<ViewId>>,
     next_key: Cell<u64>,
@@ -1085,6 +1094,7 @@ fn open(anchor: Anchor, menu: Menu, min_width: f64, keyboard: bool, restore: Opt
             moved: Cell::new(false),
             restore,
             overlay: Cell::new(None),
+            root: Cell::new(None),
             keys: Cell::new(None),
             next_key: Cell::new(0),
             closed: Cell::new(false),
@@ -1171,6 +1181,7 @@ impl Host {
         self.scope.enter(|| Level {
             key,
             depth,
+            source: menu.clone(),
             menu,
             anchor,
             highlight: RwSignal::new(None),
@@ -1178,6 +1189,7 @@ impl Host {
             rows: Rc::new(RefCell::new(rows)),
             changed: RwSignal::new(0),
             query: RwSignal::new(String::new()),
+            focus: Rc::new(Cell::new(None)),
         })
     }
 
@@ -1220,7 +1232,7 @@ impl Host {
         }
         let already = self.levels.with_untracked(|l| {
             l.get(depth + 1)
-                .is_some_and(|child| Rc::ptr_eq(&child.menu, menu))
+                .is_some_and(|child| Rc::ptr_eq(&child.source, menu))
         });
         if !already {
             let row = level.rows.borrow().get(index).copied().flatten();
@@ -1234,6 +1246,9 @@ impl Host {
         if keyboard {
             if let Some(child) = self.levels.with_untracked(|l| l.get(depth + 1).cloned()) {
                 child.highlight.set(child.step(None, 1));
+                if let Some(id) = child.focus.get() {
+                    id.request_focus();
+                }
             }
         }
     }
@@ -1242,6 +1257,13 @@ impl Host {
     fn collapse(&self, depth: usize) {
         if self.levels.with_untracked(|l| l.len() > depth + 1) {
             self.levels.update(|l| l.truncate(depth + 1));
+            let target = self
+                .levels
+                .with_untracked(|l| l.last().and_then(|level| level.focus.get()))
+                .or_else(|| self.root.get());
+            if let Some(id) = target {
+                id.request_focus();
+            }
         }
     }
 
@@ -1309,7 +1331,7 @@ impl Host {
         let depth = level.depth;
         let at = level.highlight.get_untracked();
         let plain = key.modifiers.is_empty();
-        let typing = depth == 0 && level.menu.filter.is_some();
+        let typing = level.menu.filter.is_some();
         let edits = matches!(
             key.code,
             Code::Space
@@ -1321,7 +1343,13 @@ impl Host {
                 | Code::End
         );
         if typing && (key.is_composing || edits) {
-            return EventPropagation::Continue;
+            let collapse_left = depth > 0
+                && plain
+                && key.code == Code::ArrowLeft
+                && level.query.with_untracked(String::is_empty);
+            if !collapse_left {
+                return EventPropagation::Continue;
+            }
         }
         match key.code {
             Code::ArrowDown if plain => level.highlight.set(level.step(at, 1)),
@@ -1409,6 +1437,7 @@ fn host_view(host: Rc<Host>) -> impl View {
         move |level| panel(panel_host.clone(), level),
     );
     let root_id = root.id();
+    host.root.set(Some(root_id));
     // A filter's box, when there is one, has the keyboard instead.
     if host.keys.get().is_none() {
         host.keys.set(Some(root_id));
@@ -1463,7 +1492,6 @@ fn panel(host: Rc<Host>, level: Level) -> impl IntoView {
     let filter = menu
         .filter
         .clone()
-        .filter(|_| level.depth == 0)
         .map(|placeholder| filter_box(&host, &level, placeholder));
     let highlight = level.highlight;
     let dynamic = menu.search_rows.is_some();
@@ -1494,9 +1522,11 @@ fn panel(host: Rc<Host>, level: Level) -> impl IntoView {
                     })
                 });
                 // Event dispatch and the new rows must use the same indices.
-                results_host
-                    .levels
-                    .update(|levels| levels[level.depth] = level.clone());
+                results_host.levels.update(|levels| {
+                    if let Some(slot) = levels.get_mut(level.depth) {
+                        *slot = level.clone();
+                    }
+                });
                 level.highlight.set(highlighted.or_else(|| level.step(None, 1)));
                 let (content, footer) = panel_rows(results_host.clone(), level);
                 Stack::vertical((content, footer)).style(|s| s.flex_col().min_height(0.0))
@@ -1562,7 +1592,7 @@ fn panel(host: Rc<Host>, level: Level) -> impl IntoView {
                     return;
                 };
                 let row = parent.menu.entries.iter().position(|e| match e {
-                    Entry::Submenu { menu, .. } => Rc::ptr_eq(menu, &me.menu),
+                    Entry::Submenu { menu, .. } => Rc::ptr_eq(menu, &me.source),
                     _ => false,
                 });
                 if parent.highlight.get_untracked() != row {
@@ -1732,7 +1762,18 @@ fn filter_box(host: &Host, level: &Level, placeholder: String) -> impl IntoView 
                 .set(SelectionColor, Brush::Solid(theme::selection_bg()))
                 .class(PlaceholderTextClass, |s| s.color(theme::fg_subtle()))
         });
-    host.keys.set(Some(input.view_id()));
+    let input_id = input.view_id();
+    level.focus.set(Some(input_id));
+    if level.depth == 0 {
+        host.keys.set(Some(input_id));
+    }
+    let asked = Cell::new(false);
+    let depth = level.depth;
+    let input = input.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+        if depth > 0 && !asked.replace(true) {
+            input_id.request_focus();
+        }
+    });
     let level = level.clone();
     Effect::new(move |last: Option<String>| {
         let typed = level.query.get();
@@ -2861,5 +2902,95 @@ mod tests {
             window,
         );
         assert_eq!(at.y, EDGE, "taller than the window: from the top");
+    }
+
+    #[test]
+    fn filtered_and_searchable_submenus_render_and_focus_their_filter_box() {
+        let menu_with_submenus = |log: Rc<RefCell<Vec<String>>>| {
+            let log_static = log.clone();
+            let log_search = log.clone();
+            Menu::new()
+                .submenu("Filter people", move |m| {
+                    let log_a = log_static.clone();
+                    let log_b = log_static.clone();
+                    m.filter("Filter reviewers")
+                        .item("alice", move |i| {
+                            i.toggle(move |on| log_a.borrow_mut().push(format!("alice:{on}")))
+                        })
+                        .item("bob", move |i| {
+                            i.toggle(move |on| log_b.borrow_mut().push(format!("bob:{on}")))
+                        })
+                })
+                .submenu("Search workspace", move |_| {
+                    let log_s = log_search.clone();
+                    Menu::search("Search workspace reviewers", move |query| {
+                        let q = query.get().trim().to_lowercase();
+                        let mut m = Menu::new();
+                        for name in ["charlie", "dana"] {
+                            if q.is_empty() || name.contains(&q) {
+                                let log = log_s.clone();
+                                m = m.item(name, move |i| {
+                                    i.toggle(move |on| {
+                                        log.borrow_mut().push(format!("{name}:{on}"))
+                                    })
+                                });
+                            }
+                        }
+                        m
+                    })
+                })
+        };
+
+        let (mut harness, log) = window_with((40.0, 30.0), (700.0, 400.0), menu_with_submenus);
+        open_it(&mut harness);
+        let row = rect(&harness, "menu-row:Filter people").center();
+        harness.pointer_move(row.x, row.y);
+        settle(&mut harness);
+        let filter = named(harness.root_id(), "menu-filter").expect("submenu filter box missing");
+        assert!(harness.is_focused(filter));
+
+        harness.dispatch_event(key(Code::KeyB, Key::Character("b".into())));
+        settle(&mut harness);
+        assert_eq!(rect(&harness, "menu-row:alice").height(), 0.0);
+        assert!(rect(&harness, "menu-row:bob").height() > 0.0);
+        harness.dispatch_event(named_key(Code::Enter, NamedKey::Enter));
+        settle(&mut harness);
+        assert_eq!(*log.borrow(), vec!["bob:true"]);
+
+        // Escape collapses the submenu back to the parent menu and restores keyboard handling.
+        harness.dispatch_event(named_key(Code::Escape, NamedKey::Escape));
+        settle(&mut harness);
+        assert!(is_open());
+        assert!(named(harness.root_id(), "menu-panel:1").is_none());
+
+        // Dynamic `Menu::search` submenu opens, focuses its input, filters reactively,
+        // and stays open when the parent row is hovered again.
+        let search_row = rect(&harness, "menu-row:Search workspace").center();
+        harness.pointer_move(search_row.x, search_row.y);
+        settle(&mut harness);
+        let filter =
+            named(harness.root_id(), "menu-filter").expect("search submenu filter box missing");
+        assert!(harness.is_focused(filter));
+        harness.dispatch_event(key(Code::KeyD, Key::Character("d".into())));
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "menu-row:charlie").is_none());
+        assert!(named(harness.root_id(), "menu-row:dana").is_some());
+        harness.pointer_move(search_row.x, search_row.y);
+        settle(&mut harness);
+        assert!(
+            named(harness.root_id(), "menu-row:charlie").is_none(),
+            "re-hovering parent row wiped search query"
+        );
+        harness.dispatch_event(named_key(Code::Enter, NamedKey::Enter));
+        settle(&mut harness);
+        assert_eq!(*log.borrow(), vec!["bob:true", "dana:true"]);
+
+        // Escape collapses the submenu, and a second Escape closes the parent menu.
+        harness.dispatch_event(named_key(Code::Escape, NamedKey::Escape));
+        settle(&mut harness);
+        assert!(is_open());
+        harness.dispatch_event(named_key(Code::Escape, NamedKey::Escape));
+        settle(&mut harness);
+        assert!(!is_open());
     }
 }

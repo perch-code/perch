@@ -1,25 +1,9 @@
 //! The summary at the top of Conversation, and the details in the bar.
 //!
-//! On a pull request or an issue the description heads the page, and its
-//! head says what the item is: the title, a byline of who opened it, when
-//! and where, and the properties bar, the state's pop-up button, whether
-//! it can go in as one group of the checks, the review and the merge, each
-//! its glyph and its word, and the churn with its meter. See `card_head`.
-//! The checks list every check in their menu, and the item bar's Merge
-//! has the rest. Every bare worktree has an editable local title and
-//! description, with its repository, churn, and checks under the title.
-//! The notices, and the way back from a retained snapshot, sit over the
-//! head; on Code the notice is in the tab bar and the way back in the
-//! rail, since the summary is Conversation's alone.
-//!
-//! Everything else is `details`, in the popover the bar's details button
-//! opens: a line naming the item, with Open on GitHub and Copy Link at
-//! its end, then rows of a name and a value, as Codex has them: Inbox,
-//! Branch, Worktree, Pull request, Reviewers, then what GitHub says about
-//! the item. A row is absent when it has nothing. What can be done with
-//! the item is on the row it is about: Done on Inbox, the branch's name
-//! copied from Branch, Start Work on Worktree, Open pull request on Pull
-//! request.
+//! Conversation gives the title the full column. A single status in the
+//! byline opens the checks, review decision and merge information. The
+//! repository and number in the window bar open the item's other actions
+//! on both tabs, independently of the code navigation drawer.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -28,7 +12,7 @@ use std::sync::Arc;
 use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
-use floem::style::CursorStyle;
+use floem::style::{CursorStyle, LengthAuto};
 use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
 use perch_cache::WorkGrantRecord;
 use perch_core::{CheckState, Checks, Item, ItemKind, ItemSubject, MentionableUser, SubjectState};
@@ -42,6 +26,7 @@ use crate::review::cards::{
     avatar_url_for, clamped, edit_action, more_button, tip, tip_with, track_hover, verdict_glyph,
     More,
 };
+use crate::review::header::close_details;
 use crate::review::model::ReviewState;
 use crate::review::start_work::can_start_work;
 use crate::review::threads::{
@@ -50,7 +35,6 @@ use crate::review::threads::{
 use crate::state::AppState;
 use crate::theme;
 use crate::timefmt;
-use crate::ui::agents::dropdown;
 use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::notifications::{self, InboxStanding};
 use crate::ui::widgets::{
@@ -148,7 +132,7 @@ fn worktree_summary(
         move || summary.get(),
         move |summary| {
             let Some((id, title, description)) = summary else {
-                return line(app, state, author).into_any();
+                return line(app, state, author, backend.clone()).into_any();
             };
             let hovered = RwSignal::new(false);
             let editing = RwSignal::new(false);
@@ -337,7 +321,8 @@ fn worktree_summary(
             track_hover(
                 Stack::vertical((
                     title_row,
-                    line(app, state, author).style(|s| s.margin_top(theme::DESCRIPTION_BYLINE_GAP)),
+                    line(app, state, author, backend.clone())
+                        .style(|s| s.margin_top(theme::DESCRIPTION_BYLINE_GAP)),
                     Stack::vertical((body_shown, body_editor)).style(|s| {
                         s.flex_col()
                             .width_full()
@@ -528,36 +513,95 @@ fn worktree_summary_editor(
     })
 }
 
-/// The description's head, as a document's: the item's title with the
-/// card's `actions` at its right, drawn under the pointer; a quiet byline
-/// under it, who opened it, when, and where; then the properties bar,
-/// the state's pop-up button, the status as a group of three that each
-/// say their word, and the churn. See `properties_bar`.
+/// Non-default item states (`Draft`, `Merged`, `Closed`, `Not planned`) stay
+/// legible right in Conversation's byline; open items stay quiet.
+fn non_open_state(state: ReviewState) -> impl IntoView {
+    let badge = Memo::new(move |_| {
+        subject_state(state)
+            .filter(|s| !matches!(s, SubjectState::PrOpen | SubjectState::IssueOpen))
+    });
+    dyn_container(
+        move || badge.get(),
+        move |subject| match subject {
+            Some(subject) => Stack::horizontal((
+                floem::views::svg(move || icons::state_icon(subject)).style(move |s| {
+                    s.size(13.0, 13.0)
+                        .color(icons::state_color(subject))
+                        .flex_shrink(0.0_f32)
+                }),
+                Label::derived(move || state_word(subject, state.presentation()).to_string())
+                    .style(move |s| {
+                        s.font_size(theme::TEXT_META)
+                            .font_weight(theme::weight_emphasis())
+                            .color(icons::state_color(subject))
+                            .selectable(false)
+                    }),
+            ))
+            .debug_name("byline state")
+            .style(|s| s.items_center().gap(4.0).flex_shrink(0.0_f32))
+            .into_any(),
+            None => Empty::new().into_any(),
+        },
+    )
+    .style(move |s| {
+        s.flex_shrink(0.0_f32)
+            .apply_if(badge.with(Option::is_none), |s| s.hide())
+    })
+}
+
+/// Keep the text column stable when the description's actions appear.
 pub fn card_head(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
+    summary: floem::AnyView,
     actions: floem::AnyView,
 ) -> impl IntoView {
     let author = Memo::new(move |_| github_data(app, state).author);
+    let narrow_churn = churn(state).debug_name("byline churn").style(move |s| {
+        let pane = app.window_width.get() - app.sidebar_shown_width();
+        let shown = !state.has_files() || pane < crate::review::switch::CHURN_MIN_PANE;
+        s.apply_if(!shown || churn_of(state).is_none(), |s| s.hide())
+    });
     Stack::vertical((
+        Stack::horizontal((item_title(state),))
+            .debug_name("title row")
+            .style(|s| s.width_full().min_width(0.0)),
         Stack::horizontal((
-            item_title(state),
-            // The actions' room is kept while they are hidden, so the title
-            // wraps the same whether or not the pointer is on the
-            // description.
+            dyn_container(
+                move || author.get(),
+                move |author| match author {
+                    Some(author) => author_view(app, author, true).into_any(),
+                    None => Empty::new().into_any(),
+                },
+            )
+            .style(move |s| {
+                s.min_width(0.0)
+                    .apply_if(author.with(Option::is_none), |s| s.hide())
+            }),
+            non_open_state(state),
+            status_group(state, backend),
+            narrow_churn,
+            summary,
             Container::new(actions).style(|s| {
-                s.height(TITLE_LINE)
+                s.margin_left(LengthAuto::Auto)
                     .min_width(ACTIONS_WIDTH)
                     .items_center()
                     .justify_end()
                     .flex_shrink(0.0_f32)
             }),
         ))
-        .debug_name("title row")
-        .style(|s| s.items_start().width_full().min_width(0.0).col_gap(16.0)),
-        card_byline(app, state, author, backend.clone()),
-        properties_bar(app, state, backend),
+        .debug_name("description byline")
+        .style(|s| {
+            s.items_center()
+                .width_full()
+                .min_width(0.0)
+                .min_height(26.0)
+                .flex_wrap(floem::taffy::FlexWrap::Wrap)
+                .col_gap(8.0)
+                .row_gap(4.0)
+                .margin_top(theme::DESCRIPTION_BYLINE_GAP)
+        }),
     ))
     .debug_name("description head")
     .style(|s| s.flex_col().width_full().min_width(0.0))
@@ -565,9 +609,7 @@ pub fn card_head(
 
 /// The title's line box: a third over its size, as a heading's.
 const TITLE_LINE: f64 = 32.0;
-
-/// The card's actions at their widest: the reaction picker and the `⋯`,
-/// each 24 across, 4 apart, the `⋯` pulled 4 into the edge.
+/// The local title reserves room for its edit and menu buttons.
 const ACTIONS_WIDTH: f64 = 48.0;
 
 /// The pull request's or the issue's title, whole, wrapped over as many
@@ -605,6 +647,28 @@ struct Asked {
     /// Who an open pull request can request a review from, when the
     /// reader may request reviewers.
     requestable_reviewers: Memo<Option<Arc<Vec<MentionableUser>>>>,
+}
+
+fn request_target(state: ReviewState) -> Option<(perch_core::RepoKey, u64)> {
+    let open_pull = |pr: &perch_core::PullRequest| {
+        (pr.state.eq_ignore_ascii_case("open") && !pr.merged).then(|| (pr.repo.clone(), pr.number))
+    };
+
+    if !state.supports(perch_forge::ForgeCapabilities::REQUEST_REVIEWERS) {
+        return None;
+    }
+    if let Some(result) = state
+        .pull_request
+        .with(|pr| pr.as_ref().map(|pr| open_pull(pr)))
+    {
+        return result;
+    }
+    state
+        .item
+        .with(|item| match item.as_ref()?.subject.as_ref()? {
+            perch_core::ItemSubject::PullRequest(pr) => open_pull(pr),
+            perch_core::ItemSubject::Issue(_) => None,
+        })
 }
 
 fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
@@ -673,26 +737,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     });
     // Who an open pull request can request a review from, when the reader
     // may request reviewers: asked as an open pull request opens.
-    let open_pull = |pr: &perch_core::PullRequest| {
-        (pr.state.eq_ignore_ascii_case("open") && !pr.merged).then(|| (pr.repo.clone(), pr.number))
-    };
-    let request_item = Memo::new(move |_| {
-        if !state.supports(perch_forge::ForgeCapabilities::REQUEST_REVIEWERS) {
-            return None;
-        }
-        if let Some(result) = state
-            .pull_request
-            .with(|pr| pr.as_ref().map(|pr| open_pull(pr)))
-        {
-            return result;
-        }
-        state
-            .item
-            .with(|item| match item.as_ref()?.subject.as_ref()? {
-                perch_core::ItemSubject::PullRequest(pr) => open_pull(pr),
-                perch_core::ItemSubject::Issue(_) => None,
-            })
-    });
+    let request_item = Memo::new(move |_| request_target(state));
     {
         let backend = backend.clone();
         floem::reactive::Effect::new(move |_| {
@@ -715,11 +760,8 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     }
 }
 
-/// The rest of what there is to say about the item, and what can be done
-/// with it, at the top of the bar's details: a line naming it, then rows
-/// for where it stands in the inbox, its branches and its worktree, then
-/// what GitHub says about it. A row is absent when it has nothing, and
-/// the block with them.
+/// State, branch and worktree actions, forge metadata, then inbox actions.
+/// Only rows with a value or an available action take up space.
 pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let data = Memo::new(move |_| github_data(app, state));
     let Asked {
@@ -738,17 +780,23 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                 .and_then(|item| notifications::standing(app, item))
         })
     });
-    let rows_shown = Memo::new(move |_| {
+    let has_git = Memo::new(move |_| {
         !branches_text(state).is_empty()
-            || standing.with(Option::is_some)
+            || checkout_on_disk(state).is_some()
             || starts_work(state)
             || open_pull_shown.get()
-            || data.with(|d| d.has_details())
+    });
+    let has_meta = Memo::new(move |_| {
+        data.with(|d| d.has_details())
             || grants.with(|g| !g.is_empty())
             || assignable.with(Option::is_some)
             || requestable_reviewers.with(Option::is_some)
     });
-    let shown = Memo::new(move |_| rows_shown.get() || url_of(app, state).is_some());
+    let has_inbox = Memo::new(move |_| standing.with(Option::is_some));
+    let rows_shown = Memo::new(move |_| has_git.get() || has_meta.get() || has_inbox.get());
+    let shown = Memo::new(move |_| {
+        rows_shown.get() || subject_state(state).is_some() || url_of(app, state).is_some()
+    });
     let inbox_backend = backend.clone();
     let open_pull_backend = backend.clone();
     let request_backend = backend.clone();
@@ -756,23 +804,17 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
     let assign_backend = backend.clone();
     let closes_backend = backend.clone();
     let open_backend = backend.clone();
-    let rows = Stack::vertical((
-        dyn_row(
-            SidebarIcon::Inbox,
-            "Inbox",
-            move || standing.get(),
-            Option::is_some,
-            move |standing| match standing {
-                Some(standing) => inbox(app, state, inbox_backend.clone(), standing).into_any(),
-                None => Empty::new().into_any(),
-            },
-        ),
+    let git_rows = Stack::vertical((
         row(
             SidebarIcon::Branch,
             "Branch",
             move || !branches_text(state).is_empty(),
-            Stack::horizontal((branches(state), copy_branch_button(state)))
-                .style(|s| s.items_center().min_width(0.0).col_gap(2.0)),
+            Stack::horizontal((
+                tip_with(branches(state), move || branches_text(state))
+                    .style(|s| s.min_width(0.0).flex_grow(1.0_f32)),
+                copy_branch_button(state),
+            ))
+            .style(|s| s.items_center().width_full().min_width(0.0).col_gap(2.0)),
         ),
         row(
             SidebarIcon::Folder,
@@ -788,6 +830,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             ))
             .style(|s| {
                 s.items_center()
+                    .width_full()
                     .min_width(0.0)
                     .flex_wrap(floem::taffy::FlexWrap::Wrap)
                     .col_gap(theme::SUMMARY_GAP)
@@ -801,10 +844,17 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             move || open_pull_shown.get(),
             open_pull_row(app, state, open_pull_backend),
         ),
+    ))
+    .style(move |s| {
+        s.flex_col()
+            .width_full()
+            .apply_if(!has_git.get(), |s| s.hide())
+    });
+    let meta_rows = Stack::vertical((
         // Shown with nobody in it too when the reader may request
         // reviewers, for the Request menu.
         dyn_row(
-            SidebarIcon::Person,
+            SidebarIcon::Unread,
             "Reviewers",
             move || {
                 (
@@ -819,10 +869,46 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                     reviewers_view(app, reviewers)
                         .style(move |s| s.min_width(0.0).apply_if(nobody, |s| s.hide())),
                     request_reviewer_button(state, request_backend.clone(), requestable_reviewers)
-                        .style(move |s| s.apply_if(!may_request, |s| s.hide())),
+                        .style(move |s| {
+                            s.apply_if(nobody, |s| s.width_full())
+                                .apply_if(!may_request, |s| s.hide())
+                        }),
                 ))
                 .style(|s| {
                     s.items_center()
+                        .width_full()
+                        .flex_wrap(floem::taffy::FlexWrap::Wrap)
+                        .gap(10.0)
+                        .min_width(0.0)
+                })
+            },
+        ),
+        // Shown with nobody in it too when the reader may assign, for
+        // the Assign menu. Kept beside Reviewers so icon-only rows stay
+        // aligned before the labeled metadata rows.
+        dyn_row(
+            SidebarIcon::Person,
+            "Assignees",
+            move || {
+                (
+                    data.with(|d| d.assignees.clone()),
+                    assignable.with(Option::is_some),
+                )
+            },
+            |(logins, may_assign)| !logins.is_empty() || *may_assign,
+            move |(logins, may_assign)| {
+                let nobody = logins.is_empty();
+                Stack::horizontal((
+                    assignees(app, state, logins, assignable)
+                        .style(move |s| s.min_width(0.0).apply_if(nobody, |s| s.hide())),
+                    assign_button(app, state, assign_backend.clone(), assignable).style(move |s| {
+                        s.apply_if(nobody, |s| s.width_full())
+                            .apply_if(!may_assign, |s| s.hide())
+                    }),
+                ))
+                .style(|s| {
+                    s.items_center()
+                        .width_full()
                         .flex_wrap(floem::taffy::FlexWrap::Wrap)
                         .gap(10.0)
                         .min_width(0.0)
@@ -842,34 +928,6 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             move || data.with(|d| d.labels.clone()),
             |l| !l.is_empty(),
             |labels| chips(labels, |l| label_chip(l.name, l.color)),
-        ),
-        // Shown with nobody in it too when the reader may assign, for
-        // the Assign menu.
-        dyn_row(
-            SidebarIcon::Person,
-            "Assignees",
-            move || {
-                (
-                    data.with(|d| d.assignees.clone()),
-                    assignable.with(Option::is_some),
-                )
-            },
-            |(logins, may_assign)| !logins.is_empty() || *may_assign,
-            move |(logins, may_assign)| {
-                let nobody = logins.is_empty();
-                Stack::horizontal((
-                    assignees(app, state, logins, assignable)
-                        .style(move |s| s.min_width(0.0).apply_if(nobody, |s| s.hide())),
-                    assign_button(app, state, assign_backend.clone(), assignable)
-                        .style(move |s| s.apply_if(!may_assign, |s| s.hide())),
-                ))
-                .style(|s| {
-                    s.items_center()
-                        .flex_wrap(floem::taffy::FlexWrap::Wrap)
-                        .gap(10.0)
-                        .min_width(0.0)
-                })
-            },
         ),
         dyn_row(
             SidebarIcon::Milestone,
@@ -902,7 +960,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                         )),
                     );
                     let open = move || {
-                        crate::ui::agents::dropdown::close(state, false);
+                        close_details(state, false);
                         // By number rather than by row: the issue may
                         // have no item yet, and the backend makes one.
                         let navigation_id = backend.open_subject(&repo, ItemKind::Issue, n);
@@ -937,13 +995,35 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                     let backend = backend.clone();
                     let name = item.title().to_string();
                     let open = move || {
-                        crate::ui::agents::dropdown::close(state, false);
+                        close_details(state, false);
                         crate::ui::open_item(app, state, &backend, &item);
                     };
                     chip(name, theme::badge_bg, theme::fg_muted, Some(Rc::new(open)))
                 })
             },
         ),
+    ))
+    .style(move |s| {
+        s.flex_col()
+            .width_full()
+            .apply_if(!has_meta.get(), |s| s.hide())
+    });
+    let inbox_row = dyn_row(
+        SidebarIcon::Inbox,
+        "Inbox",
+        move || standing.get(),
+        Option::is_some,
+        move |standing| match standing {
+            Some(standing) => inbox(app, state, inbox_backend.clone(), standing).into_any(),
+            None => Empty::new().into_any(),
+        },
+    );
+    let rows = Stack::vertical((
+        git_rows,
+        details_divider(move || has_git.get() && has_meta.get()),
+        meta_rows,
+        details_divider(move || (has_git.get() || has_meta.get()) && has_inbox.get()),
+        inbox_row,
     ))
     .debug_name("details rows")
     .style(move |s| {
@@ -953,13 +1033,11 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             .padding_vert(6.0)
             .apply_if(!rows_shown.get(), |s| s.hide())
     });
-    Stack::vertical((head(app, state, move || rows_shown.get()), rows))
+    Stack::vertical((head(app, state, backend, move || rows_shown.get()), rows))
         .debug_name("item details")
         .style(move |s| {
             s.flex_col()
                 .width_full()
-                .border_bottom(1.0)
-                .border_color(theme::border_muted())
                 .apply_if(!shown.get(), |s| s.hide())
         })
 }
@@ -994,25 +1072,24 @@ fn glyph_button(
     .style(|s| s.flex_shrink(0.0_f32))
 }
 
-/// The details' first line, on an item with a page on github.com: its
-/// repository and number, then Open on GitHub and Copy Link. Each puts
-/// the details away, as choosing from a menu does. A worktree of the
-/// reader's own is nowhere on GitHub, and has no such line. A rule parts
-/// it from the rows while there are `rows` under it.
-fn head(app: AppState, state: ReviewState, rows: impl Fn() -> bool + 'static) -> impl IntoView {
+/// State and freshness share the first row with the forge links.
+fn head(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    rows: impl Fn() -> bool + 'static,
+) -> impl IntoView {
     let page = move || crate::review::header::page(app, state);
+    let has_page = Memo::new(move |_| url_of(app, state).is_some());
     Stack::horizontal((
-        Label::derived(move || repo_of(state))
-            .debug_name("details name")
-            .style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .color(theme::fg_muted())
-                    .text_ellipsis()
-                    .flex_grow(1.0_f32)
-                    .flex_basis(0.0)
-                    .min_width(0.0)
-                    .selectable(false)
-            }),
+        state_pill(app, state, backend.clone()),
+        Empty::new().style(|s| s.flex_grow(1.0_f32)),
+        as_of_view(
+            app,
+            state,
+            backend,
+            Memo::new(move |_| state.fetched_at.with(Option::is_some)),
+        ),
         glyph_button(
             SidebarIcon::External,
             "open on github",
@@ -1021,23 +1098,25 @@ fn head(app: AppState, state: ReviewState, rows: impl Fn() -> bool + 'static) ->
                 keymap::tip(&label, Action::OpenInBrowser)
             },
             move || {
-                dropdown::close(state, true);
+                close_details(state, true);
                 if let Some(url) = page() {
                     open_in_browser(&url);
                 }
             },
-        ),
+        )
+        .style(move |s| s.apply_if(!has_page.get(), |s| s.hide())),
         glyph_button(
             SidebarIcon::Link,
             "copy link",
             || keymap::tip("Copy Link", Action::CopyLink),
             move || {
-                dropdown::close(state, true);
+                close_details(state, true);
                 if let Some(url) = page() {
                     copy_to_clipboard(url);
                 }
             },
-        ),
+        )
+        .style(move |s| s.apply_if(!has_page.get(), |s| s.hide())),
     ))
     .debug_name("details head")
     .style(move |s| {
@@ -1049,12 +1128,14 @@ fn head(app: AppState, state: ReviewState, rows: impl Fn() -> bool + 'static) ->
             .col_gap(2.0)
             .border_color(theme::border_muted())
             .apply_if(rows(), |s| s.border_bottom(1.0))
-            .apply_if(url_of(app, state).is_none(), |s| s.hide())
+            .apply_if(subject_state(state).is_none() && !has_page.get(), |s| {
+                s.hide()
+            })
     })
 }
 
 /// The details' first line: a glyph button's height and room around it.
-const HEAD_HEIGHT: f64 = 38.0;
+const HEAD_HEIGHT: f64 = 46.0;
 
 /// Copy Branch Name, beside the branches: the pull request's head, or the
 /// checkout's branch.
@@ -1064,7 +1145,7 @@ fn copy_branch_button(state: ReviewState) -> impl IntoView {
         "copy branch name",
         || keymap::tip("Copy Branch Name", Action::CopyBranchName),
         move || {
-            dropdown::close(state, true);
+            close_details(state, true);
             if let Some(branch) = crate::review::header::open_branch_name(state) {
                 copy_to_clipboard(branch);
             }
@@ -1090,7 +1171,7 @@ fn start_work_button(app: AppState, state: ReviewState) -> impl IntoView {
             "start-work",
             || true,
             move || {
-                dropdown::close(state, false);
+                close_details(state, false);
                 crate::review::header::start_work(app, state);
             },
         ),
@@ -1119,7 +1200,7 @@ fn open_pull_row(app: AppState, state: ReviewState, backend: Rc<Backend>) -> imp
                 }) else {
                     return;
                 };
-                dropdown::close(state, false);
+                close_details(state, false);
                 crate::review::open_pull::open_and_reveal(app, state, &backend, &item_id);
             },
         ),
@@ -1142,7 +1223,7 @@ fn open_pull_row(app: AppState, state: ReviewState, backend: Rc<Backend>) -> imp
             .flex_wrap(floem::taffy::FlexWrap::Wrap)
             .col_gap(8.0)
             .row_gap(4.0)
-            .padding_vert(5.0)
+            .padding_vert(3.0)
     })
 }
 
@@ -1156,10 +1237,10 @@ fn row_button(
 ) -> impl IntoView {
     match icon {
         Some(icon) => action_button_with_icon(move || icon, label, id, false, enabled, act)
-            .style(|s| s.height(22.0).padding_horiz(8.0))
+            .style(|s| s.height(26.0).border(0.0).padding_horiz(6.0))
             .into_any(),
         None => action_button(label, id, false, enabled, act)
-            .style(|s| s.height(22.0).padding_horiz(8.0))
+            .style(|s| s.height(26.0).border(0.0).padding_horiz(6.0))
             .into_any(),
     }
 }
@@ -1187,8 +1268,9 @@ fn menu_chip(
     Stack::horizontal((
         glyph,
         Label::derived(move || label.clone()).style(|s| {
-            s.font_size(theme::TEXT_BADGE)
-                .color(theme::fg_muted())
+            s.font_size(theme::TEXT_META)
+                .flex_grow(1.0_f32)
+                .color(theme::fg())
                 .text_ellipsis()
                 .min_width(0.0)
                 .pointer_events_none()
@@ -1205,13 +1287,11 @@ fn menu_chip(
     .style(|s| {
         reached_by_tab(s)
             .items_center()
-            .height(22.0)
-            .padding_horiz(8.0)
-            .background(theme::canvas())
-            .border(1.0)
-            .border_color(theme::border_muted())
+            .height(26.0)
+            .padding_horiz(5.0)
             .border_radius(theme::RADIUS)
-            .flex_shrink(0.0_f32)
+            .max_width_full()
+            .min_width(0.0)
             .selectable(false)
             .hover(|s| {
                 s.background(theme::canvas_hover())
@@ -1258,7 +1338,7 @@ fn inbox(
                     move || {
                         // Done closes the item it is about, and the
                         // details with it.
-                        dropdown::close(state, false);
+                        close_details(state, false);
                         if let Some(item) = open() {
                             notifications::done_item(app, &done_backend, &item);
                         }
@@ -1298,10 +1378,11 @@ fn inbox(
                                 )
                         })
                     });
-                s.apply_if(!has_actions, |s| s.hide())
+                s.margin_left(LengthAuto::Auto)
+                    .apply_if(!has_actions, |s| s.hide())
             }),
         ))
-        .style(|s| s.items_center().min_width(0.0).col_gap(6.0))
+        .style(|s| s.items_center().width_full().min_width(0.0).col_gap(6.0))
         .into_any();
     };
     Stack::horizontal((
@@ -1348,6 +1429,18 @@ fn row(
     row_with_name(glyph, name, move || name.to_string(), present, value)
 }
 
+fn details_divider(shown: impl Fn() -> bool + 'static) -> impl IntoView {
+    Empty::new().debug_name("details divider").style(move |s| {
+        s.width_full()
+            .height(1.0)
+            .margin_vert(6.0)
+            .background(theme::border_muted())
+            .apply_if(!shown(), |s| s.hide())
+    })
+}
+
+const ICON_COLUMN: f64 = 24.0;
+
 fn row_with_name(
     glyph: SidebarIcon,
     debug_name: &'static str,
@@ -1355,6 +1448,11 @@ fn row_with_name(
     present: impl Fn() -> bool + 'static,
     value: impl IntoView + 'static,
 ) -> impl IntoView {
+    let icon_only = matches!(
+        glyph,
+        SidebarIcon::Branch | SidebarIcon::Folder | SidebarIcon::Unread | SidebarIcon::Person
+    );
+    let footer = glyph == SidebarIcon::Inbox;
     Stack::horizontal((
         Stack::horizontal((
             sidebar_glyph(glyph, theme::fg_subtle).style(|s| {
@@ -1362,18 +1460,24 @@ fn row_with_name(
                     .margin_right(10.0)
                     .flex_shrink(0.0_f32)
             }),
-            Label::derived(label).style(|s| {
+            Label::derived(label).style(move |s| {
                 s.font_size(theme::TEXT_META)
                     .color(theme::fg_muted())
                     .selectable(false)
+                    .apply_if(icon_only, |s| s.hide())
             }),
         ))
         .debug_name(format!("summary name {debug_name}"))
-        .style(|s| {
-            s.width(theme::SUMMARY_NAME_WIDTH)
-                .height(theme::SUMMARY_ROW)
-                .items_center()
-                .flex_shrink(0.0_f32)
+        .style(move |s| {
+            s.width(if icon_only {
+                ICON_COLUMN
+            } else {
+                theme::SUMMARY_NAME_WIDTH
+            })
+            .apply_if(footer, |s| s.hide())
+            .height(theme::SUMMARY_ROW)
+            .items_center()
+            .flex_shrink(0.0_f32)
         }),
         Container::new(value).style(|s| {
             s.min_height(theme::SUMMARY_ROW)
@@ -1403,7 +1507,8 @@ fn dyn_row<T: Clone + PartialEq + 'static, V: IntoView + 'static>(
         glyph,
         name,
         move || present(&data()),
-        dyn_container(data, move |data| value(data).into_any()).style(|s| s.min_width(0.0)),
+        dyn_container(data, move |data| value(data).into_any())
+            .style(|s| s.width_full().min_width(0.0)),
     )
 }
 
@@ -1417,6 +1522,7 @@ fn line(
     app: AppState,
     state: ReviewState,
     author: Memo<Option<(String, String, Option<jiff::Timestamp>)>>,
+    backend: Rc<Backend>,
 ) -> impl IntoView {
     let present = move || {
         !repo_of(state).is_empty() || churn_of(state).is_some() || author.with(Option::is_some)
@@ -1437,7 +1543,7 @@ fn line(
         churn(state),
         // What is left of the line, so the checks end it.
         Empty::new().style(|s| s.flex_grow(1.0_f32)),
-        status_group(state),
+        status_group(state, backend),
     ))
     .debug_name("summary line")
     .style(move |s| {
@@ -1471,61 +1577,6 @@ fn repo_label(app: AppState, state: ReviewState) -> impl IntoView {
                 // Underlined under the pointer, as a name is.
                 .apply_if(opens, crate::ui::widgets::underlined_link)
         })
-}
-
-/// Who opened the item, when, and where, on one quiet line under the
-/// title: the avatar, the login and how long ago, then past a dot the
-/// repository and number, then past a dot how fresh the item is with a
-/// refresh button. It wraps under itself in a narrow column.
-fn card_byline(
-    app: AppState,
-    state: ReviewState,
-    author: Memo<Option<(String, String, Option<jiff::Timestamp>)>>,
-    backend: Rc<Backend>,
-) -> impl IntoView {
-    let has_author = Memo::new(move |_| author.with(Option::is_some));
-    let has_repo = Memo::new(move |_| !repo_of(state).is_empty());
-    let has_fetched = Memo::new(move |_| state.fetched_at.with(Option::is_some));
-    Stack::horizontal((
-        dyn_container(
-            move || author.get(),
-            move |author| match author {
-                Some(author) => author_view(app, author, true).into_any(),
-                None => Empty::new().into_any(),
-            },
-        )
-        .style(move |s| s.min_width(0.0).apply_if(!has_author.get(), |s| s.hide())),
-        byline_dot(move || has_author.get() && has_repo.get()),
-        repo_label(app, state),
-        byline_dot(move || (has_author.get() || has_repo.get()) && has_fetched.get()),
-        as_of_view(app, state, backend, has_fetched),
-    ))
-    .debug_name("description byline")
-    .style(move |s| {
-        s.items_center()
-            .width_full()
-            .min_width(0.0)
-            .min_height(20.0)
-            .flex_wrap(floem::taffy::FlexWrap::Wrap)
-            .col_gap(6.0)
-            .row_gap(4.0)
-            .margin_top(theme::DESCRIPTION_BYLINE_GAP)
-            .apply_if(
-                !has_author.get() && !has_repo.get() && !has_fetched.get(),
-                |s| s.hide(),
-            )
-    })
-}
-
-fn byline_dot(shown: impl Fn() -> bool + 'static) -> impl IntoView {
-    Empty::new().debug_name("byline dot").style(move |s| {
-        s.size(2.0, 2.0)
-            .border_radius(1.0)
-            .flex_shrink(0.0_f32)
-            .margin_horiz(2.0)
-            .background(theme::fg_subtle())
-            .apply_if(!shown(), |s| s.hide())
-    })
 }
 
 /// How long ago the open pull request or issue was fetched from GitHub:
@@ -1606,98 +1657,6 @@ fn as_of_view(
             .col_gap(3.0)
             .flex_shrink(0.0_f32)
             .apply_if(!has_fetched.get(), |s| s.hide())
-    })
-}
-
-/// The properties bar under the byline, as a Mac toolbar's controls: the
-/// state as a pop-up button, whose menu changes it; whether the pull
-/// request can go in, as one group of the checks, the review and the
-/// merge, each its glyph and its word; then the lines added and removed,
-/// with a meter of the two. It wraps in a narrow column. An issue has its
-/// state alone.
-fn properties_bar(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    let present = Memo::new(move |_| {
-        subject_state(state).is_some()
-            || churn_of(state).is_some()
-            || checks_line_now(state).is_some()
-    });
-    Stack::horizontal((
-        state_pill(app, state, backend),
-        status_group(state),
-        churn_with_meter(state),
-    ))
-    .debug_name("properties bar")
-    .style(move |s| {
-        s.items_center()
-            .width_full()
-            .min_width(0.0)
-            .flex_wrap(floem::taffy::FlexWrap::Wrap)
-            .col_gap(theme::PROPERTY_GAP)
-            .row_gap(theme::PROPERTY_GAP)
-            .margin_top(theme::DESCRIPTION_BAR_GAP)
-            .apply_if(!present.get(), |s| s.hide())
-    })
-}
-
-/// The churn, and its meter after it.
-fn churn_with_meter(state: ReviewState) -> impl IntoView {
-    let has_churn = Memo::new(move |_| churn_of(state).is_some());
-    Stack::horizontal((churn(state), churn_meter(state)))
-        .debug_name("lines added and removed")
-        .style(move |s| {
-            s.items_center()
-                .col_gap(6.0)
-                .padding_horiz(4.0)
-                .flex_shrink(0.0_f32)
-                .apply_if(!has_churn.get(), |s| s.hide())
-        })
-}
-
-/// The meter's two bars, the lines added and the lines removed, as
-/// widths that share `CHURN_METER_WIDTH` in proportion, a pixel apart.
-/// Each side that has any lines keeps a pixel of its own. None with no
-/// lines either way.
-fn meter_split(additions: u32, deletions: u32) -> Option<(f64, f64)> {
-    let whole = theme::CHURN_METER_WIDTH;
-    match (additions, deletions) {
-        (0, 0) => None,
-        (_, 0) => Some((whole, 0.0)),
-        (0, _) => Some((0.0, whole)),
-        (a, d) => {
-            let room = whole - 1.0;
-            let added = (room * a as f64 / (a as f64 + d as f64))
-                .round()
-                .clamp(1.0, room - 1.0);
-            Some((added, room - added))
-        }
-    }
-}
-
-/// Lines added against lines removed, as two short bars in their colours.
-fn churn_meter(state: ReviewState) -> impl IntoView {
-    let split = Memo::new(move |_| churn_of(state).and_then(|(a, d)| meter_split(a, d)));
-    let bar = move |pick: fn((f64, f64)) -> f64, ink: fn() -> floem::peniko::Color| {
-        Empty::new().style(move |s| {
-            let width = split.get().map(pick).unwrap_or(0.0);
-            s.width(width)
-                .height(theme::CHURN_METER_HEIGHT)
-                .border_radius(1.0)
-                .background(ink())
-                .apply_if(width == 0.0, |s| s.hide())
-        })
-    };
-    Stack::horizontal((
-        bar(|(added, _)| added, theme::status_added),
-        bar(|(_, removed)| removed, theme::status_deleted),
-    ))
-    .debug_name("lines meter")
-    .style(move |s| {
-        s.items_center()
-            .col_gap(1.0)
-            .width(theme::CHURN_METER_WIDTH)
-            .height(theme::CHURN_METER_HEIGHT)
-            .flex_shrink(0.0_f32)
-            .apply_if(split.with(Option::is_none), |s| s.hide())
     })
 }
 
@@ -1967,6 +1926,8 @@ fn state_menu(
                             .item
                             .with_untracked(|i| i.as_ref().map(|i| i.id.clone()));
                         if let Some(item_id) = item_id {
+                            close_details(state, false);
+                            state.show_tab(crate::review::model::ItemTab::Conversation);
                             crate::review::close_as_issue::unfold(app, state, &item_id);
                         }
                     })
@@ -1985,10 +1946,9 @@ fn state_menu(
                 )(menu);
                 menu = menu.item("Close as duplicate\u{2026}", move |item| {
                     item.action(move || {
-                        crate::review::close_menu::search_duplicate(
-                            state,
-                            pill.get_visual_rect_no_clip(),
-                        )
+                        let anchor = pill.get_visual_rect_no_clip();
+                        close_details(state, false);
+                        crate::review::close_menu::search_duplicate(state, anchor);
                     })
                 });
             } else {
@@ -2075,7 +2035,7 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
                                 .selectable(false)
                                 .pointer_events_none()
                         }),
-                    sidebar_glyph(SidebarIcon::ChevronUpDown, theme::fg_subtle).style(move |s| {
+                    sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle).style(move |s| {
                         s.size(12.0, 12.0)
                             .margin_left(4.0)
                             .flex_shrink(0.0_f32)
@@ -2088,19 +2048,12 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
                     s.items_center()
                         .height(theme::PROPERTY_HEIGHT)
                         .padding_left(8.0)
-                        .padding_right(if changes {
-                            6.0
-                        } else {
-                            theme::PROPERTY_PADDING
-                        })
-                        .background(theme::property_fill())
-                        .border(1.0)
-                        .border_color(theme::property_ring())
-                        .border_radius(theme::PROPERTY_RADIUS)
+                        .padding_right(6.0)
+                        .border_radius(theme::RADIUS)
                         .flex_shrink(0.0_f32)
                         .apply_if(changes, |s| {
                             s.hover(|s| {
-                                s.background(theme::property_hover())
+                                s.background(theme::canvas_hover())
                                     .cursor(CursorStyle::Pointer)
                             })
                         })
@@ -2281,7 +2234,7 @@ fn review_standing(state: ReviewState) -> Option<Standing> {
 
     Some(match open_overview(state)?.review_decision? {
         ReviewDecision::Approved => Standing::new(Tone::Good, "Approved"),
-        ReviewDecision::ReviewRequested => Standing::new(Tone::Waiting, "Review required"),
+        ReviewDecision::ReviewRequested => Standing::new(Tone::Waiting, "Needs approval"),
         ReviewDecision::ChangesRequested => Standing::new(Tone::Bad, "Changes requested"),
     })
 }
@@ -2359,118 +2312,7 @@ fn merge_standing(state: ReviewState) -> Option<Standing> {
     }
 }
 
-/// A status's glyph.
-const STATUS_GLYPH: f64 = 14.0;
-
-/// A status's glyph in its tone's colour. The arrow of what is still in
-/// progress, checks that run, goes round while it shows.
-fn status_glyph(icon: SidebarIcon, ink: fn() -> floem::peniko::Color) -> floem::AnyView {
-    if icon == SidebarIcon::Refresh {
-        crate::review::run_view::turning_arrow(ink).into_any()
-    } else {
-        sidebar_glyph(icon, ink).into_any()
-    }
-}
-
-/// A place in the status group for one property: built again when how
-/// it stands changes, and gone, with its place, when there is nothing to
-/// say. One that `gives_way` shrinks with what it holds in a narrow
-/// column.
-fn status_slot<T: Clone + PartialEq + 'static>(
-    standing: Memo<Option<T>>,
-    gives_way: bool,
-    glyph: impl Fn(T) -> floem::AnyView + 'static,
-) -> impl IntoView {
-    dyn_container(
-        move || standing.get(),
-        move |standing| match standing {
-            Some(standing) => glyph(standing),
-            None => Empty::new().into_any(),
-        },
-    )
-    .style(move |s| {
-        s.flex_shrink(if gives_way { 1.0_f32 } else { 0.0 })
-            .apply_if(gives_way, |s| s.min_width(0.0))
-            .apply_if(standing.with(Option::is_none), |s| s.hide())
-    })
-}
-
-/// One property in the bar's status group: its glyph in its tone's
-/// colour, then its word. One that takes a press lights under the pointer,
-/// as `hot` says, and takes the keyboard. One whose word `gives_way`
-/// shrinks to an ellipsis rather than run past a narrow column; the whole
-/// of it is under the pointer. `divided` draws a hairline at its left,
-/// between it and the property before it in the group.
-fn property(
-    icon: SidebarIcon,
-    ink: fn() -> floem::peniko::Color,
-    word: String,
-    pressable: bool,
-    gives_way: bool,
-    hot: RwSignal<bool>,
-    divided: impl Fn() -> bool + 'static,
-) -> Stack {
-    // Inside the group's ring, which takes a pixel each side.
-    let height = theme::PROPERTY_HEIGHT - 2.0;
-    Stack::horizontal((
-        Empty::new().debug_name("property divider").style(move |s| {
-            s.absolute()
-                .inset_left(0.0)
-                .inset_top((height - DIVIDER_HEIGHT) / 2.0)
-                .width(1.0)
-                .height(DIVIDER_HEIGHT)
-                .background(theme::property_divider())
-                .pointer_events_none()
-                .apply_if(!divided(), |s| s.hide())
-        }),
-        status_glyph(icon, ink).style(|s| {
-            s.size(STATUS_GLYPH, STATUS_GLYPH)
-                .flex_shrink(0.0_f32)
-                .pointer_events_none()
-        }),
-        Label::derived(move || word.clone()).style(move |s| {
-            s.font_size(theme::TEXT_BADGE)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg_muted())
-                .selectable(false)
-                .pointer_events_none()
-                .apply_if(gives_way, |s| {
-                    s.min_width(0.0).flex_shrink(1.0_f32).text_ellipsis()
-                })
-        }),
-    ))
-    .on_event_cont(el::PointerEnter, move |_, _| {
-        if pressable {
-            hot.set(true);
-        }
-    })
-    .on_event_cont(el::PointerLeave, move |_, _| {
-        if hot.get_untracked() {
-            hot.set(false);
-        }
-    })
-    .style(move |s| {
-        s.items_center()
-            .height(height)
-            .padding_horiz(theme::PROPERTY_PADDING)
-            .col_gap(theme::PROPERTY_GLYPH_GAP)
-            .border_radius(theme::PROPERTY_RADIUS - 1.0)
-            .flex_shrink(if gives_way { 1.0_f32 } else { 0.0 })
-            .apply_if(gives_way, |s| s.min_width(0.0))
-            .apply_if(pressable, |s| {
-                clickable(s)
-                    .keyboard_navigable()
-                    .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
-                    .hover(|s| s.background(theme::property_hover()))
-            })
-    })
-}
-
-/// The hairline between two properties of the status group.
-const DIVIDER_HEIGHT: f64 = 14.0;
-
-/// The bar's word for how the merge stands; the whole of it, which names
-/// the base, is under the pointer.
+/// The menu also names the base branch.
 fn merge_word(tone: Tone) -> &'static str {
     if tone == Tone::Bad {
         "Conflicts"
@@ -2479,21 +2321,24 @@ fn merge_word(tone: Tone) -> &'static str {
     }
 }
 
-/// Whether the item can go in, as one group of three, always in the same
-/// order and each its glyph and its word: the checks, the review, and
-/// whether it merges cleanly. Green is well, yellow is waiting, red
-/// blocks. A press on the checks opens the menu of every check;
-/// conflicts, for a reader the item bar offers Merge, open the merge box.
-/// The checks' word is the short of it, `clippy failed`, and gives way to
-/// an ellipsis in a narrow column; the whole, with how many passed beside
-/// it, is under the pointer, as the merge's base is, and as who approved
-/// or asked for changes is on the review. The review and the
-/// merge are an open pull request's, once the live overview has come; the
-/// checks are there as soon as something has been fetched, a worktree's
-/// own too. The group is gone while none of the three has anything to
-/// say. The hairline between two goes while either is under the pointer,
-/// so it does not cut into the one lit.
-fn status_group(state: ReviewState) -> impl IntoView {
+/// A blocker takes precedence over pending work, then successful checks.
+/// At equal severity prefer a review decision over a count of checks.
+fn primary_status(
+    review: Option<Standing>,
+    checks: Option<Standing>,
+    merge: Option<Standing>,
+) -> Option<Standing> {
+    [review, checks, merge]
+        .into_iter()
+        .flatten()
+        .min_by_key(|status| match status.tone {
+            Tone::Bad => 0,
+            Tone::Waiting => 1,
+            Tone::Good => 2,
+        })
+}
+
+fn status_group(state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let checks = Memo::new(move |_| {
         checks_line_now(state).map(|line| (checks_standing(&line), line.text.clone()))
     });
@@ -2507,103 +2352,104 @@ fn status_group(state: ReviewState) -> impl IntoView {
                 .with(|pull| pull.as_ref().is_some_and(|pull| pull.draft));
         merge_standing(state).map(|standing| (standing, resolves))
     });
-    let has_checks = Memo::new(move |_| checks.with(Option::is_some));
-    let has_review = Memo::new(move |_| review.with(Option::is_some));
-    let any =
-        Memo::new(move |_| has_checks.get() || has_review.get() || merge.with(Option::is_some));
-    let (checks_hot, review_hot, merge_hot) = (
-        RwSignal::new(false),
-        RwSignal::new(false),
-        RwSignal::new(false),
-    );
-    Stack::horizontal((
-        status_slot(
-            checks,
-            true,
-            move |((icon, standing), word): ((SidebarIcon, Standing), String)| {
-                let item = property(
-                    icon,
-                    standing.tone.ink(),
-                    word,
-                    true,
-                    true,
-                    checks_hot,
-                    || false,
-                )
-                .dropdown(move || checks_menu(state))
-                .debug_name("checks status");
-                tip(item, standing.says)
-                    .style(|s| s.min_width(0.0))
-                    .into_any()
-            },
-        ),
-        status_slot(
-            review,
-            false,
-            move |(standing, said): (Standing, String)| {
-                // Its word is the whole of how it stands; who made it so is
-                // under the pointer, once anyone has.
-                let item = property(
-                    SidebarIcon::Unread,
-                    standing.tone.ink(),
-                    standing.says,
-                    false,
-                    false,
-                    review_hot,
-                    move || has_checks.get() && !checks_hot.get() && !review_hot.get(),
-                )
-                .debug_name("review status");
-                if said.is_empty() {
-                    item.into_any()
+    let status = Memo::new(move |_| {
+        primary_status(
+            review.get().map(|(standing, _)| standing),
+            checks
+                .get()
+                .map(|((_, standing), text)| Standing::new(standing.tone, text)),
+            merge
+                .get()
+                .map(|(standing, _)| Standing::new(standing.tone, merge_word(standing.tone))),
+        )
+    });
+    let menu = move || {
+        let mut menu = Menu::new();
+        if let Some((standing, reviewers)) = review.get_untracked() {
+            menu = menu.item(standing.says, |item| {
+                let item = item
+                    .icon(SidebarIcon::Unread)
+                    .icon_tint(standing.tone.ink())
+                    .enabled(false);
+                if reviewers.is_empty() {
+                    item
                 } else {
-                    tip(item, said).into_any()
+                    item.note(reviewers)
                 }
-            },
-        ),
-        status_slot(
-            merge,
-            false,
-            move |(standing, resolves): (Standing, bool)| {
-                let opens = resolves && standing.tone == Tone::Bad;
-                let item = property(
-                    SidebarIcon::Merge,
-                    standing.tone.ink(),
-                    merge_word(standing.tone).to_string(),
-                    opens,
-                    false,
-                    merge_hot,
-                    move || {
-                        let before = if has_review.get() {
-                            Some(review_hot.get())
-                        } else if has_checks.get() {
-                            Some(checks_hot.get())
-                        } else {
-                            None
-                        };
-                        before.is_some_and(|lit| !lit) && !merge_hot.get()
-                    },
-                )
-                .debug_name("merge status")
-                .on_event_stop(el::Click, move |_, _| {
-                    if opens {
-                        crate::review::merge_button::open(state);
-                    }
-                });
-                tip(item, standing.says).into_any()
-            },
-        ),
+            });
+        }
+        let requestable = floem::reactive::Effect::untrack(|| {
+            let key = request_target(state)?;
+            state
+                .requestable_reviewers
+                .with(|all| all.get(&key).cloned().flatten())
+        });
+        if let Some(users) = requestable {
+            menu = menu.submenu("Request review", |_| {
+                reviewer_choices(state, backend.clone(), users).icon(SidebarIcon::Unread)
+            });
+        }
+        if let Some((standing, resolves)) = merge.get_untracked() {
+            let opens = resolves && standing.tone == Tone::Bad;
+            menu = menu.item(standing.says, |item| {
+                item.icon(SidebarIcon::Merge)
+                    .icon_tint(standing.tone.ink())
+                    .enabled(opens)
+                    .action(move || crate::review::merge_button::open(state))
+            });
+        }
+        if let Some(((icon, check), _)) = checks.get_untracked() {
+            if !menu.is_empty() {
+                menu = menu
+                    .item(check.says, |item| {
+                        item.icon(icon).icon_tint(check.tone.ink()).enabled(false)
+                    })
+                    .separator();
+            }
+            return checks_menu(state, menu);
+        }
+        menu
+    };
+    Stack::horizontal((
+        Empty::new().style(move |s| {
+            let tone =
+                status.with(|status| status.as_ref().map(|v| v.tone).unwrap_or(Tone::Waiting));
+            s.size(7.0, 7.0)
+                .border_radius(4.0)
+                .background(tone.ink()())
+                .flex_shrink(0.0_f32)
+                .pointer_events_none()
+        }),
+        Label::derived(move || status.get().map(|s| s.says).unwrap_or_default()).style(|s| {
+            s.font_size(theme::TEXT_META)
+                .color(theme::fg_muted())
+                .selectable(false)
+                .text_ellipsis()
+                .min_width(0.0)
+                .pointer_events_none()
+        }),
+        sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle).style(|s| {
+            s.size(10.0, 10.0)
+                .flex_shrink(0.0_f32)
+                .pointer_events_none()
+        }),
     ))
+    .dropdown(menu)
     .debug_name("status group")
     .style(move |s| {
-        s.items_center()
+        reached_by_tab(s)
+            .items_center()
             .min_width(0.0)
-            .max_width_full()
-            .flex_shrink(1.0_f32)
-            .background(theme::property_fill())
-            .border(1.0)
-            .border_color(theme::property_ring())
-            .border_radius(theme::PROPERTY_RADIUS)
-            .apply_if(!any.get(), |s| s.hide())
+            .max_width(240.0)
+            .height(26.0)
+            .padding_horiz(6.0)
+            .gap(6.0)
+            .border_radius(theme::RADIUS)
+            .hover(|s| {
+                s.background(theme::canvas_hover())
+                    .cursor(CursorStyle::Pointer)
+            })
+            .apply_if(status.with(Option::is_none), |s| s.hide())
     })
 }
 
@@ -2655,10 +2501,10 @@ fn checks_page(state: ReviewState, checks: Option<&Checks>) -> Option<String> {
 /// the menu. Last, the checks page on GitHub. Before GitHub has listed
 /// the checks, the cached rollup has only its verdict, and the menu says
 /// so over the way to GitHub.
-fn checks_menu(state: ReviewState) -> Menu {
+fn checks_menu(state: ReviewState, menu: Menu) -> Menu {
     let checks = floem::reactive::Effect::untrack(|| crate::review::merge::current_checks(state));
     let page = checks_page(state, checks.as_deref());
-    let mut menu = Menu::new().max_height(CHECKS_MENU_HEIGHT);
+    let mut menu = menu.max_height(CHECKS_MENU_HEIGHT);
     match checks.as_deref() {
         Some(checks) if !checks.runs.is_empty() => {
             let mut runs = checks.runs.clone();
@@ -2765,19 +2611,19 @@ pub(crate) fn kept_while_reading<T: Clone + PartialEq + 'static>(
     Memo::new(move |_| kept.with(|(_, value)| value.clone()))
 }
 
-/// `base  ←  head`, for a pull request or a checkout.
+/// `head → base`, for a pull request or a checkout.
 fn branches_text(state: ReviewState) -> String {
     state
         .pull_request
         .with(|p| {
             p.as_ref()
-                .map(|p| format!("{}  \u{2190}  {}", p.base_ref, p.head_ref))
+                .map(|p| format!("{} → {}", p.head_ref, p.base_ref))
         })
         .or_else(|| {
             state.item.with(|i| {
                 i.as_ref()
                     .and_then(|i| i.checkout.as_ref())
-                    .map(|c| format!("{}  \u{2190}  {}", short_ref(&c.base_ref), c.branch))
+                    .map(|c| format!("{} → {}", c.branch, short_ref(&c.base_ref)))
             })
         })
         .unwrap_or_default()
@@ -2790,15 +2636,9 @@ fn branches(state: ReviewState) -> impl IntoView {
             s.font_size(theme::TEXT_BADGE)
                 .font_family(theme::CODE_FONT_STACK.to_string())
                 .color(theme::fg_muted())
-                .background(theme::canvas())
-                .border(1.0)
-                .border_color(theme::border_muted())
-                .border_radius(theme::RADIUS)
-                .padding_horiz(8.0)
-                .padding_vert(2.0)
+                .padding_left(5.0)
                 .text_ellipsis()
                 .min_width(0.0)
-                .max_width(420.0)
                 .selectable(false)
         })
 }
@@ -2901,7 +2741,7 @@ fn worktree_actions(
                 .icon(SidebarIcon::Branch)
                 .accelerator_for(Action::StartWork)
                 .action(move || {
-                    dropdown::close(state, false);
+                    close_details(state, false);
                     ask(app, Pending::Item(id.clone()));
                 })
         });
@@ -2920,6 +2760,34 @@ fn worktree_actions(
         });
     }
     menu
+}
+
+/// Strip Perch's `owner__repo__` prefix from an owned worktree directory name,
+/// matching `perch_git::Store`'s branch sanitization.
+fn short_worktree_name(dir_name: &str, branch: &str) -> String {
+    let mut sanitized = String::with_capacity(branch.len());
+    let mut prev_dot = false;
+    for ch in branch.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            ch
+        } else {
+            '-'
+        };
+        if mapped == '.' && prev_dot {
+            sanitized.pop();
+            sanitized.push('-');
+            prev_dot = false;
+        } else {
+            prev_dot = mapped == '.';
+            sanitized.push(mapped);
+        }
+    }
+    let sanitized = sanitized.trim_matches(['-', '.']);
+    if !sanitized.is_empty() && dir_name.ends_with(&format!("__{sanitized}")) {
+        sanitized.to_string()
+    } else {
+        dir_name.to_string()
+    }
 }
 
 /// The worktree's directory name, and a menu of ways to get there, and
@@ -2948,6 +2816,11 @@ fn directory(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl In
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let name = if checkout.owned {
+                short_worktree_name(&name, &checkout.branch)
+            } else {
+                name
+            };
             let path = checkout.path.clone();
             // Read as the menu opens, for the item open then.
             let menu_backend = backend.clone();
@@ -2968,20 +2841,15 @@ fn directory(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl In
                 move || held.with_untracked(|kinds| held_tip(kinds)),
             );
 
-            Stack::horizontal((
-                sidebar_glyph(SidebarIcon::Folder, theme::fg_muted).style(|s| {
-                    s.size(13.0, 13.0)
-                        .margin_right(6.0)
-                        .flex_shrink(0.0_f32)
-                        .pointer_events_none()
-                }),
+            let full_path = path.display().to_string();
+            let menu = Stack::horizontal((
                 Label::derived(move || name.clone()).style(|s| {
                     s.font_size(theme::TEXT_BADGE)
                         .font_family(theme::CODE_FONT_STACK.to_string())
                         .color(theme::fg_muted())
                         .text_ellipsis()
                         .min_width(0.0)
-                        .max_width(320.0)
+                        .flex_grow(1.0_f32)
                         .pointer_events_none()
                 }),
                 Container::new(warning)
@@ -3009,11 +2877,9 @@ fn directory(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl In
             .style(|s| {
                 reached_by_tab(s)
                     .items_center()
-                    .height(22.0)
-                    .padding_horiz(8.0)
-                    .background(theme::canvas())
-                    .border(1.0)
-                    .border_color(theme::border_muted())
+                    .width_full()
+                    .height(26.0)
+                    .padding_horiz(5.0)
                     .border_radius(theme::RADIUS)
                     .min_width(0.0)
                     .selectable(false)
@@ -3021,14 +2887,17 @@ fn directory(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl In
                         s.background(theme::canvas_hover())
                             .cursor(CursorStyle::Pointer)
                     })
-            })
-            .into_any()
+            });
+            tip(menu, full_path)
+                .style(|s| s.width_full().min_width(0.0))
+                .into_any()
         },
     )
     // Hidden with no worktree, so Start Work starts the row and not a
     // gap after nothing.
     .style(move |s| {
         s.min_width(0.0)
+            .flex_grow(1.0_f32)
             .apply_if(checkout_on_disk(state).is_none(), |s| s.hide())
     })
 }
@@ -3048,7 +2917,7 @@ fn churn_of(state: ReviewState) -> Option<(u32, u32)> {
         })
 }
 
-fn churn(state: ReviewState) -> impl IntoView {
+pub(super) fn churn(state: ReviewState) -> impl IntoView {
     let has_churn = Memo::new(move |_| churn_of(state).is_some());
     dyn_container(
         move || has_churn.get(),
@@ -3253,7 +3122,7 @@ fn branch_button(
             move || !pending.get() && !state.offline.get(),
             act,
         )
-        .style(|s| s.height(22.0).padding_horiz(8.0)),
+        .style(|s| s.height(26.0).border(0.0).padding_horiz(6.0)),
         Label::derived(move || error.get().unwrap_or_default())
             .debug_name(format!("{id}-error"))
             .style(move |s| {
@@ -3813,118 +3682,131 @@ fn request_reviewer_button(
     backend: Rc<Backend>,
     requestable: Memo<Option<Arc<Vec<MentionableUser>>>>,
 ) -> impl IntoView {
-    menu_chip(None, "Request", "request reviewer menu", move || {
-        let users = requestable.get_untracked().unwrap_or_default();
-        let author = state.pull_request.with_untracked(|p| {
-            p.as_ref().map(|pr| {
-                pr.author_account
-                    .as_deref()
-                    .and_then(perch_core::BitbucketAccount::id)
-                    .unwrap_or(&pr.author_login)
-                    .to_owned()
-            })
-        });
-        let item = state
-            .item
-            .with_untracked(|i| i.as_ref().map(|i| (i.id.clone(), i.subject_repo().clone())));
-        let Some((item_id, repo)) = item else {
-            return Menu::new();
-        };
-        let backend = backend.clone();
-        let write_backend = backend.clone();
-        let target = item_id.clone();
-        let set: Rc<dyn Fn(String, bool)> = Rc::new(move |id, request| {
-            if state.is_item(&target) {
-                write_backend.set_requested_reviewer(&target, &id, request);
-            }
-        });
-        let requested = requested_reviewers_of(state);
-        if state
-            .forge_kind()
-            .is_some_and(perch_core::ForgeKind::supports_workspace_reviewer_search)
-        {
-            // Keep optimistic selections while changing the search text, until
-            // this menu closes and the forge's confirmed reviewers take over.
-            let known_reviewers: Rc<
-                std::cell::RefCell<std::collections::HashMap<String, perch_core::Reviewer>>,
-            > = Rc::new(std::cell::RefCell::new(
-                requested
-                    .iter()
-                    .map(|user| (user.reviewer_id().to_owned(), user.clone()))
-                    .collect(),
-            ));
-            let selected = Rc::new(std::cell::RefCell::new(requested));
-            return Menu::search("Search workspace reviewers", move |input| {
-                if !state.is_item(&item_id) {
-                    return Menu::new();
-                }
-                let matches =
-                    state
-                        .mentions
-                        .reviewer_matches(state, backend.clone(), &item_id, &repo, input);
-                let empty_text = if matches.is_none() {
-                    "Searching workspace…"
-                } else {
-                    "No matches"
-                };
-                let mut candidates = (*users).clone();
-                if let Some(matches) = matches {
-                    candidates.extend(matches.iter().cloned());
-                }
-                candidates.retain(|user| {
-                    user.bitbucket_account
-                        .as_ref()
-                        .and_then(perch_core::BitbucketAccount::id)
-                        .is_some()
-                });
-                {
-                    let mut known = known_reviewers.borrow_mut();
-                    for user in &candidates {
-                        known.insert(
-                            user.reviewer_id().to_owned(),
-                            perch_core::Reviewer {
-                                login: user.login.clone(),
-                                avatar_url: user.avatar_url.clone(),
-                                bitbucket_account: user.bitbucket_account.clone(),
-                            },
-                        );
-                    }
-                }
-                let users_for_menu = Rc::new(candidates);
-                let known = known_reviewers.clone();
-                let selection = selected.clone();
-                let set = set.clone();
-                let current = selection.borrow().clone();
-                let choose = Rc::new(move |id: String, request: bool| {
-                    let mut selected = selection.borrow_mut();
-                    selected.retain(|user| user.reviewer_id() != id);
-                    if request {
-                        if let Some(user) = known.borrow().get(&id).cloned() {
-                            selected.push(user);
-                        }
-                    }
-                    set(id, request);
-                });
-                request_reviewer_menu(
-                    author.as_deref(),
-                    &current,
-                    &[],
-                    &users_for_menu,
-                    true,
-                    choose,
-                )
-                .empty_text(empty_text)
-            });
-        }
-        request_reviewer_menu(
-            author.as_deref(),
-            &requested,
-            &past_reviewers_of(state),
-            &users,
-            false,
-            set,
+    menu_chip(None, "Request review", "request reviewer menu", move || {
+        reviewer_choices(
+            state,
+            backend.clone(),
+            requestable.get_untracked().unwrap_or_default(),
         )
     })
+}
+
+/// Both the status menu and the details use the same permissions, search
+/// and optimistic selection behavior.
+fn reviewer_choices(
+    state: ReviewState,
+    backend: Rc<Backend>,
+    users: Arc<Vec<MentionableUser>>,
+) -> Menu {
+    let author = state.pull_request.with_untracked(|p| {
+        p.as_ref().map(|pr| {
+            pr.author_account
+                .as_deref()
+                .and_then(perch_core::BitbucketAccount::id)
+                .unwrap_or(&pr.author_login)
+                .to_owned()
+        })
+    });
+    let item = state
+        .item
+        .with_untracked(|i| i.as_ref().map(|i| (i.id.clone(), i.subject_repo().clone())));
+    let Some((item_id, repo)) = item else {
+        return Menu::new();
+    };
+    let backend = backend.clone();
+    let write_backend = backend.clone();
+    let target = item_id.clone();
+    let set: Rc<dyn Fn(String, bool)> = Rc::new(move |id, request| {
+        if state.is_item(&target) {
+            write_backend.set_requested_reviewer(&target, &id, request);
+        }
+    });
+    let requested = requested_reviewers_of(state);
+    if state
+        .forge_kind()
+        .is_some_and(perch_core::ForgeKind::supports_workspace_reviewer_search)
+    {
+        // Keep optimistic selections while changing the search text, until
+        // this menu closes and the forge's confirmed reviewers take over.
+        let known_reviewers: Rc<
+            std::cell::RefCell<std::collections::HashMap<String, perch_core::Reviewer>>,
+        > = Rc::new(std::cell::RefCell::new(
+            requested
+                .iter()
+                .map(|user| (user.reviewer_id().to_owned(), user.clone()))
+                .collect(),
+        ));
+        let selected = Rc::new(std::cell::RefCell::new(requested));
+        return Menu::search("Search workspace reviewers", move |input| {
+            if !state.is_item(&item_id) {
+                return Menu::new();
+            }
+            let matches =
+                state
+                    .mentions
+                    .reviewer_matches(state, backend.clone(), &item_id, &repo, input);
+            let empty_text = if matches.is_none() {
+                "Searching workspace…"
+            } else {
+                "No matches"
+            };
+            let mut candidates = (*users).clone();
+            if let Some(matches) = matches {
+                candidates.extend(matches.iter().cloned());
+            }
+            candidates.retain(|user| {
+                user.bitbucket_account
+                    .as_ref()
+                    .and_then(perch_core::BitbucketAccount::id)
+                    .is_some()
+            });
+            {
+                let mut known = known_reviewers.borrow_mut();
+                for user in &candidates {
+                    known.insert(
+                        user.reviewer_id().to_owned(),
+                        perch_core::Reviewer {
+                            login: user.login.clone(),
+                            avatar_url: user.avatar_url.clone(),
+                            bitbucket_account: user.bitbucket_account.clone(),
+                        },
+                    );
+                }
+            }
+            let users_for_menu = Rc::new(candidates);
+            let known = known_reviewers.clone();
+            let selection = selected.clone();
+            let set = set.clone();
+            let current = selection.borrow().clone();
+            let choose = Rc::new(move |id: String, request: bool| {
+                let mut selected = selection.borrow_mut();
+                selected.retain(|user| user.reviewer_id() != id);
+                if request {
+                    if let Some(user) = known.borrow().get(&id).cloned() {
+                        selected.push(user);
+                    }
+                }
+                set(id, request);
+            });
+            request_reviewer_menu(
+                author.as_deref(),
+                &current,
+                &[],
+                &users_for_menu,
+                true,
+                choose,
+            )
+            .empty_text(empty_text)
+        });
+    }
+    request_reviewer_menu(
+        author.as_deref(),
+        &requested,
+        &past_reviewers_of(state),
+        &users,
+        false,
+        set,
+    )
 }
 
 /// The Request menu: currently requested reviewers first, then past
@@ -4407,7 +4289,7 @@ pub(crate) mod tests {
     fn the_description_heads_the_page_and_the_summary_is_conversation_s_alone() {
         let (mut harness, _, state) = pull_request_harness();
         // With no notice over it, the description heads the page, with
-        // its title, its byline and its properties bar.
+        // its title and its byline.
         let column = rect(&harness, "conversation column");
         let summary = rect(&harness, "card:description");
         assert_eq!(
@@ -4416,56 +4298,17 @@ pub(crate) mod tests {
             "the description at {summary:?} is not at the top of the page {column:?}"
         );
         assert_eq!(rect(&harness, "item summary").height(), 0.0);
-        // A pull request with a checkout and passing checks: the title,
-        // then who opened it and the number on the byline under it, then
-        // the bar: the state's button, the status group with the checks,
-        // and the churn, each centred on it. The rest is in the bar's
-        // details.
         assert!(rows_shown(&harness).is_empty());
         let heading = rect(&harness, "item heading");
         let byline = rect(&harness, "description byline");
-        let bar = rect(&harness, "properties bar");
-        assert!(within(heading, summary) && within(byline, summary) && within(bar, summary));
-        assert!(
-            heading.y1 <= byline.y0,
-            "{heading:?} is not over {byline:?}"
-        );
-        assert!(byline.y1 <= bar.y0, "{byline:?} is not over {bar:?}");
-        assert_eq!(heading.x0, summary.x0, "the title is in from the page");
-        let mut last = byline.x0;
-        for part in ["author", "repository line"] {
-            let r = rect(&harness, part);
-            assert!(within(r, byline), "{part} at {r:?} is off the byline");
-            assert!(
-                r.x0 >= last,
-                "{part} at {r:?} is not after what is before it"
-            );
-            last = r.x1;
-        }
-        assert_eq!(bar.height(), theme::PROPERTY_HEIGHT, "the bar at {bar:?}");
-        let mut last = bar.x0;
-        for part in ["state pill", "status group", "checks status", "churn"] {
-            let r = rect(&harness, part);
-            assert!(within(r, bar), "{part} at {r:?} is not on the bar {bar:?}");
-            assert!(
-                r.x0 >= last || part == "checks status",
-                "{part} at {r:?} is not after what is before it"
-            );
-            assert!(
-                (r.center().y - bar.center().y).abs() < 0.01,
-                "{part} at {r:?} is not centred on the bar {bar:?}"
-            );
-            last = r.x1;
-        }
-        assert_eq!(rect(&harness, "state pill").x0, bar.x0);
-        assert!(within(
-            rect(&harness, "checks status"),
-            rect(&harness, "status group")
-        ));
-
-        // The details have the branches and the worktree, each a row a
-        // line tall, its name in the column at the left and its value
-        // after the column.
+        assert!(within(heading, summary) && within(byline, summary));
+        assert!(heading.y1 <= byline.y0);
+        assert_eq!(heading.x0, summary.x0);
+        let author = rect(&harness, "author");
+        let status = rect(&harness, "status group");
+        assert!(within(author, byline) && within(status, byline) && author.x1 <= status.x0);
+        assert!(named(harness.root_id(), "state pill").is_none());
+        assert!(within(rect(&harness, "churn"), rect(&harness, "Code pill")));
         open_details(&mut harness, state);
         assert_eq!(rows_shown(&harness), ["Branch", "Worktree"]);
         let details = rect(&harness, "item details");
@@ -4482,11 +4325,11 @@ pub(crate) mod tests {
             assert!(within(v, r), "{value} at {v:?} is not in its row {r:?}");
             assert_eq!(
                 v.x0,
-                r.x0 + theme::SUMMARY_NAME_WIDTH,
+                r.x0 + ICON_COLUMN,
                 "{value} at {v:?} is not after the name column"
             );
         }
-        crate::ui::agents::dropdown::close(state, false);
+        close_details(state, false);
 
         // Files has none of it: the page is Conversation's alone.
         state.tab.set(ItemTab::Code);
@@ -4525,8 +4368,8 @@ pub(crate) mod tests {
                 "Branch",
                 "Worktree",
                 "Reviewers",
-                "Labels",
                 "Assignees",
+                "Labels",
                 "Milestone"
             ]
         );
@@ -4550,32 +4393,35 @@ pub(crate) mod tests {
             "the last reviewer at {last:?} is past the edge"
         );
         assert!(
-            last.x0 >= row.x0 + theme::SUMMARY_NAME_WIDTH,
+            last.x0 >= row.x0 + ICON_COLUMN,
             "the last reviewer at {last:?} wrapped under the name"
         );
         let name = rect(&harness, "summary name Reviewers");
-        assert_eq!((name.y0, name.height()), (row.y0, theme::SUMMARY_ROW));
+        assert_eq!(name.height(), theme::SUMMARY_ROW);
+        assert!(name.y0 >= row.y0 && name.y0 <= first.y0 && first.y1 <= name.y1);
         // The rows under it follow it whole.
-        let labels = rect(&harness, "summary row Labels");
-        assert_eq!(labels.y0, row.y1);
+        let assignees = rect(&harness, "summary row Assignees");
+        assert_eq!(assignees.y0, row.y1);
     }
 
     #[test]
     fn an_issue_has_its_status_and_number_and_nothing_an_issue_cannot_have() {
         let (mut harness, _, state) = issue_harness();
         let byline = rect(&harness, "description byline");
-        assert!(within(rect(&harness, "repository line"), byline));
+        assert!(within(
+            rect(&harness, "item reference"),
+            rect(&harness, "details-button")
+        ));
         assert!(within(rect(&harness, "author"), byline));
-        // The bar has the state alone: no checks, review or merge, and no
-        // churn.
-        let bar = rect(&harness, "properties bar");
-        assert!(within(rect(&harness, "state pill"), bar));
         assert_eq!(rect(&harness, "status group").width(), 0.0);
-        assert!(named(harness.root_id(), "checks status").is_none());
-        assert!(named(harness.root_id(), "churn").is_none());
+        assert_eq!(rect(&harness, "code churn").width(), 0.0);
         // The details have no branch and no worktree: its page on
         // GitHub, and Start Work where the worktree would be.
         open_details(&mut harness, state);
+        assert!(within(
+            rect(&harness, "state pill"),
+            rect(&harness, "details head")
+        ));
         assert_eq!(rows_shown(&harness), ["Worktree"]);
         assert!(rect(&harness, "details head").height() > 0.0);
         assert!(named(harness.root_id(), "worktree menu").is_none());
@@ -4584,7 +4430,7 @@ pub(crate) mod tests {
         assert!(within(start, row), "{start:?} is not on {row:?}");
         assert_eq!(
             start.x0,
-            row.x0 + theme::SUMMARY_NAME_WIDTH,
+            row.x0 + ICON_COLUMN,
             "Start Work at {start:?} is not after the name column"
         );
     }
@@ -4604,7 +4450,7 @@ pub(crate) mod tests {
         harness.paint();
         let notice = rect(&harness, "item notice");
         let summary = rect(&harness, "item summary");
-        let branch = rect(&harness, "properties bar");
+        let branch = rect(&harness, "description byline");
         assert!(
             within(notice, summary),
             "{notice:?} is not in the summary {summary:?}"
@@ -4901,7 +4747,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             button.x0,
-            row.x0 + theme::SUMMARY_NAME_WIDTH,
+            row.x0 + ICON_COLUMN,
             "with nobody assigned, Assign is where the values start"
         );
     }
@@ -5180,7 +5026,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             button.x0,
-            row.x0 + theme::SUMMARY_NAME_WIDTH,
+            row.x0 + ICON_COLUMN,
             "with no reviewers yet, Request is where the values start"
         );
 
@@ -5345,7 +5191,7 @@ pub(crate) mod tests {
         let details = rect(&harness, "item details");
         let head = rect(&harness, "details head");
         assert_eq!(head.y0, details.y0, "the line is not on top");
-        assert!(rect(&harness, "details name").width() > 0.0);
+        assert!(within(rect(&harness, "state pill"), head));
         let branch = rect(&harness, "summary row Branch");
         assert!(head.y1 <= branch.y0, "{head:?} is not over {branch:?}");
         for name in ["open on github", "copy link"] {
@@ -5360,17 +5206,17 @@ pub(crate) mod tests {
         crate::ui::widgets::copied();
         press(&mut harness, "open on github");
         assert_eq!(crate::ui::widgets::opened(), [page]);
-        assert!(!state.agents_dropdown_open.get(), "the details stayed");
+        assert!(!state.details_open.get(), "the details stayed");
 
         open_details(&mut harness, state);
         press(&mut harness, "copy link");
         assert_eq!(crate::ui::widgets::copied(), [page]);
-        assert!(!state.agents_dropdown_open.get(), "the details stayed");
+        assert!(!state.details_open.get(), "the details stayed");
 
         open_details(&mut harness, state);
         press(&mut harness, "copy branch name");
         assert_eq!(crate::ui::widgets::copied(), ["feature"]);
-        assert!(!state.agents_dropdown_open.get(), "the details stayed");
+        assert!(!state.details_open.get(), "the details stayed");
 
         // A worktree of the reader's own is nowhere on GitHub: no line,
         // and its branch is still copied.
@@ -5392,7 +5238,7 @@ pub(crate) mod tests {
         open_details(&mut harness, state);
         press(&mut harness, "start-work");
         assert!(app.start_work_confirm.with(Option::is_some));
-        assert!(!state.agents_dropdown_open.get(), "the details stayed");
+        assert!(!state.details_open.get(), "the details stayed");
 
         // With a worktree, the row is the worktree's, and its menu has
         // Start Work.
@@ -5507,9 +5353,9 @@ pub(crate) mod tests {
         };
 
         open_details(&mut harness, state);
-        assert_eq!(rows_shown(&harness), ["Inbox", "Branch", "Worktree"]);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Inbox"]);
         let row = rect(&harness, "summary row Inbox");
-        let mut last = row.x0 + theme::SUMMARY_NAME_WIDTH;
+        let mut last = row.x0;
         for name in ["inbox-done", "inbox-snooze", "inbox-more"] {
             let r = rect(&harness, name);
             assert!(within(r, row), "{name} at {r:?} is not on {row:?}");
@@ -5524,20 +5370,22 @@ pub(crate) mod tests {
         sent();
         press(&mut harness, "inbox-done");
         assert_eq!(sent(), [("done", "10".to_string())]);
-        assert!(!state.agents_dropdown_open.get(), "the details stayed");
+        assert!(!state.details_open.get(), "the details stayed");
 
-        // Done, as the backend answers: the row says where it went, and
-        // brings it back.
+        // Reopen the item after Done closed it. Its details now offer Restore.
         state.item.set(Some(item.clone()));
+        state.pull_request.set(Some(Arc::new(pull_request(812))));
+        state.ready.set(true);
+        state.phase.set(crate::review::model::Phase::Ready);
         app.notifications.set(Vec::new());
         app.done_notifications.set(vec![thread("10", 812)]);
         open_details(&mut harness, state);
-        assert_eq!(rows_shown(&harness), ["Inbox", "Branch", "Worktree"]);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Inbox"]);
         assert!(named(harness.root_id(), "inbox-done").is_none());
         assert!(named(harness.root_id(), "Label: \"Done\"").is_some());
         press(&mut harness, "inbox-restore");
         assert_eq!(sent(), [("restore", "10".to_string())]);
-        assert!(state.agents_dropdown_open.get(), "the details went");
+        assert!(state.details_open.get(), "the details went");
 
         // Snoozed says until when.
         let mut snoozed = thread("10", 812);
@@ -5969,14 +5817,16 @@ pub(crate) mod tests {
         ));
     }
 
-    /// The repository and number on the byline open the pull request on
-    /// github.com.
     #[test]
-    fn the_status_rows_number_opens_the_pull_request() {
-        let (mut harness, ..) = pull_request_harness();
-        let repo = rect(&harness, "repository line");
+    fn the_number_opens_details_with_the_forge_link() {
+        let (mut harness, _, state) = pull_request_harness();
+        let number = rect(&harness, "item reference");
+        harness.click(number.center().x, number.center().y);
+        harness.rebuild();
+        harness.paint();
+        assert!(state.details_open.get());
         crate::ui::widgets::opened();
-        harness.click(repo.center().x, repo.center().y);
+        press(&mut harness, "open on github");
         assert_eq!(
             crate::ui::widgets::opened(),
             ["https://github.com/slatedb/slatedb/pull/812"]
@@ -6505,10 +6355,7 @@ pub(crate) mod tests {
         assert_eq!(line(&rollup(CheckState::Unknown)), None);
     }
 
-    /// The checks are the first of the bar's status group, with no row of
-    /// their own, reading the live overview's checks once they come over
-    /// the cached rollup; and none of Merge's controls in the head: they
-    /// are the item bar's.
+    /// The byline picks up live checks without duplicating Merge.
     #[test]
     fn the_checks_lead_the_status_group_and_the_summary_has_no_merge() {
         let (mut harness, _, state) = pull_request_harness();
@@ -6518,14 +6365,8 @@ pub(crate) mod tests {
             Some((Tone::Good, "Checks passed".into()))
         );
         let group = rect(&harness, "status group");
-        let glyph = rect(&harness, "checks status");
-        // Inside the group's ring.
-        assert_eq!(glyph.height(), theme::PROPERTY_HEIGHT - 2.0);
-        assert_eq!(
-            (glyph.x0, glyph.x1),
-            (group.x0 + 1.0, group.x1 - 1.0),
-            "{glyph:?} is not the whole of the group {group:?}"
-        );
+        assert!(within(group, rect(&harness, "description byline")));
+        assert!(named(harness.root_id(), "Checks passed").is_some());
 
         // The overview brings the review and the merge after it.
         state
@@ -6534,7 +6375,7 @@ pub(crate) mod tests {
         harness.rebuild();
         harness.paint();
         assert_eq!(checks_say(state), Some((Tone::Good, "14 passed".into())));
-        let glyph = rect(&harness, "checks status");
+        let glyph = rect(&harness, "status group");
 
         state
             .pull_request_overview
@@ -6551,7 +6392,7 @@ pub(crate) mod tests {
             Some("clippy failed".into())
         );
         // In the same place, whatever it says.
-        assert_eq!(rect(&harness, "checks status").origin(), glyph.origin());
+        assert_eq!(rect(&harness, "status group").origin(), glyph.origin());
 
         let mut running = checks_of(&[], 2);
         running
@@ -6567,19 +6408,7 @@ pub(crate) mod tests {
             checks_say(state),
             Some((Tone::Waiting, "Checks running".into()))
         );
-        // Its arrow goes round while they run, and only then.
-        let turns = |harness: &floem::headless::HeadlessHarness| {
-            let status = named(harness.root_id(), "checks status").expect("no checks status");
-            named(status, "turning arrow").is_some()
-        };
-        assert!(turns(&harness), "running checks' arrow stands still");
-        state
-            .pull_request_overview
-            .set(Some(Arc::new(overview(checks_of(&[], 14)))));
-        harness.rebuild();
-        harness.paint();
-        assert!(!turns(&harness), "passed checks' glyph turns");
-
+        assert!(named(harness.root_id(), "Checks running").is_some());
         // Merge is the item bar's, and the checks' detail their menu:
         // the head says whether it merges cleanly, and has none of
         // Merge's controls.
@@ -6604,7 +6433,7 @@ pub(crate) mod tests {
         let (mut harness, _, state) = pull_request_harness();
         // Before GitHub lists them, the rollup has only its verdict.
         assert_eq!(
-            checks_menu(state).outline(),
+            checks_menu(state, Menu::new()).outline(),
             [
                 "(The list of checks hasn't loaded)",
                 "—",
@@ -6626,7 +6455,7 @@ pub(crate) mod tests {
         harness.rebuild();
         harness.paint();
         assert_eq!(
-            checks_menu(state).outline(),
+            checks_menu(state, Menu::new()).outline(),
             [
                 "clippy",
                 "fmt",
@@ -6638,7 +6467,7 @@ pub(crate) mod tests {
             ]
         );
 
-        let pill = rect(&harness, "checks status").center();
+        let pill = rect(&harness, "status group").center();
         harness.click(pill.x, pill.y);
         for _ in 0..3 {
             harness.rebuild();
@@ -6664,7 +6493,7 @@ pub(crate) mod tests {
             .set(Some(Arc::new(overview(checks_of(&["clippy"], 40)))));
         harness.rebuild();
         harness.paint();
-        let pill = rect(&harness, "checks status").center();
+        let pill = rect(&harness, "status group").center();
         harness.click(pill.x, pill.y);
         for _ in 0..4 {
             harness.rebuild();
@@ -6678,18 +6507,14 @@ pub(crate) mod tests {
         crate::ui::menu::close();
     }
 
-    /// The review and the merge each have a place of their own after the
-    /// checks in the status group, once the overview has come: green when
-    /// the pull request is approved and merges cleanly, yellow while a
-    /// review is needed, red for changes asked for or conflicts.
     #[test]
-    fn the_review_and_the_merge_each_have_a_place_after_the_checks() {
+    fn the_byline_tracks_the_review_and_merge_across_refreshes() {
         let (mut harness, app, state) = pull_request_harness();
-        let gone = |harness: &floem::headless::HeadlessHarness, name: &str| {
-            named(harness.root_id(), name).is_none()
+        let status_says = |harness: &floem::headless::HeadlessHarness, text: &str| {
+            let status = named(harness.root_id(), "status group").unwrap();
+            assert!(named(status, text).is_some(), "expected {text} in status");
         };
-        assert!(gone(&harness, "review status"), "nothing yet");
-        assert!(gone(&harness, "merge status"), "nothing yet");
+        status_says(&harness, "Checks passed");
 
         // Approved and mergeable: both green, in order after the checks.
         state
@@ -6702,27 +6527,8 @@ pub(crate) mod tests {
             merge_standing(state),
             standing(Tone::Good, "No conflicts with main")
         );
-        let group = rect(&harness, "status group");
-        let mut last = group.x0 + 1.0;
-        for part in ["checks status", "review status", "merge status"] {
-            let r = rect(&harness, part);
-            assert!(
-                within(r, group),
-                "{part} at {r:?} is off the group {group:?}"
-            );
-            assert_eq!(r.x0, last, "{part} at {r:?} does not follow what is before");
-            last = r.x1;
-        }
-        assert_eq!(
-            last,
-            group.x1 - 1.0,
-            "the three do not fill the group {group:?}"
-        );
-        assert!(
-            rect(&harness, "churn").x0 >= group.x1,
-            "the churn is not after the group"
-        );
-        let places = rect(&harness, "review status").origin();
+        status_says(&harness, "Approved");
+        let places = rect(&harness, "status group").origin();
 
         let mut waiting = overview(checks_of(&[], 1));
         waiting.review_decision = Some(perch_core::ReviewDecision::ReviewRequested);
@@ -6731,7 +6537,7 @@ pub(crate) mod tests {
         harness.paint();
         assert_eq!(
             review_standing(state),
-            standing(Tone::Waiting, "Review required")
+            standing(Tone::Waiting, "Needs approval")
         );
 
         let mut blocked = overview(checks_of(&[], 1));
@@ -6750,14 +6556,8 @@ pub(crate) mod tests {
             merge_standing(state),
             standing(Tone::Bad, "Conflicts with main")
         );
-        // In order whatever it says: the review where it was, the merge
-        // right after it.
-        assert_eq!(rect(&harness, "review status").origin(), places);
-        assert_eq!(
-            rect(&harness, "merge status").x0,
-            rect(&harness, "review status").x1
-        );
-        // The merge's word is short; its base is under the pointer.
+        assert_eq!(rect(&harness, "status group").origin(), places);
+        status_says(&harness, "Changes requested");
         assert_eq!(merge_word(Tone::Bad), "Conflicts");
         assert_eq!(merge_word(Tone::Good), "No conflicts");
 
@@ -6770,8 +6570,7 @@ pub(crate) mod tests {
         state.pull_request_overview.set(Some(Arc::new(unknown)));
         harness.rebuild();
         harness.paint();
-        assert!(gone(&harness, "review status"));
-        assert!(gone(&harness, "merge status"));
+        status_says(&harness, "1 passed");
         state
             .pull_request_overview
             .set(Some(Arc::new(blocked.clone())));
@@ -6847,7 +6646,7 @@ pub(crate) mod tests {
         state.pull_request_overview.set(None);
         harness.rebuild();
         harness.paint();
-        assert!(!gone(&harness, "merge status"), "the glyph went meanwhile");
+        status_says(&harness, "Changes requested");
 
         // Closed or merged, there is nothing left to be ready for, though
         // GitHub's overview still says approved and no conflicts.
@@ -6862,31 +6661,30 @@ pub(crate) mod tests {
                 .set(Some(Arc::new(overview(checks_of(&[], 1)))));
             harness.rebuild();
             harness.paint();
-            for name in ["review status", "merge status"] {
-                assert!(
-                    gone(&harness, name),
-                    "{name} on a closed pull request, merged {merged}"
-                );
-            }
+            status_says(&harness, "1 passed");
+            assert!(merge_standing(state).is_none());
+            assert!(review_standing(state).is_none());
         }
     }
 
-    /// The meter shares its width between the lines added and removed in
-    /// proportion, a pixel apart, and a side with any lines keeps a pixel
-    /// of its own however few they are.
     #[test]
-    fn the_churn_meter_shares_its_width_in_proportion() {
-        let whole = theme::CHURN_METER_WIDTH;
-        assert_eq!(meter_split(0, 0), None);
-        assert_eq!(meter_split(5, 0), Some((whole, 0.0)));
-        assert_eq!(meter_split(0, 5), Some((0.0, whole)));
-        assert_eq!(meter_split(190, 107), Some((20.0, 11.0)));
-        assert_eq!(meter_split(10_000, 1), Some((whole - 2.0, 1.0)));
-        assert_eq!(meter_split(1, 10_000), Some((1.0, whole - 2.0)));
-        for (a, d) in [(1, 1), (3, 97), (42, 8), (1204, 388)] {
-            let (added, removed) = meter_split(a, d).unwrap();
-            assert_eq!(added + removed + 1.0, whole, "{a}/{d}");
-        }
+    fn the_byline_shows_blockers_before_pending_work_and_success() {
+        let approval = standing(Tone::Waiting, "Needs approval");
+        let passed = standing(Tone::Good, "Passed");
+        let conflicts = standing(Tone::Bad, "Conflicts");
+        assert_eq!(primary_status(None, None, None), None);
+        assert_eq!(
+            primary_status(approval.clone(), passed.clone(), None),
+            approval
+        );
+        assert_eq!(
+            primary_status(approval.clone(), passed, conflicts.clone()),
+            conflicts
+        );
+        assert_eq!(
+            primary_status(approval, standing(Tone::Bad, "clippy failed"), None),
+            standing(Tone::Bad, "clippy failed")
+        );
     }
 
     /// The description is the page's document, not a box: no frame round
@@ -6910,86 +6708,15 @@ pub(crate) mod tests {
         id.get_visual_rect_no_clip().width()
     }
 
-    /// The hairline at a property's left, inside the view named `name`.
-    fn divider_of(harness: &floem::headless::HeadlessHarness, name: &str) -> f64 {
-        let property = named(harness.root_id(), name).unwrap_or_else(|| panic!("no {name}"));
-        width_of(named(property, "property divider").expect("no divider"))
-    }
-
-    /// A hairline stands between two properties of the group, not before
-    /// the first, and goes while the one beside it is under the pointer.
-    /// With no checks the review leads the group, with none before it.
     #[test]
-    fn a_hairline_parts_two_properties_and_goes_beside_the_one_lit() {
-        let (mut harness, _, state) = pull_request_harness();
-        let mut conflicting = overview(checks_of(&[], 1));
-        // Conflicts, for a reader who may merge, light under the pointer.
-        conflicting.mergeable = perch_core::MergeableState::Conflicting;
-        state
-            .pull_request_overview
-            .set(Some(Arc::new(conflicting.clone())));
-        harness.rebuild();
-        harness.paint();
-        assert_eq!(divider_of(&harness, "checks status"), 0.0);
-        assert_eq!(divider_of(&harness, "review status"), 1.0);
-        assert_eq!(divider_of(&harness, "merge status"), 1.0);
-
-        // The checks under the pointer: the hairline after them goes.
-        let lit = rect(&harness, "checks status").center();
-        harness.pointer_move(lit.x, lit.y);
-        harness.rebuild();
-        harness.paint();
-        assert_eq!(divider_of(&harness, "review status"), 0.0);
-        assert_eq!(divider_of(&harness, "merge status"), 1.0);
-        harness.pointer_move(0.0, 0.0);
-        harness.rebuild();
-        harness.paint();
-        assert_eq!(divider_of(&harness, "review status"), 1.0);
-
-        // No checks: the review leads, the merge still follows a line.
-        state.checks.set(None);
-        let mut unchecked = conflicting;
-        unchecked.checks = Checks {
-            state: CheckState::Unknown,
-            url: None,
-            runs: Vec::new(),
-        };
-        state.pull_request_overview.set(Some(Arc::new(unchecked)));
-        harness.rebuild();
-        harness.paint();
-        assert!(named(harness.root_id(), "checks status").is_none());
-        assert_eq!(divider_of(&harness, "review status"), 0.0);
-        assert_eq!(divider_of(&harness, "merge status"), 1.0);
-    }
-
-    /// The churn has its meter after it, as wide as the meter is, the
-    /// lines added and removed sharing it as `meter_split` says.
-    #[test]
-    fn the_churn_has_its_meter_after_it() {
+    fn the_code_switch_carries_the_churn() {
         let mut pull = pull_request(812);
         (pull.additions, pull.deletions) = (190, 107);
         let (harness, ..) = pull_request_harness_with(pull);
-        let both = rect(&harness, "lines added and removed");
         let churn = rect(&harness, "churn");
-        let meter = rect(&harness, "lines meter");
-        assert!(
-            within(meter, both) && meter.x0 >= churn.x1,
-            "{churn:?} {meter:?}"
-        );
-        assert_eq!(meter.width(), theme::CHURN_METER_WIDTH);
-        let bars: Vec<f64> = named(harness.root_id(), "lines meter")
-            .unwrap()
-            .children()
-            .into_iter()
-            .map(width_of)
-            .collect();
-        let (added, removed) = meter_split(190, 107).unwrap();
-        assert_eq!(bars, [added, removed]);
+        assert!(churn.width() > 0.0 && within(churn, rect(&harness, "Code pill")));
     }
 
-    /// A failing check with a long name gives way in the bar rather than
-    /// run the group past the column: its word ends in an ellipsis, and
-    /// the review and the merge stay on the bar.
     #[test]
     fn a_long_check_name_gives_way_rather_than_run_past_the_column() {
         let (mut harness, _, state) = pull_request_harness();
@@ -6999,20 +6726,8 @@ pub(crate) mod tests {
             .set(Some(Arc::new(overview(checks_of(&[long.trim()], 3)))));
         harness.rebuild();
         harness.paint();
-        let bar = rect(&harness, "properties bar");
-        for part in [
-            "status group",
-            "checks status",
-            "review status",
-            "merge status",
-        ] {
-            let r = rect(&harness, part);
-            assert!(
-                r.x1 <= bar.x1 + 0.5,
-                "{part} at {r:?} runs past the bar {bar:?}"
-            );
-        }
-        assert!(rect(&harness, "merge status").width() > 0.0);
+        let status = rect(&harness, "status group");
+        assert!(status.width() > 0.0 && within(status, rect(&harness, "description byline")));
     }
 
     /// The title wraps the same whether or not the pointer is on the
@@ -7030,7 +6745,7 @@ pub(crate) mod tests {
         assert_eq!(rect(&harness, "item heading"), at_rest);
         let row = rect(&harness, "title row");
         assert!(
-            at_rest.x1 <= row.x1 - ACTIONS_WIDTH,
+            at_rest.x1 <= row.x1 && at_rest.y1 <= rect(&harness, "description byline").y0,
             "the title at {at_rest:?} runs into the actions' room in {row:?}"
         );
     }
@@ -7114,7 +6829,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn as_of_shows_after_the_repository_and_its_button_refreshes_the_item() {
+    fn the_timestamp_in_details_refreshes_the_item() {
         let now: jiff::Timestamp = "2026-09-20T12:15:00Z".parse().unwrap();
         let fifteen_ago: jiff::Timestamp = "2026-09-20T12:00:00Z".parse().unwrap();
         let three_hours_ago: jiff::Timestamp = "2026-09-20T09:15:00Z".parse().unwrap();
@@ -7127,6 +6842,7 @@ pub(crate) mod tests {
         let (backend, mut commands) = Backend::recording();
         let (mut harness, state) = pull_request_window(app, pull_request(812), backend);
 
+        open_details(&mut harness, state);
         // Hidden until a fetch timestamp arrives.
         assert_eq!(rect(&harness, "as of group").width(), 0.0);
 
@@ -7142,8 +6858,8 @@ pub(crate) mod tests {
         harness.rebuild();
         harness.paint();
 
-        let byline = rect(&harness, "description byline");
-        let repo = rect(&harness, "repository line");
+        let byline = rect(&harness, "details head");
+        let repo = rect(&harness, "state pill");
         let as_of = rect(&harness, "as of label");
         let refresh = rect(&harness, "as of refresh");
         assert!(within(as_of, byline), "{as_of:?} is not on {byline:?}");
@@ -7416,7 +7132,7 @@ pub(crate) mod tests {
         std::iter::from_fn(|| commands.try_recv().ok()).for_each(drop);
         press(&mut harness, "details-open-pull-request");
         settle(&mut harness);
-        assert!(!state.agents_dropdown_open.get(), "details stayed open");
+        assert!(!state.details_open.get(), "details stayed open");
         assert!(
             named(harness.root_id(), "open-pull-request-title").is_some(),
             "form did not unfold"
@@ -7439,10 +7155,7 @@ pub(crate) mod tests {
         let btn = named(harness.root_id(), "details-open-pull-request").unwrap();
         assert!(named(btn, "Label: \"Pushing…\"").is_some());
         press(&mut harness, "details-open-pull-request");
-        assert!(
-            state.agents_dropdown_open.get(),
-            "disabled button closed details"
-        );
+        assert!(state.details_open.get(), "disabled button closed details");
 
         // Once a pull request is attached, the row goes away.
         state.pull_step.set(None);
@@ -7522,7 +7235,7 @@ pub(crate) mod tests {
         press(&mut harness, "details-open-pull-request");
         settle(&mut harness);
         assert_eq!(state.tab.get(), ItemTab::Conversation);
-        assert!(!state.agents_dropdown_open.get());
+        assert!(!state.details_open.get());
         let page = rect(&harness, "conversation");
         let form = rect(&harness, "open-pull-request");
         assert!(
@@ -7615,5 +7328,157 @@ pub(crate) mod tests {
             name_label.x1 + 6.0 <= button_rect.x0,
             "Merge request label {name_label:?} is too close to button {button_rect:?}"
         );
+    }
+
+    #[test]
+    fn details_state_actions_close_details_and_reveal_the_target_surface() {
+        use crate::ui::agents::test_support::settle;
+
+        let mut pull = pull_request(812);
+        pull.state = "closed".into();
+        let (mut harness, app, state) = pull_request_harness_with(pull);
+        let mut ov = overview(checks_of(&[], 0));
+        ov.viewer_can_update_change = Some(true);
+        state.pull_request_overview.set(Some(Arc::new(ov)));
+        state.show_tab(crate::review::model::ItemTab::Code);
+        settle(&mut harness);
+
+        open_details(&mut harness, state);
+        assert!(state.details_open.get());
+        press(&mut harness, "state pill");
+        press(&mut harness, "menu-row:Convert to issue…");
+        settle(&mut harness);
+        assert!(
+            !state.details_open.get(),
+            "Convert to issue left details open"
+        );
+        assert_eq!(state.tab.get(), crate::review::model::ItemTab::Conversation);
+        assert!(
+            app.issue_drafts
+                .with(|d| d.get("pr").is_some_and(|draft| draft.unfolded)),
+            "Convert to issue did not unfold"
+        );
+
+        // On an open issue, Close as duplicate closes details before opening the
+        // search popup so Escape dismisses the popup rather than a hidden details sheet.
+        let (mut harness, _app, state) = issue_harness();
+        state.issue_closable.set(Some(true));
+        settle(&mut harness);
+        open_details(&mut harness, state);
+        press(&mut harness, "state pill");
+        press(&mut harness, "menu-row:Close as duplicate…");
+        settle(&mut harness);
+        assert!(
+            !state.details_open.get(),
+            "Close as duplicate left details open"
+        );
+        assert!(state.close_menu.with(Option::is_some));
+        harness.dispatch_event(floem::event::Event::Key(floem::prelude::KeyboardEvent {
+            state: floem::prelude::KeyState::Down,
+            key: floem::prelude::Key::Named(floem::prelude::NamedKey::Escape),
+            code: floem::prelude::Code::Escape,
+            location: Default::default(),
+            modifiers: floem::prelude::Modifiers::empty(),
+            repeat: false,
+            is_composing: false,
+        }));
+        settle(&mut harness);
+        assert!(state.close_menu.with(Option::is_none));
+    }
+
+    #[test]
+    fn details_dividers_skip_empty_leading_sections_and_short_worktree_sanitizes() {
+        use crate::ui::agents::test_support::settle;
+
+        assert_eq!(
+            short_worktree_name("slatedb__slatedb__perch-pr-2340", "perch/pr-2340"),
+            "perch-pr-2340"
+        );
+        assert_eq!(
+            short_worktree_name("slatedb__slatedb__fix-a-b", "fix/a:b"),
+            "fix-a-b"
+        );
+        assert_eq!(
+            short_worktree_name("slatedb__slatedb", "main"),
+            "slatedb__slatedb"
+        );
+
+        // An item whose sole visible row is Inbox draws no extra divider below details head.
+        let (mut harness, app, state) = issue_harness();
+        let mut notif = thread("n-1", 400);
+        notif.subject.kind = perch_core::SubjectKind::Issue;
+        notif.subject.url = Some("https://api.github.com/repos/slatedb/slatedb/issues/400".into());
+        app.notifications.set(vec![notif]);
+        state.item.update(|item| {
+            if let Some(i) = item.as_mut() {
+                let mut bare = (**i).clone();
+                bare.checkout = None;
+                bare.archived_at = Some("2026-09-20T12:00:00Z".parse().unwrap());
+                *i = Arc::new(bare);
+            }
+        });
+        settle(&mut harness);
+        open_details(&mut harness, state);
+        assert_eq!(rows_shown(&harness), ["Inbox"]);
+        let mut visible_dividers = 0;
+        fn count_dividers(id: floem::ViewId, out: &mut usize) {
+            if id.debug_name().contains("details divider")
+                && id.get_visual_rect_no_clip().height() > 0.0
+            {
+                *out += 1;
+            }
+            for child in id.children() {
+                count_dividers(child, out);
+            }
+        }
+        count_dividers(harness.root_id(), &mut visible_dividers);
+        assert_eq!(
+            visible_dividers, 0,
+            "bare Inbox row drew a redundant divider"
+        );
+
+        // Opening New Work closes the Details popover.
+        crate::ui::new_work::open(app, &Backend::detached());
+        settle(&mut harness);
+        assert!(!state.details_open.get());
+
+        // A merged PR with Labels and no Reviewers still draws one divider between git and metadata.
+        let mut merged = pull_request(812);
+        merged.merged = true;
+        merged.labels = vec![perch_core::Label {
+            name: "bug".into(),
+            color: "d73a4a".into(),
+        }];
+        let (mut harness, _app, state) = pull_request_harness_with(merged);
+        open_details(&mut harness, state);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Labels"]);
+        let mut merged_dividers = 0;
+        count_dividers(harness.root_id(), &mut merged_dividers);
+        assert_eq!(
+            merged_dividers, 1,
+            "missing divider between git rows and metadata without Reviewers"
+        );
+    }
+
+    #[test]
+    fn non_open_states_and_narrow_churn_stay_visible_in_the_byline() {
+        use crate::ui::agents::test_support::settle;
+
+        let mut draft = pull_request(812);
+        draft.draft = true;
+        let (mut harness, app, _state) = pull_request_harness_with(draft);
+        assert!(rect(&harness, "byline state").width() > 0.0);
+        assert!(named(harness.root_id(), "Label: \"Draft\"").is_some());
+
+        // At wide width churn sits in the Code pill; below CHURN_MIN_PANE it
+        // falls back to Conversation's byline instead of disappearing.
+        assert!(rect(&harness, "code churn").width() > 0.0);
+        assert_eq!(rect(&harness, "byline churn").width(), 0.0);
+        let narrow = theme::SIDEBAR_WIDTH + crate::review::switch::CHURN_MIN_PANE - 40.0;
+        harness.set_size(narrow, 800.0);
+        app.window_width.set(narrow);
+        settle(&mut harness);
+        assert_eq!(rect(&harness, "code churn").width(), 0.0);
+        assert!(rect(&harness, "byline churn").width() > 0.0);
     }
 }

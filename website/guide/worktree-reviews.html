@@ -86,7 +86,7 @@
 <h2 id="choose-your-reviewers"><span id="the-review-popover"></span>Choose your reviewers</h2>
 <p>Open <b>Review → Settings</b>. Check the agents you want, choose a model and effort for each, then click <b>Run review</b>. An unavailable agent shows the reason.</p>
 <figure class="plate-frame"><picture><source media="(prefers-color-scheme: dark)" srcset="../img/guide/reviewers-dark.png"><img src="../img/guide/reviewers-light.png" width="437" height="502" loading="lazy" alt="Review menu with Claude and Codex selected, model and effort controls, a Changes selector, and Run review"></picture></figure>
-<p>On a PR, click <b>Open</b> beside <b>Your review</b> to check drafts, edit the summary, and choose a verdict. The toolbar shows run progress and counts drafts. Worktrees without a PR show only agent settings.</p>
+<p>On a PR, switch between <b>Your review</b> and <b>Agents</b> in the Review popover to check drafts, edit the summary, and choose a verdict. The Review button counts your drafts, while active review progress appears in the bottom activity strip. Worktrees without a PR show only agent settings.</p>
 <h2 id="choose-what-to-review"><span id="diff-scopes-and-instructions"></span>Choose what to review</h2>
 <p>All selected agents review the same diff, from the last commit shared with the base branch to the endpoint you choose in <b>Changes</b>. This works on Perch-created and registered worktrees, with or without a PR.</p>
 <ul><li><b>Last commit</b> ends at <code>HEAD</code> and excludes uncommitted files.</li><li><b>Working tree</b> includes staged, unstaged, and untracked files. Perch takes a snapshot and leaves the branch, files, and Git index untouched.</li></ul>

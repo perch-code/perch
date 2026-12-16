@@ -355,8 +355,6 @@ pub(crate) fn byline(
 #[derive(Default)]
 pub(crate) struct More {
     pub(crate) quote: Option<Quote>,
-    /// Toggle between rewritten and original description, on a PR/issue.
-    pub(crate) toggle_summary: Option<ToggleRow>,
     /// Post to GitHub, on an agent's answer.
     pub(crate) post: Option<Offered>,
     /// Copy, of what an agent said, which has no link to copy.
@@ -365,13 +363,6 @@ pub(crate) struct More {
     pub(crate) url: String,
     pub(crate) edit: Option<Offered>,
     pub(crate) delete: Option<Offered>,
-}
-
-/// A row of the `⋯` menu whose label can flip dynamically.
-pub(crate) struct ToggleRow {
-    may: Rc<dyn Fn() -> bool>,
-    label: Rc<dyn Fn() -> String>,
-    action: Rc<dyn Fn()>,
 }
 
 /// Quote reply at the head of the `⋯` menu. There while `may` says so;
@@ -459,7 +450,6 @@ pub(crate) fn more_button(
 
     let More {
         quote,
-        toggle_summary,
         post,
         copy,
         url,
@@ -472,10 +462,6 @@ pub(crate) fn more_button(
     };
     let (may_edit, may_delete, may_post) = (offered(&edit), offered(&delete), offered(&post));
     let may_copy = offered(&copy);
-    let may_toggle_summary = {
-        let may = toggle_summary.as_ref().map(|row| row.may.clone());
-        Memo::new(move |_| may.as_ref().is_some_and(|may| may()))
-    };
     let may_quote = {
         let may = quote.as_ref().map(|quote| quote.may.clone());
         Memo::new(move |_| may.as_ref().is_some_and(|may| may()))
@@ -484,7 +470,6 @@ pub(crate) fn more_button(
     let any = Memo::new(move |_| {
         always
             || may_quote.get()
-            || may_toggle_summary.get()
             || may_post.get()
             || may_copy.get()
             || may_edit.get()
@@ -539,16 +524,6 @@ pub(crate) fn more_button(
                         linked_text::clear(owner);
                     }
                 })
-            });
-        }
-        if let Some(toggle) = toggle_summary
-            .as_ref()
-            .filter(|_| may_toggle_summary.get_untracked())
-        {
-            let label = (toggle.label)();
-            let action = toggle.action.clone();
-            menu = menu.item(label, |item| {
-                item.icon(SidebarIcon::Agents).action(move || action())
             });
         }
         if let Some(post) = post.as_ref().filter(|_| may_post.get_untracked()) {
@@ -1644,9 +1619,7 @@ fn quote_reply(state: ReviewState, body: &str) {
 // ---------------------------------------------------------------------
 
 /// The pull request's or issue's own text, with the reactions on it under,
-/// drawn as the page's document rather than a box: the item's title, with
-/// the card's actions at its right under the pointer, a byline, and the
-/// properties bar (see `summary::card_head`), then the text, set as a
+/// headed by the item's title and the byline with its actions (see `summary::card_head`), then the text, set as a
 /// document (see `markdown::render_document`), and a hairline at its foot
 /// that ends it, over the composer and the timeline.
 pub fn description_card(
@@ -1726,17 +1699,6 @@ pub fn description_card(
     let scope = body_view.id();
     let more = More {
         quote: (!body.trim().is_empty()).then(|| quote_reply_action(state, body.clone(), scope)),
-        toggle_summary: Some(ToggleRow {
-            may: Rc::new(move || matches!(rewrite.get(), Some(DescriptionRewrite::Ready { .. }))),
-            label: Rc::new(move || {
-                if show_summary.get_untracked() {
-                    "Show original description".to_string()
-                } else {
-                    "Show summary".to_string()
-                }
-            }),
-            action: Rc::new(move || select(!show_summary.get_untracked())),
-        }),
         edit: Some(edit_in_card_action(
             state,
             target.clone(),
@@ -1759,6 +1721,7 @@ pub fn description_card(
         Some(DescriptionRewrite::Failed { .. }) | None => RewriteBar::Hidden,
     });
 
+    let edit_target = target.clone();
     let rewrite_bar = dyn_container(
         move || bar_state.get(),
         move |bar| match bar {
@@ -1781,14 +1744,17 @@ pub fn description_card(
                 .style(|s| s.items_center().gap(6.0).min_height(22.0))
                 .into_any()
             }
-            RewriteBar::Ready(_) => description_tabs(show_summary, select).into_any(),
+            RewriteBar::Ready(_) => summary_toggle(show_summary, select).into_any(),
         },
     )
     .style(move |s| {
-        let hidden = bar_state.get() == RewriteBar::Hidden;
-        s.width_full()
-            .margin_bottom(10.0)
-            .apply_if(hidden, |s| s.hide())
+        let hidden = bar_state.get() == RewriteBar::Hidden
+            || state.composer.with(|composer| {
+                composer
+                    .as_ref()
+                    .is_some_and(|c| c.editing.as_ref() == Some(&edit_target))
+            });
+        s.min_width(0.0).apply_if(hidden, |s| s.hide())
     });
 
     let summary_model = move || match bar_state.get() {
@@ -1799,7 +1765,6 @@ pub fn description_card(
     let react = reactable(&target);
     let reactions = reactions_under(app, state, backend.clone(), &react);
     let shown = Stack::vertical((
-        rewrite_bar,
         clamped(state, body_view.into_any(), whole, summary_model),
         reactions,
     ))
@@ -1812,6 +1777,7 @@ pub fn description_card(
                 app,
                 state,
                 backend.clone(),
+                rewrite_bar.into_any(),
                 actions(state, backend, hovered, react, more),
             ),
             Container::new(shown).style(|s| s.width_full().margin_top(theme::DESCRIPTION_BODY_GAP)),
@@ -1828,108 +1794,42 @@ pub fn description_card(
     )
 }
 
-/// The selected tab opens onto the description below the rule.
-fn description_tabs(
+/// Change just the body, keeping the title and the control in place.
+fn summary_toggle(
     show_summary: RwSignal<bool>,
     select: impl Fn(bool) + Copy + 'static,
 ) -> impl IntoView {
-    let original_id = floem::ViewId::new();
-    let summary_id = floem::ViewId::new();
-    let tab = move |summary: bool, id, other: floem::ViewId| {
-        let on = move || show_summary.get() == summary;
-        let name = if summary { "Summary" } else { "Description" };
-        let label = Label::new(name).style(move |s| {
-            let on = on();
-            s.font_size(theme::TEXT_META)
-                .font_weight(if on {
-                    theme::weight_emphasis()
+    let toggle = move || select(!show_summary.get_untracked());
+    crate::ui::widgets::on_press(
+        Stack::horizontal((
+            crate::ui::widgets::sidebar_glyph(SidebarIcon::Agents, theme::fg_muted)
+                .style(|s| s.size(14.0, 14.0).pointer_events_none()),
+            Label::derived(move || {
+                if show_summary.get() {
+                    "Show original"
                 } else {
-                    theme::weight_body()
-                })
-                .color(if on { theme::fg() } else { theme::fg_muted() })
-                .selectable(false)
-        });
-        let inner = if summary {
-            let ink = move || {
-                if on() {
-                    theme::fg_muted()
-                } else {
-                    theme::fg_subtle()
+                    "AI summary"
                 }
-            };
-            Stack::horizontal((
-                sidebar_glyph(SidebarIcon::Agents, ink).style(|s| s.size(14.0, 14.0)),
-                label,
-            ))
-        } else {
-            Stack::horizontal((label,))
-        }
-        .style(move |s| {
-            // Inset the page by one pixel on three sides. Vger only
-            // rounds a border when all four sides are alike.
-            s.items_center()
-                .gap(5.0)
-                .padding_horiz(12.0)
-                .height(32.0)
-                .pointer_events_none()
-                .apply_if(on(), |s| {
-                    s.background(theme::canvas())
-                        .border_top_left_radius(theme::RADIUS - 1.0)
-                        .border_top_right_radius(theme::RADIUS - 1.0)
-                })
-        });
-        Container::with_id(id, inner)
-            .on_event_stop(el::Click, move |_, _| select(summary))
-            .on_event(el::KeyDown, move |_, ev: &KeyboardEvent| match ev.code {
-                Code::Enter | Code::Space => {
-                    select(summary);
-                    EventPropagation::Stop
-                }
-                // Either arrow moves to the other tab, as there are two.
-                Code::ArrowLeft | Code::ArrowRight if ev.modifiers.is_empty() => {
-                    select(!summary);
-                    other.request_focus();
-                    EventPropagation::Stop
-                }
-                _ => EventPropagation::Continue,
+                .to_string()
             })
-            .debug_name(if summary {
-                "description-summary-tab"
-            } else {
-                "description-original-tab"
-            })
-            .style(move |s| {
-                let s = clickable(s)
-                    .padding_horiz(1.0)
-                    .padding_top(1.0)
-                    .flex_shrink(0.0_f32)
-                    .border_top_left_radius(theme::RADIUS)
-                    .border_top_right_radius(theme::RADIUS)
-                    .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()));
-                if on() {
-                    // Only the selected tab sits above the rule and in the Tab order.
-                    s.keyboard_navigable()
-                        .background(theme::border())
-                        .z_index(1)
-                } else {
-                    s.focusable().hover(|s| s.background(theme::canvas_hover()))
-                }
-            })
-    };
-    Stack::horizontal((
-        tab(false, original_id, summary_id),
-        tab(true, summary_id, original_id),
-        Empty::new().style(|s| {
-            s.absolute()
-                .inset_bottom(0.0)
-                .width_full()
-                .height(1.0)
-                .background(theme::border())
-                .pointer_events_none()
-        }),
-    ))
-    .debug_name("description-rewritten")
-    .style(|s| s.items_center().gap(2.0).width_full())
+            .style(|s| {
+                s.font_size(theme::TEXT_META)
+                    .color(theme::fg_muted())
+                    .selectable(false)
+                    .pointer_events_none()
+            }),
+        ))
+        .debug_name("description-summary-toggle"),
+        toggle,
+    )
+    .style(|s| {
+        s.items_center()
+            .gap(5.0)
+            .height(26.0)
+            .padding_horiz(6.0)
+            .border_radius(theme::RADIUS)
+            .hover(|s| s.background(theme::canvas_hover()))
+    })
 }
 
 /// How tall a description is drawn until the reader asks for the rest:

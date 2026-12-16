@@ -1131,21 +1131,23 @@ inspect a prompt and its files without running an agent, use
 
 #### Finding an agent run
 
-Open **Conversation → Agents** on an item to see its runs. The row shows counts
-such as `1 running · 4 done` and flags runs waiting for approval. Expand it for
-active runs, followed by past runs, newest first. **Load older runs** shows 20
-more. Review attempts sit under the snapshot they reviewed.
+While an agent runs on the open item, an activity strip sits beneath the
+document on both Conversation and Code without disturbing the Files or Search
+drawer. Click it to expand grouped **Activity** (reads and searches collapsed
+into expandable rows, with errors surfaced immediately) or switch to **Full
+log** to filter commands and files, load earlier activity, or inspect the
+request, response, and usage. An expanded log stays open after the run finishes
+until you fold it; a collapsed strip disappears once the item is idle. Use the
+picker on the bar to switch among concurrent or queued runs, and stop or cancel
+runs directly from the panel.
 
-Select a run to read its request, tool activity, response, usage, and errors.
-**Show in thread** returns to the discussion. You can stop an active run, cancel
-a queued one, or retry a failed, stopped, or interrupted attempt. A retry keeps
-the original history.
-
-Press `Cmd-Shift-A` or open the list button in the top bar to see runs across
+Press `Cmd-Shift-A` or open the Agents button in the top bar to see runs across
 all items. A dot means a run needs your answer. Active runs appear first,
 followed by the 15 most recent completions. Use the arrows and Enter to open a
-run, or Escape to dismiss the list. **View** in a completion notice and
-**Show** in Review also open the run. Switching items leaves it running.
+run, or Escape to dismiss the list. Click the repository and number (or worktree
+name) in the window bar to open the item’s details popover on either tab.
+**View** in a completion notice and **Full log** in Review also open a run.
+Switching items leaves it running.
 
 Each agent has its own concurrency limit and starts queued runs in order. By
 default, Claude Code, Codex, and OpenCode run up to four at a time, and Gemini
@@ -1628,9 +1630,10 @@ effort for each, then click **Run review**. An unavailable agent shows the reaso
 
 ![Review menu with Claude and Codex selected, model and effort controls, a Changes selector, and Run review](../website/img/guide/reviewers-light.png)
 
-On a PR, click **Open** beside **Your review** to check drafts, edit the
-summary, and choose a verdict. The toolbar shows run progress and counts
-drafts. Worktrees without a PR show only agent settings.
+On a PR, switch between **Your review** and **Agents** in the Review popover to
+check drafts, edit the summary, and choose a verdict. The Review button counts
+your drafts, while active review progress appears in the bottom activity strip.
+Worktrees without a PR show only agent settings.
 
 ### Choose what to review
 

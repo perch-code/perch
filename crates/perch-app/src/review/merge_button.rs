@@ -82,6 +82,7 @@ pub fn control(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
     // each other as they open, but know nothing of this one.
     Effect::new(move |_| {
         let other = state.review_open.get()
+            || state.details_open.get()
             || state.agents_dropdown_open.get()
             || state.usage_open.get()
             || state.feedback_open.get();
@@ -192,6 +193,7 @@ pub(crate) fn open(state: ReviewState) {
         return;
     }
     crate::review::review_menu::close(state, false);
+    crate::review::header::close_details(state, false);
     crate::ui::agents::dropdown::close(state, false);
     crate::ui::usage::close(state, false);
     crate::ui::feedback::close(state, false);
@@ -593,6 +595,36 @@ mod tests {
         })
     }
 
+    #[test]
+    fn the_details_trigger_keeps_its_number_and_stays_clear_of_the_switch_at_minimum_width() {
+        let (mut harness, app, state) = window(pull_request(123456), Some(overview()));
+        for width in [theme::MAIN_MIN_WIDTH, 750.0, 820.0, 980.0, 1080.0] {
+            let window = theme::SIDEBAR_WIDTH + width;
+            harness.set_size(window, 670.0);
+            app.window_width.set(window);
+            settle(&mut harness);
+            let button = rect(&harness, "details-button");
+            let number = rect(&harness, "item reference");
+            let switch = rect(&harness, "item switch");
+            let agents = rect(&harness, "agents-button");
+            assert!(
+                number.width() > 0.0
+                    && number.x1 <= button.x1
+                    && button.x1 <= switch.x0
+                    && switch.x1 <= agents.x0,
+                "{width}: {button:?} {number:?} {switch:?} {agents:?}"
+            );
+            click(&mut harness, "details-button");
+            assert!(state.details_open.get());
+            let panel = rect(&harness, "details-popover");
+            assert!(panel.x1 <= window && panel.y1 <= 670.0);
+            harness.dispatch_event(key(Code::Escape, NamedKey::Escape));
+            settle(&mut harness);
+            assert!(!state.details_open.get());
+            assert!(harness.is_focused(named(harness.root_id(), "details-button").unwrap()));
+        }
+    }
+
     /// Cmd-Shift-M opens the merge box and shuts it, as the bar's Merge
     /// does, giving the keyboard back as it shuts, and does nothing on an
     /// issue, which has no Merge; nor does Cmd-Shift-R, as an issue has no
@@ -796,7 +828,8 @@ mod tests {
         assert!(shown(&harness, "merge-button"));
         assert_eq!(background(&harness, "merge-split"), Some(theme::badge_bg()));
 
-        click(&mut harness, "merge status");
+        click(&mut harness, "status group");
+        click(&mut harness, "menu-row:Conflicts with main");
         assert!(
             state.merge_open.get_untracked(),
             "Conflicts did not open the box"

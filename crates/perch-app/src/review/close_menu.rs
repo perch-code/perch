@@ -315,17 +315,23 @@ pub fn popup(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl In
             Some(true) => duplicate(state, backend.clone()).into_any(),
         },
     )
-    .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-        if key.code == Code::Escape
-            && key.modifiers.is_empty()
-            && state.close_menu.with_untracked(Option::is_some)
-        {
-            back(state);
-            EventPropagation::Stop
-        } else {
-            EventPropagation::Continue
-        }
-    })
+    .on_event_with_config(
+        el::KeyDown,
+        floem::context::EventCallbackConfig {
+            phases: floem::context::Phases::CAPTURE_AND_TARGET,
+        },
+        move |_, key: &KeyboardEvent| {
+            if key.code == Code::Escape
+                && key.modifiers.is_empty()
+                && state.close_menu.with_untracked(Option::is_some)
+            {
+                back(state);
+                EventPropagation::Stop
+            } else {
+                EventPropagation::Continue
+            }
+        },
+    )
     .style(move |s| {
         let Some(menu) = state.close_menu.get() else {
             return s.hide();

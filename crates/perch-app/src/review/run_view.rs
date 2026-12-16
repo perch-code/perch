@@ -177,7 +177,7 @@ fn split_counts(text: &str) -> (String, Option<(usize, usize)>) {
     }
 }
 
-fn icon_of(kind: StepKind) -> SidebarIcon {
+pub(crate) fn icon_of(kind: StepKind) -> SidebarIcon {
     match kind {
         StepKind::Read => SidebarIcon::File,
         StepKind::Search => SidebarIcon::Search,

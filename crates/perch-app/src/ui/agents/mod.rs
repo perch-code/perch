@@ -1,6 +1,6 @@
 //! Agent activity: every item's runs in the dropdown from the bar's
 //! Agents button (`dropdown`), the open item's first; its reviews in the
-//! Review popover (`reviews`); what a run did, in a sheet over the window
+//! Review popover (`reviews`); what a run did, under the document
 //! (`detail`); and the toast a run leaves as it finishes.
 //!
 //! A run is brought into view where it is read: a question in its thread
@@ -11,12 +11,12 @@ pub mod model;
 
 pub mod detail;
 pub mod dropdown;
+pub(crate) mod monitor;
 pub(crate) mod reviews;
 
 use std::rc::Rc;
 use std::time::Duration;
 
-use floem::event::EventPropagation;
 use floem::peniko::Color;
 use floem::prelude::*;
 use floem::reactive::{Effect, SignalGet, SignalUpdate, SignalWith};
@@ -28,7 +28,7 @@ use crate::review::doc::CardId;
 use crate::review::model::ReviewState;
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::{clickable, icon_action};
+use crate::ui::widgets::icon_action;
 
 use model::{AgentRetryTarget, AgentRunStatus, AgentRunSummary};
 
@@ -93,7 +93,7 @@ pub fn wire(state: AppState, review: ReviewState, backend: Rc<Backend>) {
 /// run opens the Review popover with its review open; a question's goes to
 /// its thread on Conversation, which flashes. A run with no thread, one
 /// whose owner is gone or one that never had a discussion, has nowhere on
-/// the page to go, so what it did comes up in its sheet instead.
+/// the page to go, so what it did comes up under the document.
 pub(crate) fn reveal(app: AppState, review: ReviewState, backend: &Backend, run: &AgentRunSummary) {
     if let Some(attempt) = &run.review_attempt_id {
         let key = run
@@ -141,17 +141,28 @@ pub(crate) fn show_thread(review: ReviewState, thread_id: &str) {
     crate::review::notified::go_to(review, CardId::Thread(thread_id.to_string()));
 }
 
-/// Put up a run's raw output in its sheet, asking for what it did the
-/// first time.
+/// Open the log directly from a review or an orphaned thread.
 pub(crate) fn show_output(app: AppState, review: ReviewState, backend: &Backend, run_id: &str) {
+    review.leave_new_work();
+    crate::review::review_menu::cancel(review, false);
+    expand(app, review, backend, run_id, true);
+}
+
+fn expand(app: AppState, review: ReviewState, backend: &Backend, run_id: &str, full: bool) {
     if app
         .agent_run_events
         .with_untracked(|all| !all.contains_key(run_id))
+        && !app
+            .agent_run_events_pages
+            .with_untracked(|pages| pages.get(run_id).is_some_and(|page| page.loading))
     {
         app.set_agent_run_events_loading(run_id);
         backend.load_agent_run_detail(run_id);
     }
-    review.agent_output.set(Some(run_id.to_string()));
+    Effect::batch(|| {
+        review.agent_full_log.set(full);
+        review.agent_output.set(Some(run_id.to_string()));
+    });
 }
 
 /// Ask for an item's runs, the first page, the first time they are
@@ -216,36 +227,26 @@ pub(super) fn text_action(
     prominent: bool,
     action: impl Fn() + 'static,
 ) -> impl IntoView {
-    let action: Rc<dyn Fn()> = Rc::new(action);
-    let click = action.clone();
-    Container::new(Label::derived(text).style(move |s| {
-        s.font_size(theme::TEXT_BADGE)
-            .font_weight(theme::weight_emphasis())
-            .color(if prominent {
-                theme::accent()
-            } else {
-                theme::fg_muted()
-            })
-            .selectable(false)
-            .pointer_events_none()
-    }))
-    .on_event_stop(el::Click, move |_, _| click())
-    .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-        if matches!(key.code, Code::Enter | Code::Space) {
-            action();
-            EventPropagation::Stop
-        } else {
-            EventPropagation::Continue
-        }
-    })
+    crate::ui::widgets::on_press(
+        Container::new(Label::derived(text).style(move |s| {
+            s.font_size(theme::TEXT_BADGE)
+                .font_weight(theme::weight_emphasis())
+                .color(if prominent {
+                    theme::accent()
+                } else {
+                    theme::fg_muted()
+                })
+                .selectable(false)
+                .pointer_events_none()
+        })),
+        action,
+    )
     .style(move |s| {
-        let base = clickable(s)
+        let base = s
             .height(27.0)
             .items_center()
             .padding_horiz(8.0)
-            .border_radius(theme::RADIUS)
-            .keyboard_navigable()
-            .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()));
+            .border_radius(theme::RADIUS);
         if prominent {
             base.background(theme::accent_subtle())
                 .hover(|s| s.background(theme::badge_bg()))
@@ -566,7 +567,7 @@ mod tests {
             },
             review,
         );
-        // Update on the open PR whose button text (`0 of 2 complete`) and
+        // Update on the open PR whose progress and
         // original finding group (`group-1`) did not change.
         active_group.attempts[0].phase = perch_core::ReviewerPhase::Reviewing;
         app.apply_with_review(

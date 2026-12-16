@@ -559,6 +559,7 @@ pub fn show(state: AppState, opener: Option<floem::ViewId>) {
         if review.close_menu.with_untracked(Option::is_some) {
             review.close_menu.set(None);
         }
+        crate::review::header::close_details(review, false);
         crate::ui::agents::dropdown::close(review, false);
         crate::ui::usage::close(review, false);
         crate::ui::feedback::close(review, false);

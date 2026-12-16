@@ -114,6 +114,7 @@ pub fn open(state: AppState, backend: &Backend) {
     let nw = state.new_work;
     nw.error.set(None);
     if let Some(review) = state.review.get_untracked() {
+        crate::review::header::close_details(review, false);
         review.leave_for_new_work();
     }
     let open_repo = state.review.get_untracked().and_then(|review| {

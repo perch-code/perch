@@ -30,8 +30,7 @@ use crate::theme;
 use crate::ui::widgets::{clickable, icon_action, sidebar_glyph};
 
 /// The button, dark on a pull request the reader can review and quiet on
-/// a branch, and the popover under it. It says what is happening: a
-/// review being submitted, the agents at work, or the drafts waiting.
+/// a branch. Agent progress lives in the monitor beneath the document.
 pub fn control(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     review_launch::watch(app, state, backend.clone());
     // Opening asks again what the reviewers support and what the item's
@@ -60,12 +59,6 @@ pub fn control(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
     let label = Memo::new(move |_| {
         if state.submit_review_pending.with(Option::is_some) {
             return "Submitting…".to_string();
-        }
-        if let Some(group) = review_launch::active_group(app, state) {
-            return review_launch::progress_label(&group);
-        }
-        if review_launch::launching(app, state) {
-            return "Starting review…".to_string();
         }
         match count.get() {
             0 => "Review".to_string(),
@@ -192,6 +185,7 @@ pub fn open(state: ReviewState, opener: Option<floem::ViewId>) {
     if state.item.with_untracked(Option::is_none) {
         return;
     }
+    crate::review::header::close_details(state, false);
     crate::ui::agents::dropdown::close(state, false);
     crate::ui::usage::close(state, false);
     crate::ui::feedback::close(state, false);
@@ -264,34 +258,22 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
             close_id.request_focus();
         }
     });
-    let title = state
-        .item
-        .with_untracked(|item| item.as_ref().map(|item| item.title().to_string()))
-        .unwrap_or_default();
-
     let agents_backend = backend.clone();
     let submit_backend = backend;
     let content = Stack::vertical((
         Stack::horizontal((
-            Stack::vertical((
-                Label::derived(|| "Review".to_string()).style(|s| {
-                    s.font_size(theme::TEXT_BODY)
-                        .font_weight(theme::weight_emphasis())
-                        .color(theme::fg())
-                }),
-                Label::derived(move || title.clone()).style(|s| {
-                    s.font_size(theme::TEXT_META)
-                        .color(theme::fg_subtle())
-                        .text_ellipsis()
-                        .min_width(0.0)
-                        .margin_top(2.0)
-                }),
-            ))
-            .style(|s| s.flex_col().min_width(0.0).flex_grow(1.0_f32)),
+            Label::new("Agent review").style(move |s| {
+                s.font_size(theme::TEXT_BODY)
+                    .font_weight(theme::weight_emphasis())
+                    .color(theme::fg())
+                    .flex_grow(1.0_f32)
+                    .apply_if(submitting.get(), |s| s.hide())
+            }),
+            tabs(app, state, submitting, reviews_count)
+                .style(|s| s.flex_grow(1.0_f32).flex_basis(0.0).min_width(0.0)),
             close_button,
         ))
-        .style(|s| s.items_start().width_full().gap(8.0)),
-        tabs(app, state, submitting, reviews_count),
+        .style(|s| s.items_center().width_full().gap(8.0)),
         // Rebuild the editor when a partial submission confirms its summary.
         dyn_container(
             move || {

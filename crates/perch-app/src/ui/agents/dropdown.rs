@@ -1,12 +1,5 @@
-//! The details button in the bar, and the dropdown it opens: what there
-//! is to say about the open item and what can be done with it
-//! (`review::summary::details`), then the one list of runs, under Agents. With nothing open the button is
-//! Agents, and the dropdown the runs alone. What is working comes first,
-//! the open item's before the other items', each turning a spinner where
-//! a finished run has a dot. Then what finished, newest first: the open
-//! item's, a review's reviewers as one row for the review and older runs
-//! a row away, then what finished last elsewhere. Another item's run
-//! names its item.
+//! Global agent history. The open item’s runs come first, followed by
+//! other items’ active and recent runs. Details live under the item title.
 //!
 //! A question's run goes to its thread on Conversation, where its answer
 //! is; a reviewer's run, or a review's row, to the review in the Review
@@ -54,9 +47,7 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
     let waiting = move || review.approvals.with(|pending| !pending.is_empty());
     // The glyph alone, with the count and the dot pinned to its corners.
     let button = Stack::new((
-        // The details card glyph either way: an item's details over the runs,
-        // or the runs alone with nothing open.
-        sidebar_glyph(SidebarIcon::Details, theme::fg_muted).style(|s| s.pointer_events_none()),
+        sidebar_glyph(SidebarIcon::Agents, theme::fg_muted).style(|s| s.pointer_events_none()),
         Label::derived(move || count.get().to_string())
             .debug_name("agents count")
             .style(move |s| {
@@ -123,12 +114,8 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
         .debug_name("agents-button");
 
     let stack = Stack::new((
-        tip_with(button, move || {
-            if review.item.with_untracked(Option::is_some) {
-                "Details and agents".to_string()
-            } else {
-                "Agents".to_string()
-            }
+        tip_with(button, || {
+            crate::keymap::tip("Agents", crate::keymap::Action::ToggleAgents)
         }),
         dyn_container(
             move || review.agents_dropdown_open.get(),
@@ -189,6 +176,7 @@ pub fn toggle(review: ReviewState, backend: &Backend, opener: Option<floem::View
 /// Open the dropdown over whatever else hangs from the bar, and ask for
 /// the runs it lists.
 pub fn open(review: ReviewState, backend: &Backend, opener: Option<floem::ViewId>) {
+    crate::review::header::close_details(review, false);
     crate::review::review_menu::close(review, false);
     crate::ui::usage::close(review, false);
     crate::ui::feedback::close(review, false);
@@ -424,7 +412,6 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
         super::load_item_runs(app, &backend, &id);
     }
     let listing = Memo::new(move |_| listing(app, review));
-    let details = crate::review::summary::details(app, review, backend.clone());
     let build_rows = rows.clone();
     let body = dyn_container(
         move || listing.get(),
@@ -491,8 +478,7 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
     let asked = Rc::new(std::cell::Cell::new(false));
     let keys = rows.clone();
     Container::new(
-        Stack::vertical((details, body))
-            .style(|s| s.flex_col().width_full().max_width_full())
+        body.style(|s| s.flex_col().width_full().max_width_full())
             .scroll()
             .style(|s| s.width_full().max_height(theme::AGENTS_DROPDOWN_MAX_HEIGHT)),
     )
@@ -1118,9 +1104,7 @@ mod tests {
         );
     }
 
-    /// A question's run with no thread to go to puts up what it did in
-    /// its sheet instead, and Escape puts the sheet away without reaching
-    /// anything under it.
+    /// A run with no thread opens its log. Escape folds the monitor.
     #[test]
     fn a_question_without_a_thread_opens_its_output() {
         let (mut harness, app, review, _) = window();
@@ -1142,7 +1126,7 @@ mod tests {
         settle(&mut harness);
         assert!(!review.agents_dropdown_open.get());
         assert_eq!(review.agent_output.get().as_deref(), Some("q"));
-        assert!(shown(&harness, "agent-output-panel"), "the sheet is not up");
+        assert!(shown(&harness, "agent-output-panel"));
         assert_eq!(review.focus_card.get(), None);
         let popover = review.review_open.get();
 
@@ -1151,6 +1135,16 @@ mod tests {
         assert_eq!(review.agent_output.get(), None);
         assert!(!shown(&harness, "agent-output-panel"));
         assert_eq!(review.review_open.get(), popover, "Escape reached under it");
+
+        // The monitor now belongs to the item, which New work can cover.
+        review.leave_for_new_work();
+        app.new_work.open.set(true);
+        settle(&mut harness);
+        open(&mut harness);
+        click(&mut harness, "agents-dropdown-run:q");
+        settle(&mut harness);
+        assert!(!app.new_work.open.get());
+        assert!(shown(&harness, "agent-output-panel"));
     }
 
     /// A question's run on the open item goes to its thread on

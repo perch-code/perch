@@ -1207,9 +1207,9 @@ pub struct ReviewState {
     /// Whether the popover lists every review of the item, not only the
     /// latest. Forgotten as it shuts.
     pub review_older_shown: RwSignal<bool>,
-    /// The run whose raw output is up in its sheet over the window: what
-    /// a reviewer said, or a question's run that has no thread to show.
+    /// The expanded run stays readable even if it finishes while open.
     pub agent_output: RwSignal<Option<String>>,
+    pub agent_full_log: RwSignal<bool>,
     /// The agent launcher and the immutable history selection are
     /// view-local; durable preferences and groups live on `AppState`.
     pub review_launcher_draft: RwSignal<Option<ReviewLaunchDraft>>,
@@ -1226,6 +1226,10 @@ pub struct ReviewState {
     /// or failed submission can be resumed without retyping it.
     pub submit_review_draft: RwSignal<String>,
     pub submit_review_event: RwSignal<PullReviewEvent>,
+    /// The item title and its popover share an anchor for outside presses.
+    pub details_open: RwSignal<bool>,
+    pub details_anchor: RwSignal<Option<floem::ViewId>>,
+    pub details_opener: RwSignal<Option<floem::ViewId>>,
     /// The Agents dropdown under the bar's button, what to give the
     /// keyboard back to when it shuts, and the button and dropdown
     /// together, so a press anywhere else shuts it.
@@ -1959,11 +1963,15 @@ impl ReviewState {
             review_expanded: RwSignal::new(None),
             review_older_shown: RwSignal::new(false),
             agent_output: RwSignal::new(None),
+            agent_full_log: RwSignal::new(false),
             review_launcher_draft: RwSignal::new(None),
             review_launcher_instructions: RwSignal::new(String::new()),
             review_launcher_uncommitted: RwSignal::new(None),
             submit_review_draft: RwSignal::new(String::new()),
             submit_review_event: RwSignal::new(PullReviewEvent::Comment),
+            details_open: RwSignal::new(false),
+            details_anchor: RwSignal::new(None),
+            details_opener: RwSignal::new(None),
             agents_dropdown_open: RwSignal::new(false),
             agents_dropdown_opener: RwSignal::new(None),
             agents_dropdown_anchor: RwSignal::new(None),
@@ -2265,6 +2273,9 @@ impl ReviewState {
         self.review_expanded.set(None);
         self.review_older_shown.set(false);
         self.agent_output.set(None);
+        self.details_open.set(false);
+        self.details_opener.set(None);
+        self.details_anchor.set(None);
         self.review_launcher_draft.set(None);
         self.review_launcher_instructions.set(String::new());
         self.review_launcher_uncommitted.set(None);

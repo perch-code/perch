@@ -130,6 +130,7 @@ pub fn open(app: AppState, review: ReviewState, kind: FeedbackKind, opener: Opti
     crate::ui::settings::close(app, false);
     app.show_sidebar(true);
     crate::review::review_menu::close(review, false);
+    crate::review::header::close_details(review, false);
     crate::ui::agents::dropdown::close(review, false);
     crate::ui::usage::close(review, false);
     if app.feedback.with_untracked(Option::is_none) {

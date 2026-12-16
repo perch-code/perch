@@ -210,11 +210,6 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
             r#"<path d="M3.6 6.2 L8 10.6 L12.4 6.2" fill="none" stroke="{c}"
                      stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
         ),
-        // A Mac pop-up button's mark: a chevron up over a chevron down.
-        SidebarIcon::ChevronUpDown => format!(
-            r#"<path d="M5 6 L8 3 L11 6 M5 10 L8 13 L11 10" fill="none" stroke="{c}"
-                     stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
-        ),
         SidebarIcon::Branch => format!(
             r#"<circle cx="4.5" cy="3.5" r="1.7" fill="none" stroke="{c}" stroke-width="1.15"/>
                <circle cx="4.5" cy="12.5" r="1.7" fill="none" stroke="{c}" stroke-width="1.15"/>
@@ -654,13 +649,6 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
                      stroke="{c}" stroke-width="1.15"/>
                <path d="M6.3 2.7 V13.3" stroke="{c}" stroke-width="1.15"/>"#
         ),
-        // Three lines inside a rounded square: an item's details and agents.
-        SidebarIcon::Details => format!(
-            r#"<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.5" fill="none" stroke="{c}"
-                     stroke-width="1.15"/>
-               <path d="M4.8 5.5 H11.2 M4.8 8 H11.2 M4.8 10.5 H11.2" fill="none" stroke="{c}"
-                     stroke-width="1.15" stroke-linecap="round"/>"#
-        ),
         SidebarIcon::Back => format!(
             r#"<path d="M13 8 H3.4 M7.2 4.2 L3.4 8 L7.2 11.8" fill="none" stroke="{c}"
                      stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>"#
@@ -754,8 +742,6 @@ pub enum SidebarIcon {
     ChevronRight,
     ChevronDown,
     ChevronUp,
-    /// A pop-up button's mark: the state's control on the description.
-    ChevronUpDown,
     Close,
     Search,
     Refresh,
@@ -817,8 +803,6 @@ pub enum SidebarIcon {
     ExpandAll,
     /// A frame with a rule down its left third: the drawer toggle.
     Drawer,
-    /// Three lines inside a rounded square: an item's details and agents.
-    Details,
     /// Arrows left and right: Back and Forward.
     Back,
     Forward,
@@ -937,8 +921,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 95] = [
-        SidebarIcon::Details,
+    pub const ALL: [SidebarIcon; 93] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -1028,7 +1011,6 @@ impl SidebarIcon {
         SidebarIcon::ChevronRight,
         SidebarIcon::ChevronDown,
         SidebarIcon::ChevronUp,
-        SidebarIcon::ChevronUpDown,
         SidebarIcon::Close,
         SidebarIcon::Search,
         SidebarIcon::Refresh,

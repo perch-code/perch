@@ -394,8 +394,6 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         settings::overlay(state, backend.clone()),
         // Start work's confirmation, as modal.
         crate::review::start_work::overlay(state, backend.clone()),
-        // A run's raw output, over the Review popover it was opened from.
-        agents::detail::sheet(state, review, backend.clone()),
         // Over everything, and only while a drawer's edge is being dragged.
         sidebar::resize_cursor_sheet(state),
         drawer::resize_cursor_sheet(state),
@@ -603,13 +601,12 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 if state.settings.open.get() {
                     return settings::key(state, cx, key, in_box);
                 }
-                // Escape puts a run's raw output away, from wherever the
-                // keyboard is, before it reaches a popover under it.
                 if key.code == Code::Escape
                     && key.modifiers.is_empty()
-                    && review.agent_output.with_untracked(Option::is_some)
+                    && review.details_open.get_untracked()
+                    && !menu::is_open()
                 {
-                    agents::detail::close(review);
+                    crate::review::header::close_details(review, true);
                     return EventPropagation::Stop;
                 }
                 // Cmd-N opens the new-work view, from anywhere.
@@ -1021,6 +1018,18 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     return EventPropagation::Stop;
                 }
 
+                if key.code == Code::Escape
+                    && key.modifiers.is_empty()
+                    && !claimed
+                    && !menu::is_open()
+                    && !review.merge_open.get_untracked()
+                    && review.close_menu.with_untracked(Option::is_none)
+                    && review.agent_output.with_untracked(Option::is_some)
+                {
+                    agents::detail::close(review);
+                    return EventPropagation::Stop;
+                }
+
                 // `a` opens a composer for the selection, or for the worktree when
                 // no file is open. Caught on the way down for the same reason as
                 // Shift-F12: the code editor keeps every key once it has focus,
@@ -1337,6 +1346,9 @@ fn dismiss_popovers(review: ReviewState, hit_path: Option<&[floem::ElementId]>) 
         };
         std::iter::successors(Some(leaf.owning_id()), floem::ViewId::parent).any(|id| id == anchor)
     };
+    if review.details_open.get_untracked() && !inside(review.details_anchor.get_untracked()) {
+        crate::review::header::close_details(review, false);
+    }
     if review.agents_dropdown_open.get_untracked()
         && !inside(review.agents_dropdown_anchor.get_untracked())
     {
@@ -1348,12 +1360,7 @@ fn dismiss_popovers(review: ReviewState, hit_path: Option<&[floem::ElementId]>) 
     if review.feedback_open.get_untracked() && !inside(review.feedback_anchor.get_untracked()) {
         feedback::close(review, false);
     }
-    // The Review popover stays under the sheet a reviewer's output is read
-    // in, and while a review is on its way to GitHub. Its draft is kept.
-    if review.review_open.get_untracked()
-        && review.agent_output.with_untracked(Option::is_none)
-        && !inside(review.review_anchor.get_untracked())
-    {
+    if review.review_open.get_untracked() && !inside(review.review_anchor.get_untracked()) {
         crate::review::review_menu::cancel(review, false);
     }
     // The merge box stays while it says why a merge failed: shutting it

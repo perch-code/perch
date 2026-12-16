@@ -1,4 +1,4 @@
-//! One run's request, activity and result, in a sheet over the window.
+//! Compact activity and a searchable transcript for the expanded agent panel.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,148 +11,87 @@ use floem::style::{Position, TextOverflow};
 use floem::text::{OverflowWrap, WordBreakStrength};
 use floem::views::scroll::ScrollChanged;
 use floem::views::{
-    dyn_container, dyn_stack, Container, Decorators, Empty, Label, ScrollExt, Stack,
+    dyn_container, dyn_stack, Container, Decorators, Empty, Label, ScrollExt, Stack, TextInput,
 };
 use perch_core::comments::{RunEvent, RunEventRecord};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
 use crate::review::model::ReviewState;
+use crate::review::run_view::{icon_of, single_line, step_line, StepKind};
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::icon_action;
+use crate::ui::widgets::{on_press, sidebar_glyph};
 
 use super::model::{AgentRunPurpose, AgentRunStatus, AgentRunSummary};
 use super::{status_color, text_action};
 
-/// How wide the sheet is, at most.
-const SHEET_WIDTH: f64 = 720.0;
-
-/// A run's raw output, in a sheet over the window: what a reviewer said
-/// as it read the change, opened from its line in the Review popover, or
-/// what a question's run did when it has no thread to show it in. The
-/// popover is too narrow for a transcript, and it is read once in a while,
-/// so it comes up here over whatever opened it, which is as it was when
-/// the sheet goes: on Escape, its close button, or a press beside it.
-pub fn sheet(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    let shown = Memo::new(move |_| review.agent_output.get());
-    dyn_container(
-        move || shown.get(),
-        move |run_id| {
-            let Some(run) =
-                run_id.and_then(|id| floem::reactive::Effect::untrack(|| app.agent_run(&id)))
-            else {
-                return Empty::new().into_any();
-            };
-            Container::new(panel(app, review, backend.clone(), run))
-                .on_event_stop(el::PointerDown, move |_, _| close(review))
-                .style(|s| {
-                    s.size_full()
-                        .items_start()
-                        .justify_center()
-                        .padding(48.0)
-                        .background(theme::scrim())
-                })
-                .into_any()
-        },
-    )
-    .debug_name("agent-output")
-    .style(move |s| {
-        s.position(Position::Absolute)
-            .inset(0.0)
-            .z_index(100)
-            .apply_if(shown.with(Option::is_none), |s| s.hide())
-    })
-}
-
-/// Put the sheet away.
 pub fn close(review: ReviewState) {
     if review.agent_output.with_untracked(Option::is_some) {
         review.agent_output.set(None);
     }
 }
 
-/// The sheet itself: who ran and what it was asked, a close button, and
-/// what it did under them, scrolling inside the window's height.
-fn panel(
-    app: AppState,
-    review: ReviewState,
-    backend: Rc<Backend>,
-    run: AgentRunSummary,
-) -> impl IntoView {
-    let name = crate::review::threads::agent_name(&run.backend, &run.model, &run.effort);
-    let about = format!("{} \u{b7} {}", run.purpose.label(), run.subject());
-    let close_button = icon_action(
-        SidebarIcon::Close,
-        "agent-output close",
-        || true,
-        move || close(review),
-    );
-    // The keyboard goes to the close button once it is laid out, so
-    // Escape reaches the window from here whatever had it before.
-    let close_id = close_button.view_id();
-    let asked = RwSignal::new(false);
-    let close_button = close_button.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-        if !asked.get_untracked() {
-            asked.set(true);
-            close_id.request_focus();
-        }
-    });
-    let cap = (app.window_height.get_untracked() - 220.0).max(240.0);
-    Stack::vertical((
-        Stack::horizontal((
-            Stack::vertical((
-                Label::derived(move || name.clone()).style(|s| {
-                    s.font_size(theme::TEXT_BODY)
-                        .font_weight(theme::weight_emphasis())
-                        .color(theme::fg())
-                        .selectable(false)
-                }),
-                Label::derived(move || about.clone()).style(|s| {
-                    s.font_size(theme::TEXT_META)
-                        .color(theme::fg_subtle())
-                        .text_ellipsis()
-                        .min_width(0.0)
-                        .margin_top(2.0)
-                        .selectable(false)
-                }),
-            ))
-            .style(|s| s.flex_col().min_width(0.0).flex_grow(1.0_f32)),
-            close_button,
-        ))
-        .style(|s| s.items_start().width_full().gap(8.0).padding(14.0)),
-        inline(app, backend, run, cap),
-    ))
-    .on_event_stop(el::PointerDown, |_, _| {})
-    .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-        if key.code == Code::Escape && key.modifiers.is_empty() {
-            close(review);
-            EventPropagation::Stop
-        } else {
-            EventPropagation::Continue
-        }
-    })
-    .debug_name("agent-output-panel")
-    .style(|s| {
-        s.flex_col()
-            .width(SHEET_WIDTH)
-            .max_width_full()
-            .min_height(0.0)
-            .apply(crate::ui::menu::panel_surface(floem::style::Style::new()))
-    })
-}
-
-/// What a run did: its request, its activity, its answer and what it
-/// cost, no taller than `cap` and scrolling inside that, following the
-/// end while the run goes.
 pub(super) fn inline(
     state: AppState,
     backend: Rc<Backend>,
     initial: AgentRunSummary,
-    cap: f64,
+    on_close: impl Fn() + 'static,
 ) -> impl IntoView {
+    let query = RwSignal::new(String::new());
     let id = Arc::new(initial.id.clone());
-    detail_body(state, backend, id, Arc::new(initial), cap).debug_name("agent-run-inline")
+    let name =
+        crate::review::threads::agent_name(&initial.backend, &initial.model, &initial.effort);
+    let filter = TextInput::new(query)
+        .placeholder("Filter commands and files")
+        .debug_name("agent log filter")
+        .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
+            if key.code == Code::Escape && key.modifiers.is_empty() {
+                if !query.with_untracked(String::is_empty) {
+                    query.set(String::new());
+                } else {
+                    on_close();
+                }
+                EventPropagation::Stop
+            } else {
+                EventPropagation::Continue
+            }
+        })
+        .style(|s| {
+            s.font_size(theme::TEXT_META)
+                .height(28.0)
+                .padding_horiz(8.0)
+                .min_width(0.0)
+                .flex_grow(1.0_f32)
+                .color(theme::fg())
+                .background(theme::canvas())
+                .border(1.0)
+                .border_color(theme::border())
+                .border_radius(theme::RADIUS)
+                .focus(|s| s.border_color(theme::accent_ring()))
+        });
+    Stack::vertical((
+        Stack::horizontal((
+            filter,
+            Label::derived(move || name.clone()).style(|s| {
+                s.font_size(theme::TEXT_BADGE)
+                    .color(theme::fg_muted())
+                    .text_ellipsis()
+                    .min_width(0.0)
+            }),
+        ))
+        .style(|s| {
+            s.items_center()
+                .width_full()
+                .gap(10.0)
+                .padding_horiz(12.0)
+                .padding_bottom(6.0)
+                .flex_shrink(0.0_f32)
+        }),
+        detail_body(state, backend, id, Arc::new(initial), query),
+    ))
+    .debug_name("agent-run-inline")
+    .style(|s| s.size_full().flex_col().min_height(0.0))
 }
 
 fn current_run(state: AppState, id: &str, initial: &AgentRunSummary) -> AgentRunSummary {
@@ -166,14 +105,13 @@ fn current_events(state: AppState, id: &str) -> Arc<Vec<RunEventRecord>> {
         .unwrap_or_else(|| Arc::new(Vec::new()))
 }
 
-/// The sections, in a scroll that follows the end while the run goes, as
-/// tall as what they hold up to `cap`.
+/// Follow new events until the reader scrolls up or filters the log.
 fn detail_body(
     state: AppState,
     backend: Rc<Backend>,
     id: Arc<String>,
     initial: Arc<AgentRunSummary>,
-    cap: f64,
+    query: RwSignal<String>,
 ) -> impl IntoView {
     let activity_id = id.clone();
     let activity_initial = initial.clone();
@@ -182,10 +120,13 @@ fn detail_body(
     let usage_id = id.clone();
     let usage_initial = initial.clone();
     let content = Stack::vertical((
-        request_section(initial.request.clone()),
-        activity_section(state, backend, activity_id, activity_initial),
-        result_section(state, result_id, result_initial),
-        usage_section(state, usage_id, usage_initial),
+        request_section(initial.request.clone())
+            .style(move |s| s.apply_if(!query.with(String::is_empty), |s| s.hide())),
+        activity_section(state, backend, activity_id, activity_initial, query),
+        result_section(state, result_id, result_initial)
+            .style(move |s| s.apply_if(!query.with(String::is_empty), |s| s.hide())),
+        usage_section(state, usage_id, usage_initial)
+            .style(move |s| s.apply_if(!query.with(String::is_empty), |s| s.hide())),
     ))
     .style(|s| {
         s.flex_col()
@@ -210,7 +151,7 @@ fn detail_body(
                 run.response.len(),
                 event_count,
             );
-            follow.get().then_some(Point::new(0.0, f64::MAX))
+            (follow.get() && query.with(String::is_empty)).then_some(Point::new(0.0, f64::MAX))
         });
     let scroll_id = scroller.view_id();
     let scroller = scroller
@@ -226,17 +167,12 @@ fn detail_body(
             },
         )
         .style(move |s| {
-            // The grey runs to the sheet's foot, so it takes the sheet's
-            // round corners there, inside its ring.
-            let radius = crate::ui::menu::RADIUS - 1.0;
-            s.width_full()
-                .max_height(cap)
+            s.size_full()
+                .min_height(0.0)
                 .background(theme::canvas_subtle())
-                .border_bottom_left_radius(radius)
-                .border_bottom_right_radius(radius)
         });
     let jump = dyn_container(
-        move || !follow.get(),
+        move || !follow.get() && query.with(String::is_empty),
         move |show| {
             if show {
                 text_action(
@@ -256,7 +192,14 @@ fn detail_body(
             .inset_bottom(12.0)
             .z_index(3)
     });
-    Stack::new((scroller, jump)).style(|s| s.flex_col().width_full().position(Position::Relative))
+    Stack::new((scroller, jump)).style(|s| {
+        s.flex_col()
+            .width_full()
+            .flex_grow(1.0_f32)
+            .flex_basis(0.0)
+            .min_height(0.0)
+            .position(Position::Relative)
+    })
 }
 
 fn heading(text: &'static str) -> impl IntoView {
@@ -294,13 +237,25 @@ fn activity_section(
     backend: Rc<Backend>,
     id: Arc<String>,
     initial: Arc<AgentRunSummary>,
+    query: RwSignal<String>,
 ) -> impl IntoView {
     let rows_id = id.clone();
-    let rows_initial = initial.clone();
+    let rows = Memo::new(move |_| {
+        let run = current_run(state, &rows_id, &initial);
+        activity_rows(&run, &current_events(state, &rows_id))
+    });
+    let filtered = Memo::new(move |_| {
+        let needle = query.get().trim().to_lowercase();
+        rows.with(|rows| {
+            rows.iter()
+                .filter(|row| needle.is_empty() || row.text.to_lowercase().contains(&needle))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
     let page_state_id = id.clone();
     let page_action_id = id.clone();
     let empty_id = id;
-    let empty_initial = initial;
     Stack::vertical((
         heading("ACTIVITY"),
         dyn_container(
@@ -339,10 +294,7 @@ fn activity_section(
             },
         ),
         dyn_stack(
-            move || {
-                let run = current_run(state, &rows_id, &rows_initial);
-                activity_rows(&run, &current_events(state, &rows_id))
-            },
+            move || filtered.get(),
             |row| (row.sequence, row.text.clone(), row.ok),
             |row| {
                 Stack::horizontal((
@@ -382,16 +334,17 @@ fn activity_section(
         .style(|s| s.flex_col().width_full()),
         dyn_container(
             move || {
-                let run = current_run(state, &empty_id, &empty_initial);
-                let empty = activity_rows(&run, &current_events(state, &empty_id)).is_empty();
+                let empty = filtered.with(Vec::is_empty);
                 let loading = state.agent_run_events_page_state(&empty_id).loading;
                 (empty, loading)
             },
-            |(empty, loading)| {
+            move |(empty, loading)| {
                 if empty {
                     Label::derived(move || {
                         if loading {
                             "Loading activity…".to_string()
+                        } else if !query.with(String::is_empty) {
+                            "No matching commands or files.".to_string()
                         } else {
                             "No tool activity reported.".to_string()
                         }
@@ -407,7 +360,7 @@ fn activity_section(
     .style(|s| s.flex_col().width_full().gap(9.0))
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ActivityRow {
     sequence: u64,
     text: String,
@@ -419,6 +372,10 @@ fn activity_rows(run: &AgentRunSummary, events: &[RunEventRecord]) -> Vec<Activi
         return run
             .steps
             .iter()
+            .filter(|step| {
+                !step.ok
+                    || (!step.summary.trim().is_empty() && step.summary != "Tool call completed")
+            })
             .map(|step| ActivityRow {
                 sequence: step.sequence,
                 text: step.summary.clone(),
@@ -461,14 +418,12 @@ fn activity_rows(run: &AgentRunSummary, events: &[RunEventRecord]) -> Vec<Activi
                 ),
                 RunEvent::ToolResult {
                     ok: true, summary, ..
-                } => (
-                    if summary.is_empty() {
-                        "Tool call completed".into()
-                    } else {
-                        summary.clone()
-                    },
-                    true,
-                ),
+                } => {
+                    if summary.trim().is_empty() {
+                        return None;
+                    }
+                    (summary.clone(), true)
+                }
                 RunEvent::PermissionDenied { tool, message } => (
                     tool.as_deref()
                         .map(|tool| format!("{tool}: {message}"))
@@ -493,6 +448,258 @@ fn activity_rows(run: &AgentRunSummary, events: &[RunEventRecord]) -> Vec<Activi
             })
         })
         .collect()
+}
+
+/// A review snapshot path can fill the entire status line. Omit that
+/// prefix for simple git invocations. The log keeps the command verbatim.
+pub(super) fn brief_action(text: &str) -> String {
+    let line = single_line(text);
+    if let Some((directory, command)) = line
+        .strip_prefix("Ran git -C ")
+        .and_then(|s| s.split_once(' '))
+    {
+        if directory.starts_with('/') && !command.is_empty() {
+            return format!("Ran git {command}");
+        }
+    }
+    line
+}
+
+fn activity_kind(row: &ActivityRow) -> StepKind {
+    if !row.ok {
+        return StepKind::Other;
+    }
+    let line = brief_action(&row.text);
+    if ["Ran rg ", "Ran grep ", "Ran git grep "]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+    {
+        return StepKind::Search;
+    }
+    step_line(&line).kind
+}
+
+/// Only combine adjacent reads or searches. An error always gets a row of
+/// its own, even if the command text looks like another successful call.
+#[derive(Clone, PartialEq, Eq)]
+struct Group {
+    kind: StepKind,
+    rows: Vec<ActivityRow>,
+}
+
+fn groups(rows: Vec<ActivityRow>) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for row in rows {
+        let kind = activity_kind(&row);
+        if let Some(group) = groups
+            .last_mut()
+            .filter(|g| matches!(kind, StepKind::Read | StepKind::Search) && g.kind == kind)
+        {
+            group.rows.push(row);
+        } else {
+            groups.push(Group {
+                kind,
+                rows: vec![row],
+            });
+        }
+    }
+    groups.reverse();
+    groups
+}
+
+pub(super) fn activity(app: AppState, initial: AgentRunSummary) -> impl IntoView {
+    let run_id = initial.id.clone();
+    let terminal_initial = initial.clone();
+    let terminal = Memo::new(move |_| {
+        let run = current_run(app, &run_id, &terminal_initial);
+        let error = (!matches!(run.status, AgentRunStatus::Completed))
+            .then(|| run.terminal_display())
+            .flatten();
+        (run.status, error)
+    });
+    let groups = Memo::new(move |_| {
+        let run = current_run(app, &initial.id, &initial);
+        groups(activity_rows(&run, &current_events(app, &initial.id)))
+    });
+    let open = RwSignal::new(None::<u64>);
+    let error_banner = dyn_container(
+        move || terminal.get(),
+        move |(status, error)| {
+            let Some(error) = error else {
+                return Empty::new().into_any();
+            };
+            let outcome_color = status_color(status);
+            Container::new(Label::derived(move || error.clone()).style(move |s| {
+                s.font_size(theme::TEXT_META)
+                    .color(outcome_color())
+                    .line_height(theme::PROSE_LINE_HEIGHT)
+                    .text_wrap()
+                    .width_full()
+            }))
+            .debug_name("agent activity error")
+            .style(move |s| {
+                s.width_full()
+                    .margin_bottom(6.0)
+                    .padding(9.0)
+                    .background(outcome_color().with_alpha(0.07))
+                    .border(1.0)
+                    .border_color(outcome_color().with_alpha(0.30))
+                    .border_radius(theme::RADIUS)
+            })
+            .into_any()
+        },
+    )
+    .style(move |s| {
+        s.width_full()
+            .apply_if(terminal.with(|(_, err)| err.is_none()), |s| s.hide())
+    });
+    Stack::vertical((
+        error_banner,
+        Label::derived(move || {
+            if terminal.with(|(status, _)| status.is_active()) {
+                "Waiting for activity…".to_string()
+            } else {
+                "No tool activity reported.".to_string()
+            }
+        })
+        .style(move |s| {
+            s.font_size(theme::TEXT_META)
+                .color(theme::fg_muted())
+                .apply_if(
+                    !groups.with(Vec::is_empty) || terminal.with(|(_, err)| err.is_some()),
+                    |s| s.hide(),
+                )
+        }),
+        dyn_stack(
+            move || groups.get(),
+            |group| (group.rows[0].sequence, group.rows.len() > 1),
+            move |group| {
+                let first = &group.rows[0];
+                let initial_count = group.rows.len();
+                if initial_count == 1 {
+                    return activity_line(first.clone()).into_any();
+                }
+                let id = first.sequence;
+                let kind = group.kind;
+                Stack::vertical((
+                    on_press(
+                        Stack::horizontal((
+                            sidebar_glyph(icon_of(kind), theme::fg_muted)
+                                .style(|s| s.size(14.0, 14.0).pointer_events_none()),
+                            Label::derived(move || {
+                                let count = groups.with(|all| {
+                                    all.iter()
+                                        .find(|g| g.rows[0].sequence == id)
+                                        .map_or(initial_count, |g| g.rows.len())
+                                });
+                                match kind {
+                                    StepKind::Read => format!("Read {count} files"),
+                                    _ => format!("{count} searches"),
+                                }
+                            })
+                            .style(|s| {
+                                s.font_size(theme::TEXT_META)
+                                    .color(theme::fg())
+                                    .pointer_events_none()
+                            }),
+                            dyn_container(
+                                move || open.get() == Some(id),
+                                |expanded| {
+                                    sidebar_glyph(
+                                        if expanded {
+                                            SidebarIcon::ChevronDown
+                                        } else {
+                                            SidebarIcon::ChevronRight
+                                        },
+                                        theme::fg_subtle,
+                                    )
+                                    .style(|s| s.size(10.0, 10.0))
+                                },
+                            )
+                            .style(|s| s.pointer_events_none()),
+                        )),
+                        move || open.update(|open| *open = (*open != Some(id)).then_some(id)),
+                    )
+                    .style(|s| {
+                        s.height(28.0)
+                            .padding_horiz(6.0)
+                            .gap(8.0)
+                            .items_center()
+                            .border_radius(theme::RADIUS)
+                            .hover(|s| s.background(theme::canvas_hover()))
+                    })
+                    .debug_name("agent activity group"),
+                    dyn_container(
+                        move || open.get() == Some(id),
+                        move |show| {
+                            if show {
+                                dyn_stack(
+                                    move || {
+                                        groups.with(|all| {
+                                            all.iter()
+                                                .find(|g| g.rows[0].sequence == id)
+                                                .map(|g| g.rows.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    },
+                                    |row| (row.sequence, row.text.clone(), row.ok),
+                                    activity_line,
+                                )
+                                .style(|s| s.flex_col().width_full().padding_left(16.0))
+                                .into_any()
+                            } else {
+                                Empty::new().into_any()
+                            }
+                        },
+                    )
+                    .style(|s| s.width_full()),
+                ))
+                .style(|s| s.flex_col().width_full())
+                .into_any()
+            },
+        )
+        .style(|s| s.flex_col().width_full()),
+    ))
+    .style(|s| {
+        s.flex_col()
+            .width_full()
+            .padding_horiz(14.0)
+            .padding_bottom(10.0)
+    })
+    .scroll()
+    .debug_name("agent activity")
+    .style(|s| s.size_full().min_height(0.0))
+}
+
+fn activity_line(row: ActivityRow) -> impl IntoView {
+    let icon = if row.ok {
+        icon_of(activity_kind(&row))
+    } else {
+        SidebarIcon::Warning
+    };
+    let color = if row.ok {
+        theme::fg_muted
+    } else {
+        theme::closed
+    };
+    let text = brief_action(&row.text);
+    let line = Stack::horizontal((
+        sidebar_glyph(icon, color).style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32)),
+        Label::derived(move || text.clone()).style(move |s| {
+            s.min_width(0.0)
+                .font_size(theme::TEXT_META)
+                .text_ellipsis()
+                .color(color())
+        }),
+    ))
+    .style(|s| {
+        s.width_full()
+            .items_center()
+            .height(28.0)
+            .gap(8.0)
+            .padding_horiz(6.0)
+    });
+    crate::review::cards::tip(line, row.text).style(|s| s.width_full().min_width(0.0))
 }
 
 fn result_section(
@@ -583,6 +790,7 @@ fn result_content(
     let outcome_color = status_color(run.status);
     let result_is_empty = result.trim().is_empty();
     let status = run.status;
+    let hidden = error.is_none() && result_is_empty && incomplete.is_none();
     let content = match (
         error.filter(|_| status != AgentRunStatus::Completed),
         result_is_empty,
@@ -625,15 +833,7 @@ fn result_content(
             })
             .into_any()
         }
-        (None, true) => Label::derived(move || {
-            if status.is_active() {
-                "Waiting for the agent’s response…".to_string()
-            } else {
-                "No response was reported.".to_string()
-            }
-        })
-        .style(|s| s.font_size(theme::TEXT_META).color(theme::fg_subtle()))
-        .into_any(),
+        (None, true) => Empty::new().into_any(),
         (None, false) => {
             crate::review::markdown::render_in(&result, &repository, app.forge_routing()).into_any()
         }
@@ -668,7 +868,12 @@ fn result_content(
         }),
         content,
     ))
-    .style(|s| s.flex_col().width_full().gap(9.0))
+    .style(move |s| {
+        s.flex_col()
+            .width_full()
+            .gap(9.0)
+            .apply_if(hidden, |s| s.hide())
+    })
 }
 
 fn usage_section(state: AppState, id: Arc<String>, initial: Arc<AgentRunSummary>) -> impl IntoView {
@@ -680,6 +885,7 @@ fn usage_section(state: AppState, id: Arc<String>, initial: Arc<AgentRunSummary>
 
 fn usage_content(run: AgentRunSummary) -> impl IntoView {
     let usage = usage_label(&run);
+    let hidden = usage.is_empty();
     Stack::vertical((
         heading("USAGE"),
         Label::derived(move || usage.clone()).style(|s| {
@@ -689,8 +895,9 @@ fn usage_content(run: AgentRunSummary) -> impl IntoView {
                 .width_full()
         }),
     ))
-    .style(|s| {
+    .style(move |s| {
         s.flex_col()
+            .apply_if(hidden, |s| s.hide())
             .width_full()
             .gap(7.0)
             .padding_top(14.0)
@@ -705,7 +912,7 @@ fn usage_label(run: &AgentRunSummary) -> String {
         && run.cached_input_tokens.is_none()
         && run.cost_usd.is_none()
     {
-        return "Usage unavailable".to_string();
+        return String::new();
     }
     // Claude Code bills work it did somewhere the parent's counters do not
     // see, such as a subagent, as a cost against zero tokens. Zero tokens
@@ -761,6 +968,75 @@ mod tests {
             event,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn the_activity_groups_only_adjacent_successes_and_keeps_failures_visible() {
+        let events = [
+            event(
+                1,
+                RunEvent::LegacyStep {
+                    summary: "Read one".into(),
+                    ok: true,
+                },
+            ),
+            event(
+                2,
+                RunEvent::ToolResult {
+                    id: "one".into(),
+                    ok: true,
+                    summary: String::new(),
+                },
+            ),
+            event(
+                3,
+                RunEvent::LegacyStep {
+                    summary: "Read two".into(),
+                    ok: true,
+                },
+            ),
+            event(
+                4,
+                RunEvent::LegacyStep {
+                    summary: "Read three".into(),
+                    ok: false,
+                },
+            ),
+            event(
+                5,
+                RunEvent::LegacyStep {
+                    summary: "Read four".into(),
+                    ok: true,
+                },
+            ),
+            event(
+                6,
+                RunEvent::LegacyStep {
+                    summary: "Ran git -C /tmp/snapshot grep -n main".into(),
+                    ok: true,
+                },
+            ),
+            event(
+                7,
+                RunEvent::LegacyStep {
+                    summary: "Searched for test".into(),
+                    ok: true,
+                },
+            ),
+        ];
+        let rows = activity_rows(&summary(), &events);
+        assert_eq!(rows.len(), 6);
+        let recent = groups(rows);
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].kind, StepKind::Search);
+        assert_eq!(recent[0].rows.len(), 2);
+        assert_eq!(
+            brief_action(&recent[0].rows[0].text),
+            "Ran git grep -n main"
+        );
+        assert_eq!(recent[1].rows[0].sequence, 5);
+        assert!(!recent[2].rows[0].ok);
+        assert_eq!(recent[3].rows.len(), 2);
     }
 
     #[test]
@@ -848,7 +1124,7 @@ mod tests {
         app.merge_agent_runs([perch_core::RunSummary::from(&record)]);
         app.set_agent_run_detail(&record, events, false);
         let run = app.agent_run("run").unwrap();
-        let view = inline(app, Rc::new(Backend::detached()), run, 100_000.0);
+        let view = inline(app, Rc::new(Backend::detached()), run, || {});
         let mut harness = floem::headless::HeadlessHarness::new_with_size(root, view, width, 800.0);
         harness.rebuild();
         harness.paint();
@@ -881,6 +1157,51 @@ mod tests {
         layout.set_text(text, AttrsList::new(attrs), None);
         layout.set_size(width as f32, f32::MAX);
         layout.size().height
+    }
+
+    #[test]
+    fn filtering_the_full_log_finds_paths_and_clears_without_losing_the_result() {
+        use crate::ui::agents::test_support::{click, named, settle};
+        let events = vec![
+            event(
+                1,
+                RunEvent::LegacyStep {
+                    summary: "Read src/db_reader.rs".into(),
+                    ok: true,
+                },
+            ),
+            event(
+                2,
+                RunEvent::LegacyStep {
+                    summary: "Ran cargo test".into(),
+                    ok: true,
+                },
+            ),
+        ];
+        let mut h = detail_at(650.0, events, "All tests completed");
+        click(&mut h, "agent log filter");
+        let key = |code, key| {
+            floem::event::Event::Key(KeyboardEvent {
+                state: KeyState::Down,
+                key,
+                code,
+                location: Default::default(),
+                modifiers: Modifiers::empty(),
+                repeat: false,
+                is_composing: false,
+            })
+        };
+        h.dispatch_event(key(Code::KeyR, Key::Character("READER".into())));
+        settle(&mut h);
+        assert!(named(h.root_id(), "Read src/db_reader.rs").is_some());
+        assert!(named(h.root_id(), "Ran cargo test").is_none());
+        h.dispatch_event(key(Code::KeyX, Key::Character("x".into())));
+        settle(&mut h);
+        assert!(named(h.root_id(), "No matching commands or files").is_some());
+        h.dispatch_event(key(Code::Escape, Key::Named(NamedKey::Escape)));
+        settle(&mut h);
+        assert!(named(h.root_id(), "Ran cargo test").is_some());
+        assert!(named(h.root_id(), "All tests completed").is_some());
     }
 
     /// A command with a hash and a path in it is wider than the drawer at
@@ -984,5 +1305,110 @@ mod tests {
         let (complete, notice) = response_text(&run, &events, false);
         assert_eq!(complete, "loaded stream");
         assert!(notice.is_none());
+    }
+
+    #[test]
+    fn activity_shows_terminal_errors_and_keeps_expanded_group_focus_while_streaming() {
+        use crate::ui::agents::test_support::{click, named, settle};
+
+        let root = floem::headless::TestRoot::new();
+        let app = AppState::new();
+        let record = perch_core::RunRecord {
+            id: "run-fail".into(),
+            backend: "gemini".into(),
+            model: "model".into(),
+            effort: "low".into(),
+            status: perch_core::RunStatus::Failed,
+            error: Some("Sandbox failed to start".into()),
+            queued_at: jiff::Timestamp::UNIX_EPOCH,
+            ..perch_core::RunRecord::default()
+        };
+        app.merge_agent_runs([perch_core::RunSummary::from(&record)]);
+        let run = app.agent_run("run-fail").unwrap();
+        let mut h =
+            floem::headless::HeadlessHarness::new_with_size(root, activity(app, run), 650.0, 400.0);
+        settle(&mut h);
+        assert!(named(h.root_id(), "agent activity error").is_some());
+        assert!(named(h.root_id(), "Sandbox failed to start").is_some());
+        assert!(named(h.root_id(), "Waiting for activity…").is_none());
+
+        // Expanding a read group keeps it open and focused while more reads arrive.
+        let root = floem::headless::TestRoot::new();
+        let app = AppState::new();
+        let live = perch_core::RunRecord {
+            id: "run-live".into(),
+            backend: "gemini".into(),
+            model: "model".into(),
+            effort: "low".into(),
+            status: perch_core::RunStatus::Running,
+            queued_at: jiff::Timestamp::UNIX_EPOCH,
+            ..perch_core::RunRecord::default()
+        };
+        app.merge_agent_runs([perch_core::RunSummary::from(&live)]);
+        app.set_agent_run_detail(
+            &live,
+            vec![
+                event(
+                    1,
+                    RunEvent::LegacyStep {
+                        summary: "Read a.rs".into(),
+                        ok: true,
+                    },
+                ),
+                event(
+                    2,
+                    RunEvent::LegacyStep {
+                        summary: "Read b.rs".into(),
+                        ok: true,
+                    },
+                ),
+            ],
+            false,
+        );
+        let run = app.agent_run("run-live").unwrap();
+        let mut h =
+            floem::headless::HeadlessHarness::new_with_size(root, activity(app, run), 650.0, 400.0);
+        settle(&mut h);
+        click(&mut h, "agent activity group");
+        let group_btn = named(h.root_id(), "agent activity group").unwrap();
+        group_btn.request_focus();
+        settle(&mut h);
+        assert!(h.is_focused(group_btn));
+        assert!(named(h.root_id(), "Read b.rs").is_some());
+
+        app.set_agent_run_detail(
+            &live,
+            vec![
+                event(
+                    1,
+                    RunEvent::LegacyStep {
+                        summary: "Read a.rs".into(),
+                        ok: true,
+                    },
+                ),
+                event(
+                    2,
+                    RunEvent::LegacyStep {
+                        summary: "Read b.rs".into(),
+                        ok: true,
+                    },
+                ),
+                event(
+                    3,
+                    RunEvent::LegacyStep {
+                        summary: "Read c.rs".into(),
+                        ok: true,
+                    },
+                ),
+            ],
+            false,
+        );
+        settle(&mut h);
+        assert!(named(h.root_id(), "Read 3 files").is_some());
+        assert!(named(h.root_id(), "Read c.rs").is_some());
+        assert!(
+            h.is_focused(group_btn),
+            "streaming into an open group rebuilt the group button and lost focus"
+        );
     }
 }

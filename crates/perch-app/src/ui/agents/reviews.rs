@@ -912,7 +912,7 @@ fn finding_row(review: ReviewState, row: FindingRow, first: bool) -> impl IntoVi
     })
 }
 
-/// Who reviewed: a line for each reviewer's run, with Raw output, or,
+/// Who reviewed: a line for each reviewer's run, with Full log, or,
 /// before its runs have loaded, how each attempt went.
 fn reviewers(
     app: AppState,
@@ -977,7 +977,7 @@ fn single_reviewer_label(model: &str, effort: &str) -> String {
 }
 
 /// A reviewer: a dot for how it stands (when several ran), what ran it,
-/// what it is doing or how it went, and Raw output (plus Open snapshot
+/// what it is doing or how it went, and Full log (plus Open snapshot
 /// inline when a single reviewer finished).
 fn reviewer(
     app: AppState,
@@ -1081,7 +1081,7 @@ fn reviewer(
         }),
         snapshot_view,
         super::text_action(
-            || "Raw output".to_string(),
+            || "Full log".to_string(),
             false,
             move || super::show_output(app, review, &backend, &id),
         )
@@ -1381,11 +1381,8 @@ mod tests {
         );
     }
 
-    /// A reviewer's Raw output opens what it said in a sheet over the
-    /// window, asking for it, and the sheet's close puts it away with the
-    /// popover still open under it.
     #[test]
-    fn raw_output_opens_in_its_sheet() {
+    fn raw_output_opens_the_log_below_the_document() {
         let (mut harness, _app, state) = popover();
         state.review_expanded.set(Some("group-3".into()));
         settle(&mut harness);
@@ -1396,15 +1393,18 @@ mod tests {
         harness.click(raw.center().x, raw.center().y);
         settle(&mut harness);
         assert_eq!(state.agent_output.get().as_deref(), Some("claude-run"));
-        let sheet = rect(&harness, "agent-output-panel");
-        assert!(sheet.height() > 100.0, "the sheet is not up: {sheet:?}");
-        assert!(sheet.width() > rect(&harness, "review-popover").width());
+        let panel = rect(&harness, "agent-output-panel");
+        assert!(panel.height() > 100.0);
+        assert!(!state.review_open.get());
+        assert!(state.agent_full_log.get());
+        assert!(panel.y0 >= rect(&harness, "pane-body").y1);
+        assert!(shown(&harness, "agent log filter"));
         assert!(shown(&harness, "agent-run-inline"));
 
         click(&mut harness, "agent-output close");
         assert_eq!(state.agent_output.get(), None);
         assert!(!shown(&harness, "agent-output-panel"));
-        assert!(state.review_open.get(), "the popover went with the sheet");
+        assert!(!state.review_open.get());
     }
 
     /// An open review and a reviewer's raw output over it go dark with the

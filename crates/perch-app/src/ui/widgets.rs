@@ -772,6 +772,37 @@ fn prose_editor_menu(
     })
 }
 
+/// Activate a custom control once per click or key press. Floem also
+/// synthesizes a click on key release, which would undo a toggle.
+pub(crate) fn on_press(
+    view: impl IntoView + 'static,
+    action: impl Fn() + 'static,
+) -> impl IntoView {
+    let action = std::rc::Rc::new(action);
+    let click = action.clone();
+    view.on_event_stop(el::Click, move |cx, _| {
+        if !cx.triggered_by.is_some_and(|e| e.is_keyboard_trigger()) {
+            click();
+        }
+    })
+    .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
+        if matches!(key.code, Code::Enter | Code::NumpadEnter | Code::Space)
+            && key.modifiers.is_empty()
+            && !key.repeat
+        {
+            action();
+            EventPropagation::Stop
+        } else {
+            EventPropagation::Continue
+        }
+    })
+    .style(|s| {
+        clickable(s)
+            .keyboard_navigable()
+            .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
+    })
+}
+
 pub fn clickable(style: floem::style::Style) -> floem::style::Style {
     style
         .selectable(false)

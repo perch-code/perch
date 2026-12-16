@@ -131,41 +131,51 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
         )
         .style(|s| s.width_full().flex_shrink(0.0_f32)),
         Stack::horizontal((
-            dyn_container(
-                move || state.phase.get(),
-                move |phase| match phase {
-                    Phase::Preparing => header::preparing_card(
-                        move || match state.preparing.get() {
-                            Preparing::Working { message, .. } => message,
-                            _ => String::new(),
-                        },
-                        move || match state.preparing.get() {
-                            Preparing::Working { percent, .. } => percent,
-                            _ => None,
-                        },
-                    )
-                    .into_any(),
-                    Phase::Failed => centered_message(
-                        SidebarIcon::Warning,
-                        || "Could not open this item".to_string(),
-                        move || match state.preparing.get() {
-                            Preparing::Failed { message } => message,
-                            _ => String::new(),
-                        },
-                    )
-                    .into_any(),
-                    Phase::Issue | Phase::Ready => {
-                        item_view(app, state, open_file.clone(), body_backend.clone()).into_any()
-                    }
-                },
-            )
-            // A zero basis, so the body takes what the drawer leaves.
-            .debug_name("pane-body")
+            Stack::vertical((
+                dyn_container(
+                    move || state.phase.get(),
+                    move |phase| match phase {
+                        Phase::Preparing => header::preparing_card(
+                            move || match state.preparing.get() {
+                                Preparing::Working { message, .. } => message,
+                                _ => String::new(),
+                            },
+                            move || match state.preparing.get() {
+                                Preparing::Working { percent, .. } => percent,
+                                _ => None,
+                            },
+                        )
+                        .into_any(),
+                        Phase::Failed => centered_message(
+                            SidebarIcon::Warning,
+                            || "Could not open this item".to_string(),
+                            move || match state.preparing.get() {
+                                Preparing::Failed { message } => message,
+                                _ => String::new(),
+                            },
+                        )
+                        .into_any(),
+                        Phase::Issue | Phase::Ready => {
+                            item_view(app, state, open_file.clone(), body_backend.clone())
+                                .into_any()
+                        }
+                    },
+                )
+                .debug_name("pane-body")
+                .style(|s| {
+                    s.flex_grow(1.0_f32)
+                        .flex_basis(0.0)
+                        .min_height(0.0)
+                        .width_full()
+                }),
+                crate::ui::agents::monitor::strip(app, state, backend.clone()),
+            ))
             .style(|s| {
-                s.flex_grow(1.0_f32)
-                    .flex_basis(0.0)
-                    .min_width(0.0)
+                s.flex_col()
                     .height_full()
+                    .min_width(0.0)
+                    .flex_grow(1.0_f32)
+                    .flex_basis(0.0)
             }),
             // The drawer on the right, under the tabs. Outside the keyed
             // body, so the open file, its scroll and a composer survive it
