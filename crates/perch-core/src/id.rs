@@ -327,6 +327,11 @@ impl ForgeKind {
         !matches!(self, Self::BitbucketCloud)
     }
 
+    /// Whether conversation comments and inline review comments share one ID space.
+    pub const fn shares_comment_ids(self) -> bool {
+        !matches!(self, Self::GitHub)
+    }
+
     pub const ALL: &'static [Self] = &[
         Self::GitHub,
         Self::GitLab,

@@ -5952,6 +5952,28 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_link_matches_a_cached_inline_comment_only_when_ids_are_shared() {
+        use crate::review::notified::jump_to_comment;
+        use perch_core::ForgeKind::{BitbucketCloud, BitbucketDataCenter, GitHub, GitLab};
+        use perch_forge::web::CommentTarget;
+
+        let state = ReviewState::new();
+        let mut d = discussion();
+        let inline = &mut d.review_comments[0];
+        inline.remote_id = Some(perch_core::RemoteId::new("inline"));
+        let target = CommentTarget::Comment(inline.id);
+        let mut threads = perch_core::comments::project_review_threads(&d, "wt", "h", |_, _| None);
+        threads[0].messages[0].html_url = None;
+        state.discussion.set(Some(Arc::new(d)));
+        state.set_comment_threads(Arc::new(threads));
+
+        assert!(!jump_to_comment(state, GitHub, target));
+        for forge in [GitLab, BitbucketCloud, BitbucketDataCenter] {
+            assert!(jump_to_comment(state, forge, target), "{forge:?}");
+        }
+    }
+
+    #[test]
     fn a_missing_message_falls_back_to_scrolling_its_card() {
         let (mut harness, _app, state) = short_harness(long_discussion(), 320.0);
         let mut old_thread = anchored_thread(

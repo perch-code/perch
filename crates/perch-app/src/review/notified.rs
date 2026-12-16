@@ -279,7 +279,8 @@ fn remote_id_for_target(
                     .find(|c| c.id == id)
                     .and_then(|c| c.remote_id.clone())
                     .or_else(|| {
-                        (forge != ForgeKind::GitHub)
+                        forge
+                            .shares_comment_ids()
                             .then(|| {
                                 d.review_comments
                                     .iter()
