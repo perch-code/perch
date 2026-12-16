@@ -14,6 +14,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::f64::consts::TAU;
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use floem::context::PaintCx;
@@ -29,6 +30,7 @@ use crate::icons::{self, SidebarIcon};
 use crate::review::cards;
 use crate::review::code_refs::{written_place, Refs};
 use crate::review::model::ReviewState;
+use crate::review::picture::Drawing;
 use crate::review::threads::{steps_summary, worked_for};
 use crate::review::timeline::count_of;
 use crate::state::AppState;
@@ -392,10 +394,58 @@ impl View for TurningArrow {
     }
 }
 
+/// A soft, slightly tilted band of the sparkles' blue. vger only takes
+/// two stops from a gradient brush, so slide a cached SVG mask instead.
+/// The sparkles already request each frame for the row.
+pub fn working_shine() -> impl IntoView {
+    static BAND: LazyLock<Drawing> = LazyLock::new(|| {
+        Drawing::parse(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80">
+                <linearGradient id="shine" gradientUnits="userSpaceOnUse"
+                    x1="26" x2="240" gradientTransform="skewX(-18)">
+                    <stop offset="0" stop-opacity="0"/>
+                    <stop offset=".2" stop-opacity=".15"/>
+                    <stop offset=".4" stop-opacity=".85"/>
+                    <stop offset=".5" stop-opacity="1"/>
+                    <stop offset=".6" stop-opacity=".85"/>
+                    <stop offset=".8" stop-opacity=".15"/>
+                    <stop offset="1" stop-opacity="0"/>
+                </linearGradient>
+                <rect width="240" height="80" fill="url(#shine)"/>
+            </svg>"#,
+        )
+        .expect("working shine")
+    });
+    floem::views::canvas(|cx, size| {
+        if size.to_rect().is_zero_area() {
+            return;
+        }
+        let natural = BAND.size();
+        let band = natural * (size.height / natural.height);
+        // Both ends of the loop put the whole band outside the row.
+        let x = cycle(3.6) * (size.width + band.width) - band.width;
+        // Translate the canvas. The software renderer treats an SVG's
+        // origin as device pixels, which shortens the sweep at 2x.
+        let transform = cx
+            .world_transform
+            .then_scale(cx.window_state.effective_scale());
+        cx.clip(&size.to_rect().to_rounded_rect(theme::NAV_ROW_RADIUS));
+        cx.set_transform(transform * Affine::translate((x, 0.0)));
+        cx.draw_svg(
+            BAND.as_svg(),
+            band.to_rect(),
+            Some(theme::running().with_alpha(0.11)),
+        );
+        cx.set_transform(transform);
+        cx.clear_clip();
+    })
+    .debug_name("working shine")
+}
+
 /// The Agents sparkle alternates between opposite corners of the item's
 /// glyph. The glyph returns to full strength as the sparkles trade off.
 pub fn working_glyph(svg: String, ink: impl theme::Ink) -> impl IntoView {
-    let glyph = crate::review::picture::Drawing::parse(&svg).expect("item glyph");
+    let glyph = Drawing::parse(&svg).expect("item glyph");
     let star = Affine::translate((-7.0, -9.2))
         * BezPath::from_svg(icons::AGENT_SPARKLE).expect("Agents sparkle");
     let stroke = Stroke::new(icons::AGENT_STROKE);

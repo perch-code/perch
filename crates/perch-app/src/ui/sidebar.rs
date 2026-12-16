@@ -1853,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sparkles_stay_with_the_item_until_its_last_agent_finishes() {
+    fn sparkles_and_shine_stay_with_the_item_until_its_last_agent_finishes() {
         use crate::ui::agents::test_support::{add, record, review};
         use perch_core::{ReviewGroupStatus, RunStatus};
 
@@ -1863,7 +1863,9 @@ mod tests {
         let byline = find(row, "row byline").unwrap();
         let before = byline.get_visual_rect_no_clip();
         let glyph = find(row, "item glyph").unwrap().get_visual_rect_no_clip();
+        let shine = find(row, "working shine").unwrap();
         assert!(find(row, "working sparkles").is_none());
+        assert!(!harness.paint_and_get_order().contains(&shine));
 
         state.begin_review_launch("pr");
         repaint(&mut harness);
@@ -1873,7 +1875,16 @@ mod tests {
         assert!(rect.x1 < before.x0);
         assert_eq!(byline.get_visual_rect_no_clip(), before);
         assert!(find(other, "working sparkles").is_none());
-        assert!(harness.paint_and_get_order().contains(&mark));
+        assert_eq!(
+            shine.get_visual_rect_no_clip(),
+            row.get_visual_rect_no_clip()
+        );
+        let order = harness.paint_and_get_order();
+        let position = |id| order.iter().position(|view| *view == id).unwrap();
+        assert!(position(row) < position(shine));
+        assert!(position(shine) < position(mark));
+        assert!(position(shine) < position(byline));
+        assert!(!order.contains(&find(other, "working shine").unwrap()));
 
         let mut group = review(1, &[]);
         group.group.status = ReviewGroupStatus::Preparing;
@@ -1893,11 +1904,13 @@ mod tests {
         state.update_agent_run(&question);
         repaint(&mut harness);
         assert_eq!(find(row, "working sparkles"), Some(mark));
+        assert!(harness.paint_and_get_order().contains(&shine));
 
         question.status = RunStatus::Stopped;
         state.update_agent_run(&question);
         repaint(&mut harness);
         assert!(find(row, "working sparkles").is_none());
+        assert!(!harness.paint_and_get_order().contains(&shine));
         assert_eq!(byline.get_visual_rect_no_clip(), before);
     }
 
@@ -1935,6 +1948,10 @@ mod tests {
         state.begin_review_launch("elsewhere");
         repaint(&mut harness);
         assert!(find(pr, "working sparkles").is_some());
+        let order = harness.paint_and_get_order();
+        assert!(order.contains(&find(local, "working shine").unwrap()));
+        assert!(order.contains(&find(pr, "working shine").unwrap()));
+        assert!(!order.contains(&find(issue, "working shine").unwrap()));
         assert!(!find(pr, "unread dot")
             .unwrap()
             .get_visual_rect_no_clip()

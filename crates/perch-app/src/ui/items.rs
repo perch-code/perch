@@ -65,11 +65,6 @@ pub fn item_row(
     let title_item = item.clone();
     let row_debug_name = format!("item row:{}", item.id);
 
-    // The click and the context menu are on the row, and both land on the
-    // deepest view under the pointer, so everything drawn in the row lets
-    // the pointer through to it: the content stack is pointer_events_none
-    // and every view in it inherits that, except the controls, which set
-    // it back: the rename box and the hover buttons.
     let title = dyn_container(
         {
             let id = item.id.clone();
@@ -88,23 +83,19 @@ pub fn item_row(
         },
     )
     .style(|s| s.width_full().min_width(0.0));
-    let content = Stack::horizontal((
-        glyph(&item, agents),
+    let active = agents.item(&item.id);
+    let body = nav_row::row_body(
+        active,
+        glyph(&item, active),
         nav_row::lines(
             title,
             row_trailing(state, actions_backend, row_item, unread)
                 .style(|s| s.pointer_events_auto()),
             byline(state, &item),
         ),
-    ))
-    .style(|s| {
-        s.items_center()
-            .width_full()
-            .min_width(0.0)
-            .pointer_events_none()
-    });
+    );
 
-    let row = Container::new(content)
+    let row = body
         .debug_name(row_debug_name)
         .on_event_stop(el::Click, move |_, _| on_open(&open_target))
         .on_event_cont(el::PointerEnter, move |_, _| {
@@ -252,8 +243,8 @@ fn read_threads(state: AppState, item: &Item) -> Vec<String> {
     })
 }
 
-pub(crate) fn glyph(item: &Item, agents: nav_row::AgentActivity) -> impl IntoView {
-    nav_row::item_glyph(state_of(item), item.is_archived(), agents.item(&item.id))
+pub(crate) fn glyph(item: &Item, active: Memo<bool>) -> impl IntoView {
+    nav_row::item_glyph(state_of(item), item.is_archived(), active)
 }
 
 /// The faces the byline stacks: who acted last on the pull request or

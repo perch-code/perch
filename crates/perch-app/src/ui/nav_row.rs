@@ -134,6 +134,28 @@ impl AgentActivity {
     }
 }
 
+/// Draw the shine over the row's hover or selection colour, behind its
+/// contents. Only the controls and tooltips opt back into pointer events.
+pub fn row_body(
+    active: Memo<bool>,
+    glyph: impl IntoView + 'static,
+    lines: impl IntoView + 'static,
+) -> Stack {
+    let shine = crate::review::run_view::working_shine().style(move |s| {
+        s.absolute()
+            .inset(0.0)
+            .pointer_events_none()
+            .apply_if(!active.get(), |s| s.hide())
+    });
+    let content = Stack::horizontal((glyph, lines)).style(|s| {
+        s.items_center()
+            .width_full()
+            .min_width(0.0)
+            .pointer_events_none()
+    });
+    Stack::horizontal((shine, content))
+}
+
 /// The box the glyph is centred in, with its gap to the lines.
 pub fn glyph_box(glyph: impl IntoView + 'static) -> impl IntoView {
     Container::new(glyph).style(|s| {

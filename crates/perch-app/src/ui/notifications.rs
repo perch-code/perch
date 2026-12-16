@@ -324,23 +324,19 @@ fn local_row(
     let open_item = item.clone();
     let menu_item = item.clone();
     let menu_backend = backend.clone();
-    let content = Stack::horizontal((
-        crate::ui::items::glyph(&item, agents),
+    let active = agents.item(&item.id);
+    let body = nav_row::row_body(
+        active,
+        crate::ui::items::glyph(&item, active),
         nav_row::lines(
             nav_row::title_label(item.title().to_string(), false, move || unread),
             local_trailing(state, hovered, backend, item.clone(), unread, activity.at)
                 .style(|s| s.pointer_events_auto()),
             crate::ui::items::inbox_byline(state, &item, &activity.event),
         ),
-    ))
-    .style(|s| {
-        s.items_center()
-            .width_full()
-            .min_width(0.0)
-            .pointer_events_none()
-    });
+    );
     let row_key = format!("item:{}", item.id);
-    let row = Container::new(content)
+    let row = body
         .debug_name(format!("notification row:item:{}", item.id))
         .on_event_stop(el::Click, move |_, _| on_open(&open_item))
         .on_event_cont(el::PointerEnter, {
@@ -452,24 +448,20 @@ fn notification_row(
     let action_thread = thread.clone();
     let action_backend = backend.clone();
 
-    let content = Stack::horizontal((
-        notification_glyph(&thread, agents),
+    let active = agents.subject(&thread.repository.key, thread.subject_identity());
+    let body = nav_row::row_body(
+        active,
+        notification_glyph(&thread, active),
         nav_row::lines(
             nav_row::title_label(title, false, move || unread),
             notification_trailing(state, hovered, action_backend, action_thread, away, at)
                 .style(|s| s.pointer_events_auto()),
             byline(state, &thread),
         ),
-    ))
-    .style(|s| {
-        s.items_center()
-            .width_full()
-            .min_width(0.0)
-            .pointer_events_none()
-    });
+    );
 
     let row_key = format!("thread:{}", thread.id);
-    let row = Container::new(content)
+    let row = body
         .debug_name(format!("notification row:{}", thread.id))
         .on_event_stop(el::Click, move |_, _| {
             if opens_inside(state, &opened) {
@@ -839,7 +831,7 @@ pub(crate) fn web_url_by_key(state: AppState) -> Option<String> {
 /// issue in the state a look found it in, and open until one has, since
 /// that is what most of an inbox is; a workflow run by the verdict its
 /// title announces; and a muted mark for the rest.
-fn notification_glyph(thread: &Thread, agents: nav_row::AgentActivity) -> impl IntoView {
+fn notification_glyph(thread: &Thread, active: Memo<bool>) -> impl IntoView {
     let (glyph, color): (_, fn() -> floem::peniko::Color) = match &thread.subject.kind {
         SubjectKind::PullRequest | SubjectKind::Issue => {
             let open = if thread.subject.kind == SubjectKind::PullRequest {
@@ -851,7 +843,6 @@ fn notification_glyph(thread: &Thread, agents: nav_row::AgentActivity) -> impl I
                 .subject_snapshot
                 .as_ref()
                 .map_or(open, |snapshot| snapshot.state);
-            let active = agents.subject(&thread.repository.key, thread.subject_identity());
             return nav_row::item_glyph(Some(state), false, active).into_any();
         }
         SubjectKind::CheckSuite => match thread.check_verdict {

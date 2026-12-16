@@ -267,12 +267,10 @@ fn search_row(
         SubjectState::IssueClosed | SubjectState::IssueNotPlanned => Some("Closed"),
         _ => None,
     };
-    let content = Stack::horizontal((
-        nav_row::item_glyph(
-            Some(subject_state),
-            false,
-            agents.subject(&repo, Some((kind, number))),
-        ),
+    let active = agents.subject(&repo, Some((kind, number)));
+    let body = nav_row::row_body(
+        active,
+        nav_row::item_glyph(Some(subject_state), false, active),
         nav_row::lines(
             nav_row::title_label(hit.title.clone(), false, unread.clone()),
             Stack::horizontal((
@@ -306,16 +304,10 @@ fn search_row(
                 Empty::new(),
             ),
         ),
-    ))
-    .style(|s| {
-        s.items_center()
-            .width_full()
-            .min_width(0.0)
-            .pointer_events_none()
-    });
+    );
     let open_repo = repo.clone();
     let menu_backend = backend.clone();
-    let row = Container::new(content)
+    let row = body
         .debug_name(format!(
             "browse row:{}{}",
             repo.display_name(),
@@ -514,6 +506,9 @@ mod tests {
         repaint(&mut harness);
         assert!(find(pull_id, "working sparkles").is_some());
         assert!(find(issue_id, "working sparkles").is_none());
+        let order = harness.paint_and_get_order();
+        assert!(order.contains(&find(pull_id, "working shine").unwrap()));
+        assert!(!order.contains(&find(issue_id, "working shine").unwrap()));
         state.fail_review_launch(id, "Cancelled".into());
         repaint(&mut harness);
         assert!(find(pull_id, "working sparkles").is_none());
