@@ -52,8 +52,7 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
         running + queued
     });
     let waiting = move || review.approvals.with(|pending| !pending.is_empty());
-    // The glyph alone, as the gauge beside it, with the count and the dot
-    // pinned to its corners.
+    // The glyph alone, with the count and the dot pinned to its corners.
     let button = Stack::new((
         // The details card glyph either way: an item's details over the runs,
         // or the runs alone with nothing open.
@@ -62,8 +61,8 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
             .debug_name("agents count")
             .style(move |s| {
                 s.position(Position::Absolute)
-                    .inset_top(-3.0)
-                    .inset_right(-5.0)
+                    .inset_top(-1.0)
+                    .inset_right(-3.0)
                     .font_size(10.0)
                     .font_weight(theme::weight_emphasis())
                     .color(theme::fg_muted())
@@ -82,8 +81,8 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
             }),
         Empty::new().debug_name("agents waiting").style(move |s| {
             s.position(Position::Absolute)
-                .inset_bottom(1.0)
-                .inset_right(1.0)
+                .inset_bottom(3.0)
+                .inset_right(3.0)
                 .size(8.0, 8.0)
                 .border(1.5)
                 .border_color(theme::canvas())
@@ -110,15 +109,15 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
         })
         .style(move |s| {
             clickable(s)
-                .size(26.0, 26.0)
+                .size(30.0, 30.0)
                 .items_center()
                 .justify_center()
-                .border_radius(13.0)
+                .border_radius(9.0)
                 .keyboard_navigable()
                 .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
-                .hover(|s| s.background(theme::badge_bg()))
+                .hover(|s| s.background(theme::canvas_hover()))
                 .apply_if(review.agents_dropdown_open.get(), |s| {
-                    s.background(theme::badge_bg())
+                    s.background(theme::canvas_hover())
                 })
         })
         .debug_name("agents-button");
@@ -143,7 +142,7 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
         )
         .style(|s| {
             s.position(Position::Absolute)
-                .inset_top(32.0)
+                .inset_top(34.0)
                 .inset_right(0.0)
                 .z_index(100)
         }),
@@ -1438,6 +1437,53 @@ mod tests {
         assert_eq!(
             named(harness.root_id(), "agents-dropdown-run:a"),
             Some(row_a)
+        );
+    }
+
+    /// The bar's button matches the switch pills in height, corner radius,
+    /// and hover fill rather than drawing a circular halo.
+    #[test]
+    fn the_button_matches_the_bars_rounded_rectangle_pills() {
+        use floem::peniko::Brush;
+        use floem::style::{Background, BorderTopLeftRadius};
+        use floem::unit::Length;
+
+        let (mut harness, _app, _review) = crate::review::header::tests::pull_request_harness();
+        let button_id = rect_id(&harness, "agents-button");
+        let switch_id = rect_id(&harness, "Conversation pill");
+        let button = rect(&harness, "agents-button");
+        let switch = rect(&harness, "Conversation pill");
+
+        assert_eq!(button.height(), switch.height());
+        assert_eq!(button.width(), 30.0);
+        assert_eq!(
+            harness
+                .get_computed_style(button_id)
+                .get(BorderTopLeftRadius),
+            harness
+                .get_computed_style(switch_id)
+                .get(BorderTopLeftRadius)
+        );
+        assert_eq!(
+            harness
+                .get_computed_style(button_id)
+                .get(BorderTopLeftRadius),
+            Length::Pt(9.0)
+        );
+
+        harness.pointer_move(button.center().x, button.center().y);
+        settle(&mut harness);
+        assert_eq!(
+            harness.get_computed_style(button_id).get(Background),
+            Some(Brush::Solid(theme::canvas_hover()))
+        );
+
+        harness.pointer_move(0.0, 0.0);
+        settle(&mut harness);
+        open(&mut harness);
+        assert_eq!(
+            harness.get_computed_style(button_id).get(Background),
+            Some(Brush::Solid(theme::canvas_hover()))
         );
     }
 }
