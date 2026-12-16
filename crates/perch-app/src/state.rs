@@ -476,6 +476,11 @@ pub struct AppState {
     /// its minimum.
     pub drawer_width: RwSignal<f64>,
     pub drawer_resizing: RwSignal<bool>,
+    /// Preferred height of the expanded agent drawer beneath the document.
+    /// `None` follows the window-scaled default; a dragged height still clamps
+    /// to the room the window leaves above the drawer.
+    pub agent_monitor_height: RwSignal<Option<f64>>,
+    pub agent_monitor_resizing: RwSignal<bool>,
     pub(crate) shortcut_hints: RwSignal<ShortcutHints>,
     /// The window's width, from its last layout. The drawer takes room
     /// from the main pane while there is enough, and lies over it when
@@ -707,6 +712,8 @@ impl AppState {
             drawer_slide_run: RwSignal::new(0),
             drawer_width: RwSignal::new(crate::theme::DRAWER_WIDTH),
             drawer_resizing: RwSignal::new(false),
+            agent_monitor_height: RwSignal::new(None),
+            agent_monitor_resizing: RwSignal::new(false),
             shortcut_hints: RwSignal::new(ShortcutHints::Hidden),
             window_width: RwSignal::new(0.0),
             window_height: RwSignal::new(0.0),
@@ -837,6 +844,7 @@ impl AppState {
         copy(self.drawer_view, settings.drawer_view);
         copy(self.drawer_open, settings.drawer_open);
         copy(self.drawer_width, settings.drawer_width);
+        copy(self.agent_monitor_height, settings.agent_monitor_height);
         copy(self.sidebar_open, settings.sidebar_open);
         copy(self.sidebar_width, settings.sidebar_width);
         if let (Some(to), Some(data), Some(settings)) = (
@@ -1006,6 +1014,19 @@ impl AppState {
                 Some(Err(e)) => tracing::warn!(error = %e, "ignoring saved drawer width"),
                 None => self.drawer_width.set(crate::theme::DRAWER_WIDTH),
             },
+            crate::backend::AGENT_MONITOR_HEIGHT_META_KEY => {
+                match value.map(|value| value.parse::<f64>()) {
+                    Some(Ok(height)) if height.is_finite() => {
+                        self.agent_monitor_height
+                            .set(Some(height.max(crate::theme::AGENT_MONITOR_MIN_HEIGHT)));
+                    }
+                    Some(Ok(_)) => tracing::warn!("ignoring non-finite saved agent monitor height"),
+                    Some(Err(e)) => {
+                        tracing::warn!(error = %e, "ignoring saved agent monitor height")
+                    }
+                    None => self.agent_monitor_height.set(None),
+                }
+            }
             crate::backend::MUTED_LSP_WARNINGS_META_KEY => match value.as_deref() {
                 Some(raw) => match serde_json::from_str::<BTreeSet<String>>(raw) {
                     Ok(muted) => self.muted_lsp_warnings.set(muted),

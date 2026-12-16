@@ -2,10 +2,12 @@
 //! document and the drawer mounted when the reader opens a run.
 
 use std::rc::Rc;
+use std::time::Duration;
 
-use floem::event::EventPropagation;
+use floem::event::{DragConfig, EventPropagation};
 use floem::prelude::*;
-use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
+use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
+use floem::style::{CursorStyle, Position};
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 
 use crate::backend::Backend;
@@ -18,6 +20,32 @@ use crate::ui::widgets::{clickable, sidebar_glyph};
 
 use super::model::{elapsed_label, AgentRunPurpose, AgentRunStatus, AgentRunSummary};
 use super::{detail, expand, status_color, text_action};
+
+const BAR_HEIGHT: f64 = 36.0;
+const STRIP_HEIGHT: f64 = BAR_HEIGHT + 1.0;
+
+/// The tallest the expanded panel can be in a window of `window_height`,
+/// leaving room for the item bar, Code's tabs, the monitor's own strip,
+/// and a readable slice of the document above it.
+pub(crate) fn max_height(window_height: f64) -> f64 {
+    let overhead = theme::REVIEW_HEADER_HEIGHT
+        + theme::TAB_HEIGHT
+        + STRIP_HEIGHT
+        + theme::AGENT_MONITOR_MIN_DOCUMENT_HEIGHT;
+    (window_height - overhead).max(theme::AGENT_MONITOR_MIN_HEIGHT)
+}
+
+/// The height the expanded panel draws at: the reader's dragged height
+/// when set, or a window-scaled default, always clamped to what fits.
+pub(crate) fn panel_height(window_height: f64, preferred: Option<f64>) -> f64 {
+    let default = (window_height * 0.30).clamp(
+        theme::AGENT_MONITOR_MIN_HEIGHT,
+        theme::AGENT_MONITOR_DEFAULT_MAX_HEIGHT,
+    );
+    preferred
+        .unwrap_or(default)
+        .clamp(theme::AGENT_MONITOR_MIN_HEIGHT, max_height(window_height))
+}
 
 /// Prefer a running agent to queued work. A run opened explicitly, even a
 /// completed one from history, stays selected until the reader folds it.
@@ -99,7 +127,7 @@ pub fn strip(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl I
                 .style(|s| {
                     s.items_center()
                         .width_full()
-                        .height(37.0)
+                        .height(STRIP_HEIGHT)
                         .padding_horiz(16.0)
                         .gap(10.0)
                         .border_top(1.0)
@@ -116,6 +144,7 @@ pub fn strip(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl I
                 })
             });
             Stack::vertical((
+                resize_handle(app, backend.clone(), expanded),
                 bar(app, review, backend.clone(), run, live, expanded),
                 dyn_container(move || expanded.get(), {
                     let backend = backend.clone();
@@ -137,6 +166,7 @@ pub fn strip(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl I
             .style(|s| {
                 s.width_full()
                     .flex_col()
+                    .position(Position::Relative)
                     .border_top(1.0)
                     .border_color(theme::border_muted())
                     .background(theme::canvas())
@@ -296,7 +326,7 @@ fn bar(
         toggle,
     )
     .style(|s| {
-        s.height(36.0)
+        s.height(BAR_HEIGHT)
             .padding_horiz(16.0)
             .gap(10.0)
             .items_center()
@@ -430,10 +460,120 @@ fn panel(app: AppState, review: ReviewState, backend: Rc<Backend>, run: Run) -> 
         }
     })
     .style(move |s| {
-        s.flex_col()
-            .width_full()
-            .height((app.window_height.get() * 0.30).clamp(128.0, 320.0))
+        s.flex_col().width_full().height(panel_height(
+            app.window_height.get(),
+            app.agent_monitor_height.get(),
+        ))
     })
+}
+
+/// The strip along the expanded drawer's top edge that drags it taller or
+/// shorter. Sits over the top border so the layout does not gain a gap.
+fn resize_handle(app: AppState, backend: Rc<Backend>, expanded: Memo<bool>) -> impl IntoView {
+    let start_height = RwSignal::new(theme::AGENT_MONITOR_MIN_HEIGHT);
+    let dragged = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !expanded.get() && app.agent_monitor_resizing.get_untracked() {
+            app.agent_monitor_resizing.set(false);
+        }
+    });
+    Empty::new()
+        .on_event_stop(el::PointerDown, |cx, event: &PointerButtonEvent| {
+            if let Some(pointer) = event
+                .pointer
+                .pointer_id
+                .filter(|pointer| pointer.is_primary_pointer())
+            {
+                cx.request_pointer_capture(pointer);
+            }
+        })
+        .on_event_stop(el::GainedPointerCapture, |cx, token| {
+            cx.start_drag(
+                *token,
+                DragConfig {
+                    threshold: 1.0,
+                    animation_duration: Duration::ZERO,
+                    easing: Rc::new(floem::easing::Linear),
+                    custom_data: None,
+                    track_targets: false,
+                },
+                false,
+            );
+        })
+        .on_event_stop(el::DragStart, move |_, _: &floem::event::DragStartEvent| {
+            if !expanded.get_untracked() {
+                return;
+            }
+            start_height.set(panel_height(
+                app.window_height.get_untracked(),
+                app.agent_monitor_height.get_untracked(),
+            ));
+            dragged.set(false);
+            app.agent_monitor_resizing.set(true);
+        })
+        .on_event_stop(
+            el::DragMove,
+            move |cx, event: &floem::event::DragMoveEvent| {
+                if !expanded.get_untracked() {
+                    return;
+                }
+                let inverse = cx.world_transform.inverse();
+                let start = inverse * event.start_state.logical_point();
+                let current = inverse * event.current_state.logical_point();
+                let height = (start_height.get_untracked() + start.y - current.y).clamp(
+                    theme::AGENT_MONITOR_MIN_HEIGHT,
+                    max_height(app.window_height.get_untracked()),
+                );
+                dragged.set(true);
+                app.agent_monitor_height.set(Some(height));
+            },
+        )
+        .on_event_stop(el::DragEnd, move |_, _: &floem::event::DragEndEvent| {
+            app.agent_monitor_resizing.set(false);
+            if dragged.get_untracked() {
+                if let Some(height) = app.agent_monitor_height.get_untracked() {
+                    backend.set_meta(
+                        crate::backend::AGENT_MONITOR_HEIGHT_META_KEY,
+                        &height.round().to_string(),
+                    );
+                }
+            }
+        })
+        .on_event_stop(
+            el::DragCancel,
+            move |_, _: &floem::event::DragCancelEvent| {
+                app.agent_monitor_resizing.set(false);
+            },
+        )
+        .on_cleanup(move || {
+            if app.agent_monitor_resizing.get_untracked() {
+                app.agent_monitor_resizing.set(false);
+            }
+        })
+        .debug_name("agent monitor resize handle")
+        .style(move |s| {
+            s.position(Position::Absolute)
+                .inset_left(0.0)
+                .inset_right(0.0)
+                .inset_top(-4.0)
+                .height(8.0)
+                .z_index(10)
+                .hover(|s| s.cursor(CursorStyle::RowResize))
+                .apply_if(!expanded.get(), |s| s.hide())
+        })
+}
+
+/// Keep the row-resize cursor while capture carries the pointer over the window.
+pub fn resize_cursor_sheet(state: AppState) -> impl IntoView {
+    Empty::new()
+        .debug_name("agent monitor resize cursor sheet")
+        .style(move |s| {
+            s.position(Position::Absolute)
+                .inset(0.0)
+                .z_index(102)
+                .cursor(CursorStyle::RowResize)
+                .apply_if(!state.agent_monitor_resizing.get(), |s| s.hide())
+        })
 }
 
 #[cfg(test)]
@@ -578,5 +718,206 @@ mod tests {
         assert!(sent(&mut commands)
             .iter()
             .any(|c| matches!(c,Command::CancelRun{run_id} if run_id=="wait")));
+    }
+
+    #[test]
+    fn dragging_the_top_edge_resizes_the_drawer_within_limits_and_persists_height() {
+        let (mut h, app, review, mut commands) = window();
+        add(app, &[record("live", "pr", RunStatus::Running, 1)]);
+        settle(&mut h);
+
+        // Collapsed: no resize handle, and clicking near the top of the strip
+        // expands the drawer normally.
+        assert!(!shown(&h, "agent monitor resize handle"));
+        let strip = rect(&h, "agent strip");
+        h.click(strip.center().x, strip.y0 + 2.0);
+        settle(&mut h);
+        assert_eq!(review.agent_output.get().as_deref(), Some("live"));
+        assert!(shown(&h, "agent monitor resize handle"));
+
+        let default_height = panel_height(900.0, None);
+        assert_eq!(rect(&h, "agent-output-panel").height(), default_height);
+        let _ = sent(&mut commands);
+
+        // Grab slightly above the top border and drag up 1px: no jump.
+        let monitor = rect(&h, "agent monitor");
+        let x = monitor.center().x;
+        let grab_y = monitor.y0 - 1.0;
+        h.pointer_down(x, grab_y);
+        h.pointer_move(x, grab_y - 1.0);
+        settle(&mut h);
+        assert!(app.agent_monitor_resizing.get());
+        assert!(shown(&h, "agent monitor resize cursor sheet"));
+        assert_eq!(app.agent_monitor_height.get(), Some(default_height + 1.0));
+        assert_eq!(
+            rect(&h, "agent-output-panel").height(),
+            default_height + 1.0
+        );
+
+        // Drag taller and shorter; the top edge follows the pointer.
+        h.pointer_move(x, grab_y - 120.0);
+        settle(&mut h);
+        assert_eq!(
+            rect(&h, "agent-output-panel").height(),
+            default_height + 120.0
+        );
+        assert_eq!(rect(&h, "agent monitor").y0, monitor.y0 - 120.0);
+
+        h.pointer_move(x, grab_y + 60.0);
+        settle(&mut h);
+        assert_eq!(
+            rect(&h, "agent-output-panel").height(),
+            default_height - 60.0
+        );
+
+        // Past the upper limit, the panel stops and leaves room for the document.
+        h.pointer_move(x, grab_y - 2000.0);
+        settle(&mut h);
+        let max = max_height(900.0);
+        assert_eq!(app.agent_monitor_height.get(), Some(max));
+        assert_eq!(rect(&h, "agent-output-panel").height(), max);
+        assert!(rect(&h, "pane-body").height() >= theme::AGENT_MONITOR_MIN_DOCUMENT_HEIGHT);
+
+        // Past the lower limit, the panel stops at its minimum height.
+        h.pointer_move(x, grab_y + 2000.0);
+        settle(&mut h);
+        assert_eq!(
+            app.agent_monitor_height.get(),
+            Some(theme::AGENT_MONITOR_MIN_HEIGHT)
+        );
+        assert_eq!(
+            rect(&h, "agent-output-panel").height(),
+            theme::AGENT_MONITOR_MIN_HEIGHT
+        );
+
+        // Release at a chosen height and persist it.
+        let target = 400.0;
+        let dy = target - default_height;
+        h.pointer_move(x, grab_y - dy);
+        settle(&mut h);
+        h.pointer_up(x, grab_y - dy);
+        settle(&mut h);
+        assert!(!app.agent_monitor_resizing.get());
+        assert!(!shown(&h, "agent monitor resize cursor sheet"));
+        assert_eq!(rect(&h, "agent-output-panel").height(), target);
+        assert!(sent(&mut commands).iter().any(|c| matches!(
+            c,
+            Command::SetMeta { key, value }
+                if key == crate::backend::AGENT_MONITOR_HEIGHT_META_KEY && value == "400"
+        )));
+
+        // Collapsing and reopening keeps the dragged height.
+        click(&mut h, "agent strip");
+        assert!(!shown(&h, "agent-output-panel"));
+        click(&mut h, "agent strip");
+        assert_eq!(rect(&h, "agent-output-panel").height(), target);
+    }
+
+    #[test]
+    fn shrinking_the_window_clamps_the_drawer_without_losing_its_preferred_height() {
+        let (mut h, app, _review, _commands) = window();
+        add(app, &[record("live", "pr", RunStatus::Running, 1)]);
+        settle(&mut h);
+        click(&mut h, "agent strip");
+
+        app.agent_monitor_height.set(Some(500.0));
+        settle(&mut h);
+        assert_eq!(rect(&h, "agent-output-panel").height(), 500.0);
+
+        // A shorter window clamps the rendered panel while preserving the preference.
+        h.set_size(1400.0, 600.0);
+        settle(&mut h);
+        let clamped = max_height(600.0);
+        assert_eq!(rect(&h, "agent-output-panel").height(), clamped);
+        assert_eq!(rect(&h, "agent monitor").y1, 600.0);
+        assert_eq!(app.agent_monitor_height.get(), Some(500.0));
+
+        // Dragging down from a clamped height responds immediately with no dead zone.
+        let monitor = rect(&h, "agent monitor");
+        let x = monitor.center().x;
+        let y = monitor.y0;
+        h.pointer_down(x, y);
+        h.pointer_move(x, y + 20.0);
+        settle(&mut h);
+        assert_eq!(app.agent_monitor_height.get(), Some(clamped - 20.0));
+        assert_eq!(rect(&h, "agent-output-panel").height(), clamped - 20.0);
+        h.pointer_up(x, y + 20.0);
+        settle(&mut h);
+
+        // Restoring the window height honors a preference taller than the small window.
+        app.agent_monitor_height.set(Some(500.0));
+        h.set_size(1400.0, 900.0);
+        settle(&mut h);
+        assert_eq!(rect(&h, "agent-output-panel").height(), 500.0);
+        assert_eq!(rect(&h, "agent monitor").y1, 900.0);
+    }
+
+    #[test]
+    fn saved_height_round_trips_through_meta_and_seeds_new_windows() {
+        use crate::backend::{Event, AGENT_MONITOR_HEIGHT_META_KEY};
+
+        let app = AppState::new();
+        assert_eq!(app.agent_monitor_height.get(), None);
+
+        app.apply(Event::Meta {
+            key: AGENT_MONITOR_HEIGHT_META_KEY.into(),
+            value: Some("420".into()),
+        });
+        assert_eq!(app.agent_monitor_height.get(), Some(420.0));
+
+        // A new window inherits the layout preference.
+        let other = AppState::new();
+        other.seed_from(&app, &app);
+        assert_eq!(other.agent_monitor_height.get(), Some(420.0));
+
+        // Too-small values clamp to the minimum; invalid values are ignored.
+        app.apply(Event::Meta {
+            key: AGENT_MONITOR_HEIGHT_META_KEY.into(),
+            value: Some("40".into()),
+        });
+        assert_eq!(
+            app.agent_monitor_height.get(),
+            Some(theme::AGENT_MONITOR_MIN_HEIGHT)
+        );
+
+        for invalid in ["NaN", "inf", "not-a-number"] {
+            app.apply(Event::Meta {
+                key: AGENT_MONITOR_HEIGHT_META_KEY.into(),
+                value: Some(invalid.into()),
+            });
+            assert_eq!(
+                app.agent_monitor_height.get(),
+                Some(theme::AGENT_MONITOR_MIN_HEIGHT)
+            );
+        }
+
+        // Clearing meta returns to the window-scaled default.
+        app.apply(Event::Meta {
+            key: AGENT_MONITOR_HEIGHT_META_KEY.into(),
+            value: None,
+        });
+        assert_eq!(app.agent_monitor_height.get(), None);
+    }
+
+    #[test]
+    fn folding_the_drawer_mid_drag_clears_the_resize_cursor_sheet() {
+        let (mut h, app, review, _commands) = window();
+        add(app, &[record("live", "pr", RunStatus::Running, 1)]);
+        settle(&mut h);
+        click(&mut h, "agent strip");
+
+        let monitor = rect(&h, "agent monitor");
+        let x = monitor.center().x;
+        let y = monitor.y0;
+        h.pointer_down(x, y);
+        h.pointer_move(x, y - 30.0);
+        settle(&mut h);
+        assert!(app.agent_monitor_resizing.get());
+        assert!(shown(&h, "agent monitor resize cursor sheet"));
+
+        detail::close(review);
+        settle(&mut h);
+        assert!(!app.agent_monitor_resizing.get());
+        assert!(!shown(&h, "agent monitor resize cursor sheet"));
     }
 }

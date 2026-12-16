@@ -77,16 +77,19 @@ const NOTIFICATION_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub const MUTED_LSP_WARNINGS_META_KEY: &str = "lsp.muted_warnings";
 /// Item IDs whose last selected description tab was Summary.
 pub const SUMMARY_ITEMS_META_KEY: &str = "review.summary_items";
+/// Preferred height of the expanded bottom agent drawer.
+pub const AGENT_MONITOR_HEIGHT_META_KEY: &str = "agent_monitor.height";
 
 /// Settings the UI keeps between launches. Sent back at startup. Show
 /// whole is not here: it is the open tab's, and every file opens folded.
-pub const UI_META_KEYS: [&str; 7] = [
+pub const UI_META_KEYS: [&str; 8] = [
     "item_filters",
     "review.layout",
     "review.wrap",
     SUMMARY_ITEMS_META_KEY,
     "drawer.view",
     "drawer.width",
+    AGENT_MONITOR_HEIGHT_META_KEY,
     MUTED_LSP_WARNINGS_META_KEY,
 ];
 

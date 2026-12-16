@@ -397,6 +397,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         // Over everything, and only while a drawer's edge is being dragged.
         sidebar::resize_cursor_sheet(state),
         drawer::resize_cursor_sheet(state),
+        agents::monitor::resize_cursor_sheet(state),
     ));
     let root_id = root.view_id();
     #[cfg(not(target_os = "macos"))]

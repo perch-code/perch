@@ -475,6 +475,11 @@ pub const NAV_CONTROL_RADIUS: f64 = NAV_CONTROL_HEIGHT / 2.0;
 pub const REFERENCES_HEIGHT: f64 = 220.0;
 pub const REFERENCES_MIN_HEIGHT: f64 = 100.0;
 pub const REFERENCES_MAX_HEIGHT: f64 = 600.0;
+/// The expanded agent drawer beneath the document, and the room it leaves
+/// for the document above it.
+pub const AGENT_MONITOR_MIN_HEIGHT: f64 = 128.0;
+pub const AGENT_MONITOR_DEFAULT_MAX_HEIGHT: f64 = 320.0;
+pub const AGENT_MONITOR_MIN_DOCUMENT_HEIGHT: f64 = 120.0;
 
 /// The system UI font, by the one generic that reaches it.
 ///
