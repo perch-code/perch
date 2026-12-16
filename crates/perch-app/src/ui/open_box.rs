@@ -11,7 +11,8 @@ use floem::views::editor::SelectionColor;
 use floem::views::{
     dyn_container, Container, Decorators, Empty, Label, PlaceholderTextClass, Stack, TextInput,
 };
-use perch_core::ItemKind;
+use perch_core::{ForgeKind, ItemKind};
+use perch_forge::web::{self, CommentTarget};
 
 use crate::backend::Backend;
 use crate::reference::{self, Reference};
@@ -30,11 +31,20 @@ pub struct OpenBox {
     pub waiting: RwSignal<Option<u64>>,
     /// Whatever had the keyboard, for Escape to give it back to.
     pub opener: RwSignal<Option<floem::ViewId>>,
-    /// A link followed to a pull request or an issue, with the open it
-    /// asked for, while GitHub is asked what the number is. No box goes
-    /// up for one, and one GitHub can't place goes to the browser.
-    link: RwSignal<Option<(u64, String)>>,
+    /// The part of a reference the engine doesn't need to open the item.
+    destination: RwSignal<Option<Destination>>,
     text_box: RwSignal<Option<floem::ViewId>>,
+}
+
+#[derive(Clone)]
+struct Destination {
+    navigation_id: u64,
+    /// While a shared issue/PR number is unresolved the old page stays
+    /// up. A different navigation from there supersedes this one.
+    previous: Option<u64>,
+    comment: Option<(ForgeKind, CommentTarget)>,
+    /// A clicked /issues/N link GitHub can't place goes to the browser.
+    fallback: Option<String>,
 }
 
 impl Default for OpenBox {
@@ -51,10 +61,35 @@ impl OpenBox {
             error: RwSignal::new(None),
             waiting: RwSignal::new(None),
             opener: RwSignal::new(None),
-            link: RwSignal::new(None),
+            destination: RwSignal::new(None),
             text_box: RwSignal::new(None),
         }
     }
+}
+
+// Keep the location in the window until the engine resolves the reference.
+// Beginning the open resets the previous item's pending scroll requests.
+fn remember_destination(state: AppState, navigation_id: u64, text: &str, fallback: bool) {
+    let comment = web::browser_url(text).and_then(|url| {
+        let (forge, _) = state.configured_forge_hosts().endpoint(&url)?;
+        Some((forge, web::dialect(forge).comment_target(&url)?))
+    });
+    state.open_box.destination.set(Some(Destination {
+        navigation_id,
+        previous: state.expected_navigation_id.get_untracked(),
+        comment,
+        fallback: fallback.then(|| text.to_owned()),
+    }));
+}
+
+fn take_destination(state: AppState, navigation_id: u64) -> Option<Destination> {
+    let destination = state
+        .open_box
+        .destination
+        .try_update(|pending| pending.take_if(|d| d.navigation_id == navigation_id))
+        .flatten()?;
+    let current = state.expected_navigation_id.get_untracked();
+    (current == Some(navigation_id) || current == destination.previous).then_some(destination)
 }
 
 /// Put the box up, empty, with the keyboard.
@@ -136,7 +171,9 @@ pub fn target(state: AppState, text: &str) -> Result<(perch_core::RepoKey, Refer
 /// said what the number is; see `resolved` and `failed`.
 pub fn open_text(state: AppState, backend: &Backend, text: &str) -> Result<u64, String> {
     let (repo, reference) = target(state, text)?;
-    Ok(backend.open_reference(&repo, reference.number, reference.kind))
+    let navigation_id = backend.open_reference(&repo, reference.number, reference.kind);
+    remember_destination(state, navigation_id, text, false);
+    Ok(navigation_id)
 }
 
 /// The Browse search box's Open row, and Enter in the box: the progress
@@ -148,6 +185,7 @@ pub fn open_from_search(state: AppState, backend: &Backend, text: &str) {
         Err(message) => return state.notify(message, Tone::Warning),
     };
     let navigation_id = backend.open_reference(&repo, reference.number, reference.kind);
+    remember_destination(state, navigation_id, text, false);
     let message = match reference.kind {
         Some(kind) => reading(kind, state.forge_kind_for_repo(&repo)).to_string(),
         None => format!("Reading {}#{}", repo.display_name(), reference.number),
@@ -222,14 +260,9 @@ pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
         forge.descriptor().shared_issue_pr_numbers && subject.kind == ItemKind::Issue;
     let kind = (!shared_numbers).then_some(subject.kind);
     let navigation_id = backend.open_reference(&subject.repo, subject.number, kind);
+    remember_destination(state, navigation_id, url, shared_numbers);
     if let Some(kind) = kind {
-        state.open_box.link.set(None);
         state.begin_open(reading(kind, Some(forge)), navigation_id);
-    } else {
-        state
-            .open_box
-            .link
-            .set(Some((navigation_id, url.to_string())));
     }
     true
 }
@@ -243,28 +276,31 @@ pub fn resolved(
     kind: ItemKind,
     forge: Option<perch_core::ForgeKind>,
 ) {
-    let link = state
-        .open_box
-        .link
-        .with_untracked(|link| link.as_ref().is_some_and(|(id, _)| *id == navigation_id));
-    if link {
-        state.open_box.link.set(None);
-    } else if state.open_box.waiting.get_untracked() == Some(navigation_id) {
+    let Some(destination) = take_destination(state, navigation_id) else {
+        return;
+    };
+    if state.open_box.waiting.get_untracked() == Some(navigation_id) {
         close(state, false);
-    } else if !state.accepts_navigation(navigation_id) {
-        // The search's, given up for another open since.
+    } else if !state.accepts_navigation(navigation_id) && destination.fallback.is_none() {
+        // The reader dismissed the box before the answer came.
         return;
     }
     state.begin_open(reading(kind, forge), navigation_id);
+    if let (Some(review), Some((forge, target))) =
+        (state.review.get_untracked(), destination.comment)
+    {
+        crate::review::notified::follow_comment(review, forge, target);
+    }
 }
 
 /// It can't be opened: the box says why and keeps what was typed, and
 /// the search's progress card says why as a failed open does. A link
 /// goes to the browser instead.
 pub fn failed(state: AppState, navigation_id: u64, message: String) {
-    let link = state.open_box.link.get_untracked();
-    if let Some((_, url)) = link.filter(|(id, _)| *id == navigation_id) {
-        state.open_box.link.set(None);
+    let Some(destination) = take_destination(state, navigation_id) else {
+        return;
+    };
+    if let Some(url) = destination.fallback {
         tracing::info!(url, message, "opening a link in the browser instead");
         crate::ui::widgets::open_in_browser(&url);
         return;
@@ -748,13 +784,18 @@ mod tests {
                 percent: None
             }
         );
-        let (repo, number, kind, _) = asked("https://ghe.example.com/c/d/issues/9#issuecomment-1");
+        let (repo, number, kind, pending) =
+            asked("https://ghe.example.com/c/d/issues/9#issuecomment-1");
         assert_eq!(
             (repo.display_name(), number, kind),
             ("ghe.example.com/c/d", 9, None),
             "GitHub says which"
         );
         assert!(!state.open_box.open.get(), "no box goes up");
+        state.begin_open("Reading another item", pending + 1);
+        resolved(state, pending, ItemKind::Issue, None);
+        assert!(state.accepts_navigation(pending + 1));
+        assert!(state.review.get().unwrap().notified.get().is_none());
 
         // Following a pull request link while an issue link is still unresolved
         // drops the earlier link so a late failure does not open the browser.
@@ -779,5 +820,37 @@ mod tests {
             vec!["https://github.com/a/b/issues/4"]
         );
         assert!(state.open_box.error.get().is_none(), "the box says nothing");
+    }
+
+    #[test]
+    fn pasted_comment_links_follow_only_the_resolved_request() {
+        let state = AppState::new();
+        let review = crate::review::model::ReviewState::new();
+        state.review.set(Some(review));
+        let (backend, mut commands) = Backend::recording();
+        let url = "https://github.com/a/b/pull/7#issuecomment-12";
+        show(state, None);
+        state.open_box.text.set(url.into());
+        submit(state, &backend);
+        let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
+            panic!("no OpenReference");
+        };
+        resolved(state, navigation_id, ItemKind::PullRequest, None);
+        assert!(review.notified.get().is_some());
+
+        open_from_search(state, &backend, url);
+        let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
+            panic!("no OpenReference");
+        };
+        assert!(review.notified.get().is_none());
+        resolved(state, navigation_id, ItemKind::PullRequest, None);
+        assert!(review.notified.get().is_some());
+
+        open_from_search(state, &backend, "a/b#7");
+        let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
+            panic!("no OpenReference");
+        };
+        resolved(state, navigation_id, ItemKind::PullRequest, None);
+        assert!(review.notified.get().is_none());
     }
 }

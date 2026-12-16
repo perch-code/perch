@@ -1568,7 +1568,10 @@ pub struct ReviewState {
     /// it into `focus_card` then, since one built after `focus_card` was
     /// set ignores it.
     pub pending_focus_card: RwSignal<Option<CardId>>,
-    /// An unread notification being opened: Conversation goes to the
+    /// For a link into a thread, scroll its message instead of the
+    /// whole thread. The enclosing card still opens and flashes.
+    pub pending_focus_message: RwSignal<Option<String>>,
+    /// An unread notification or comment link being opened: Conversation goes to the
     /// card it is about once the discussion has it. See
     /// `review::notified`.
     pub notified: RwSignal<Option<crate::review::notified::Notified>>,
@@ -2094,6 +2097,7 @@ impl ReviewState {
             selection_base: RwSignal::new(None),
             focus_card: RwSignal::new(None),
             pending_focus_card: RwSignal::new(None),
+            pending_focus_message: RwSignal::new(None),
             notified: RwSignal::new(None),
             confirm_thread: RwSignal::new(None),
             confirm_comment: RwSignal::new(None),
@@ -2369,6 +2373,7 @@ impl ReviewState {
         self.selection_base.set(None);
         self.focus_card.set(None);
         self.pending_focus_card.set(None);
+        self.pending_focus_message.set(None);
         self.notified.set(None);
         self.confirm_thread.set(None);
         self.confirm_comment.set(None);

@@ -4178,24 +4178,7 @@ fn nested_thread_view(
             })
         });
 
-    let view_id = view.id();
-    let focus_id = card_id.clone();
-    floem::reactive::Effect::new(move |first: Option<()>| {
-        let focused = state.focus_card.with(|f| f.as_ref() == Some(&focus_id));
-        if first.is_some() && focused {
-            view_id.scroll_to(None);
-        }
-    });
-    let pending_id = card_id;
-    view.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-        if state
-            .pending_focus_card
-            .with_untracked(|p| p.as_ref() == Some(&pending_id))
-        {
-            state.pending_focus_card.set(None);
-            state.focus_card.set(Some(pending_id.clone()));
-        }
-    })
+    crate::review::conversation::focusable(view, state, card_id)
 }
 
 /// Click action that opens `anchor`'s file on Code at its starting line.

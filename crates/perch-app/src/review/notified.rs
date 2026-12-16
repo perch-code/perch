@@ -1,3 +1,4 @@
+//! A comment link opens on exactly the comment or review it names.
 //! An unread notification opens on what it is about: Conversation
 //! scrolled to the card with the newest activity GitHub woke the reader
 //! for, a comment, a review, a reply in a thread or an event such as a
@@ -13,7 +14,8 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use floem::reactive::{Effect, SignalGet, SignalUpdate, SignalWith};
-use perch_core::{ItemKind, Thread};
+use perch_core::{ForgeKind, ItemKind, Thread};
+use perch_forge::web::{self, CommentTarget};
 
 use crate::review::cards;
 use crate::review::conversation;
@@ -30,10 +32,16 @@ const WAIT: Duration = Duration::from_secs(4);
 /// does not jump at the reader much later, when a poll brings one.
 const GIVE_UP: Duration = Duration::from_secs(30);
 
-/// The notification being opened, and the page's wait for it.
+#[derive(Debug, Clone)]
+enum Target {
+    Notification(Box<Thread>),
+    Comment(ForgeKind, CommentTarget),
+}
+
+/// What the reader opened, and the page's wait for it.
 #[derive(Debug, Clone)]
 pub struct Notified {
-    thread: Thread,
+    target: Target,
     opened: Instant,
     /// Which wait the timer is for, once one has begun.
     wait: Option<u64>,
@@ -51,7 +59,16 @@ pub fn follow(review: ReviewState, thread: &Thread) {
         return;
     }
     review.notified.set(Some(Notified {
-        thread: thread.clone(),
+        target: Target::Notification(Box::new(thread.clone())),
+        opened: Instant::now(),
+        wait: None,
+    }));
+}
+
+/// Called after the reference has resolved and the old page has gone.
+pub fn follow_comment(review: ReviewState, forge: ForgeKind, target: CommentTarget) {
+    review.notified.set(Some(Notified {
+        target: Target::Comment(forge, target),
         opened: Instant::now(),
         wait: None,
     }));
@@ -69,18 +86,22 @@ pub fn follow_subject(app: AppState, repo: &perch_core::RepoKey, kind: ItemKind,
     }
 }
 
-/// The reader scrolled the page: the open is theirs now.
+/// The reader scrolled the page or asked for another card.
 pub fn cancel(review: ReviewState) {
-    if review.notified.with_untracked(Option::is_some) {
-        review.notified.set(None);
+    if review.notified.with_untracked(Option::is_none) {
+        return;
     }
+    review.notified.set(None);
+    review.pending_focus_card.set(None);
+    review.pending_focus_message.set(None);
 }
 
 /// Look again whenever what the page shows changes, while an open is
 /// waiting. For the window's life.
 pub fn wire(review: ReviewState) {
     Effect::new(move |_| {
-        if review.notified.with(Option::is_none) {
+        // Wait for the saved pane to be restored before choosing Conversation.
+        if review.notified.with(Option::is_none) || !review.ready.get() {
             return;
         }
         let cards = conversation::cards(review);
@@ -95,14 +116,27 @@ pub(crate) fn settle(review: ReviewState, cards: &[Card], waited: bool) {
         return;
     };
     if notified.opened.elapsed() > GIVE_UP {
-        review.notified.set(None);
+        cancel(review);
         return;
     }
+    let thread = match notified.target {
+        Target::Comment(forge, target) => {
+            // A cached page may be missing this comment. Never substitute
+            // the newest activity for an explicit link.
+            // Keep following until layout. A cached note can move from a
+            // standalone card into a thread as the thread list arrives.
+            if let Some((card, message)) = linked_card(review, cards, forge, target) {
+                go_to_message(review, card, message);
+            }
+            return;
+        }
+        Target::Notification(thread) => thread,
+    };
     let about = review.item.with_untracked(|item| {
         item.as_ref().map(|item| {
             item.subject
                 .as_ref()
-                .is_some_and(|s| notified.thread.is_about(s.repo(), s.kind(), s.number()))
+                .is_some_and(|s| thread.is_about(s.repo(), s.kind(), s.number()))
         })
     });
     match about {
@@ -114,7 +148,7 @@ pub(crate) fn settle(review: ReviewState, cards: &[Card], waited: bool) {
         }
         Some(true) => {}
     }
-    let updated_at = notified.thread.updated_at;
+    let updated_at = thread.updated_at;
     let Some((card, at)) = timeline::notified_card(cards, updated_at) else {
         return;
     };
@@ -130,6 +164,54 @@ pub(crate) fn settle(review: ReviewState, cards: &[Card], waited: bool) {
     let card = cards::card_id(card);
     review.notified.set(None);
     go_to(review, card);
+}
+
+/// A note may be a standalone card or a message in a thread. The
+/// projection keeps the message's permalink even when its local id differs.
+fn linked_card(
+    review: ReviewState,
+    cards: &[Card],
+    forge: ForgeKind,
+    target: CommentTarget,
+) -> Option<(CardId, Option<String>)> {
+    let target = match target {
+        CommentTarget::Review(id) => {
+            if let Some(card) = cards
+                .iter()
+                .find(|card| matches!(card, Card::Review { review } if review.id == id))
+            {
+                return Some((cards::card_id(card), None));
+            }
+            // A review with only inline comments has no summary card.
+            let first = review.discussion.with_untracked(|d| {
+                d.as_ref()?
+                    .review_comments
+                    .iter()
+                    .find(|c| c.pull_request_review_id == Some(id))
+                    .map(|c| c.id)
+            })?;
+            CommentTarget::ReviewComment(first)
+        }
+        other => other,
+    };
+    let dialect = web::dialect(forge);
+    cards.iter().find_map(|card| {
+        let message = match card {
+            Card::Comment(c) if target == CommentTarget::Comment(c.id) => None,
+            Card::Thread(thread) => {
+                let message = thread.messages.iter().find(|m| {
+                    m.html_url
+                        .as_deref()
+                        .and_then(web::browser_url)
+                        .and_then(|url| dialect.comment_target(&url))
+                        == Some(target)
+                })?;
+                Some(message.id.clone())
+            }
+            _ => return None,
+        };
+        Some((cards::card_id(card), message))
+    })
 }
 
 /// After `WAIT`, the newest card the page has by then, if this is still
@@ -159,6 +241,11 @@ fn start_wait(review: ReviewState) {
 /// Conversation up, the card open if it is a folded thread, and asked to
 /// come into view once it is laid out.
 pub(crate) fn go_to(review: ReviewState, card: CardId) {
+    cancel(review);
+    go_to_message(review, card, None);
+}
+
+fn go_to_message(review: ReviewState, card: CardId, message: Option<String>) {
     if let CardId::Thread(id) = &card {
         if review.is_folded(id) {
             review.toggle_fold(id);
@@ -169,6 +256,7 @@ pub(crate) fn go_to(review: ReviewState, card: CardId) {
         review.conversation_scroll.set(0.0);
         review.show_tab(ItemTab::Conversation);
     }
+    review.pending_focus_message.set(message);
     review.pending_focus_card.set(Some(card));
     if let Some(page) = review.conversation_page.get_untracked() {
         page.request_layout();
@@ -251,9 +339,9 @@ mod tests {
             ItemKind::PullRequest,
             57,
         );
-        assert_eq!(
-            review.notified.get().map(|n| n.thread.id),
-            Some("n57".to_string())
-        );
+        assert!(matches!(
+            review.notified.get().map(|n| n.target),
+            Some(super::Target::Notification(thread)) if thread.id == "n57"
+        ));
     }
 }

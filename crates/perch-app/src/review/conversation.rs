@@ -995,33 +995,9 @@ fn card_view(
             cards::thread_card(app, state, backend, open_file, thread).into_any()
         }
     };
-    // Asked for from elsewhere, a question's run in the Agents dropdown or
-    // an unread notification's open, the card comes into view as it
-    // flashes. The first run only subscribes, as the flash's does.
-    let id = view.view_id();
-    let focus_id = card_id.clone();
-    floem::reactive::Effect::new(move |first: Option<()>| {
-        let focused = state.focus_card.with(|f| f.as_ref() == Some(&focus_id));
-        if first.is_some() && focused {
-            id.scroll_to(None);
-        }
-    });
     let flashing = RwSignal::new(false);
     threads::wire_flash(state, card_id.clone(), flashing);
-    // Built for the asking, as an old card a notification or the Agents
-    // dropdown goes to is, or asked for before it was laid out, it takes
-    // the focus once it has somewhere to scroll to.
-    let view = view
-        .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-            if state
-                .pending_focus_card
-                .with_untracked(|p| p.as_ref() == Some(&card_id))
-            {
-                state.pending_focus_card.set(None);
-                state.focus_card.set(Some(card_id.clone()));
-            }
-        })
-        .into_any();
+    let view = focusable(view, state, card_id);
     view.debug_name(format!("card:{debug}"))
         .style(move |s| {
             s.width_full()
@@ -1029,6 +1005,33 @@ fn card_view(
                 .apply_if(flashing.get(), |s| s.border_color(theme::accent()))
         })
         .into_any()
+}
+
+/// Both standalone cards and threads inside file cards take a pending
+/// focus once laid out. For a permalink into a thread, the message itself
+/// handles the scroll so a long thread doesn't hide the reply.
+pub(super) fn focusable(view: impl IntoView, state: ReviewState, card: CardId) -> impl IntoView {
+    let view = view.into_intermediate();
+    let id = view.view_id();
+    let focus_id = card.clone();
+    Effect::new(move |first: Option<()>| {
+        let focused = state.focus_card.with(|f| f.as_ref() == Some(&focus_id));
+        if first.is_some() && focused && state.pending_focus_message.with_untracked(Option::is_none)
+        {
+            id.scroll_to(None);
+        }
+    });
+    view.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+        if state
+            .pending_focus_card
+            .with_untracked(|p| p.as_ref() == Some(&card))
+        {
+            state.pending_focus_card.set(None);
+            state.focus_card.set(Some(card.clone()));
+            state.pending_focus_message.set(None);
+            state.notified.set(None);
+        }
+    })
 }
 
 /// The composer for asking about the item as a whole, in place under the
@@ -1122,6 +1125,29 @@ mod tests {
             milestone: None,
             labels: vec![],
             assignees: vec![],
+        }
+    }
+
+    fn issue() -> perch_core::Issue {
+        perch_core::Issue {
+            viewer_can_update: false,
+            remote_id: None,
+            handle: None,
+            reactions: Default::default(),
+            number: 43,
+            title: "Fence the manifest".into(),
+            body: String::new(),
+            state: "open".into(),
+            state_reason: None,
+            author_login: "rohan".into(),
+            author_avatar_url: String::new(),
+            labels: vec![],
+            assignees: vec![],
+            comments: 1,
+            created_at: None,
+            updated_at: at("2026-09-16T11:40:00Z"),
+            repo: "criccomini/perch".parse().unwrap(),
+            html_url: None,
         }
     }
 
@@ -4298,26 +4324,7 @@ mod tests {
         let (mut harness, _, state) =
             app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
                 state.pull_request.set(None);
-                state.issue.set(Some(Arc::new(perch_core::Issue {
-                    viewer_can_update: false,
-                    remote_id: None,
-                    handle: None,
-                    reactions: Default::default(),
-                    number: 43,
-                    title: "Fence the manifest".into(),
-                    body: String::new(),
-                    state: "open".into(),
-                    state_reason: None,
-                    author_login: "rohan".into(),
-                    author_avatar_url: String::new(),
-                    labels: vec![],
-                    assignees: vec![],
-                    comments: 1,
-                    created_at: None,
-                    updated_at: at("2026-09-16T11:40:00Z"),
-                    repo: "criccomini/perch".parse().unwrap(),
-                    html_url: None,
-                })));
+                state.issue.set(Some(Arc::new(issue())));
             });
         let comment = find(harness.root_id(), "card:comment").unwrap();
         crate::review::cards::more::pick(&mut harness, comment, "Quote Reply");
@@ -5545,6 +5552,197 @@ mod tests {
             },
             state,
         );
+    }
+
+    /// Follow a link through the same resolution and early page as a
+    /// click in Markdown. The discussion and threads arrive separately.
+    fn follow_link(app: AppState, state: ReviewState, url: &str) {
+        use crate::backend::{Backend, Command, Event};
+
+        let (backend, mut commands) = Backend::recording();
+        let item = state.item.get().unwrap();
+        assert!(crate::ui::open_box::open_link(app, &backend, url));
+        let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
+            panic!("no open for {url}");
+        };
+        app.apply(Event::OpenReferenceResolved {
+            navigation_id,
+            kind: perch_core::ItemKind::PullRequest,
+            forge: Some(perch_core::ForgeKind::GitHub),
+        });
+        app.apply_with_review(
+            Event::PullRequestReady {
+                navigation_id,
+                item,
+                pull_request: Arc::new(pull()),
+            },
+            state,
+        );
+    }
+
+    #[test]
+    fn a_comment_link_waits_for_its_card_beyond_the_first_batch() {
+        let (mut harness, app, state) = short_harness(discussion(), 320.0);
+        follow_link(
+            app,
+            state,
+            "https://github.com/criccomini/perch/pull/57#issuecomment-1",
+        );
+        let mut cached = long_discussion();
+        cached.comments.remove(0);
+        deliver(app, state, cached);
+        settle(&mut harness);
+        assert_eq!(state.focus_card.get(), None);
+        assert_eq!(timeline_cards(&harness), super::BATCH);
+
+        deliver(app, state, long_discussion());
+        settle(&mut harness);
+        assert_eq!(
+            state.focus_card.get(),
+            Some(super::CardId::Entry("comment:1".into()))
+        );
+        assert!(card_shown(&harness, "card:comment", false));
+        assert!(state.notified.get().is_none());
+    }
+
+    #[test]
+    fn an_issue_comment_link_survives_lookup_and_the_first_layout() {
+        use crate::backend::{Backend, Command, Event};
+
+        let (mut harness, app, state) = short_harness(discussion(), 320.0);
+        let (backend, mut commands) = Backend::recording();
+        let url = "https://github.com/criccomini/perch/issues/43#issuecomment-1";
+        assert!(crate::ui::open_box::open_link(app, &backend, url));
+        let Ok(Command::OpenReference {
+            navigation_id,
+            kind: None,
+            ..
+        }) = commands.try_recv()
+        else {
+            panic!("expected GitHub to resolve the issue number");
+        };
+        app.apply(Event::OpenReferenceResolved {
+            navigation_id,
+            kind: perch_core::ItemKind::Issue,
+            forge: None,
+        });
+        let issue = issue();
+        let mut item = Item::new(&issue.repo, issue.updated_at);
+        item.subject = Some(ItemSubject::Issue(issue.clone()));
+        app.apply_with_review(
+            Event::IssueReady {
+                navigation_id,
+                scope_gen: 1,
+                item: Arc::new(item),
+                issue: Arc::new(issue),
+                comments: Arc::new(long_discussion().comments),
+                events: Default::default(),
+                offline: false,
+                fetched_at: None,
+            },
+            state,
+        );
+        settle(&mut harness);
+        assert_eq!(
+            state.focus_card.get(),
+            Some(super::CardId::Entry("comment:1".into()))
+        );
+        assert!(card_shown(&harness, "card:comment", false));
+    }
+
+    #[test]
+    fn a_review_link_takes_precedence_over_the_saved_code_tab() {
+        let (mut harness, app, state) = short_harness(discussion(), 320.0);
+        state.show_tab(crate::review::model::ItemTab::Code);
+        follow_link(
+            app,
+            state,
+            "https://github.com/criccomini/perch/pull/57#pullrequestreview-9",
+        );
+        deliver(app, state, long_discussion());
+        settle(&mut harness);
+        assert_eq!(
+            state.focus_card.get(),
+            Some(super::CardId::Entry("review:9".into()))
+        );
+        assert!(card_shown(&harness, "card:review", true));
+    }
+
+    #[test]
+    fn a_link_follows_a_cached_note_into_its_thread_before_layout() {
+        let (mut harness, app, state) = short_harness(discussion(), 320.0);
+        let url = "https://github.com/criccomini/perch/pull/57#issuecomment-1";
+        follow_link(app, state, url);
+        let mut discussion = discussion();
+        let remote = perch_core::RemoteId::new("IC_1");
+        discussion.comments[0].remote_id = Some(remote.clone());
+        deliver(app, state, discussion);
+        assert_eq!(
+            state.pending_focus_card.get(),
+            Some(super::CardId::Entry("comment:1".into()))
+        );
+
+        let mut thread = anchored_thread(
+            "notes",
+            "src/lib.rs",
+            1,
+            1,
+            "2026-09-16T13:00:00Z",
+            "Thanks",
+            ThreadOrigin::Remote,
+        );
+        thread.anchor = None;
+        thread.resolved = true;
+        thread.messages[0].remote_id = Some(remote);
+        thread.messages[0].html_url = Some(url.into());
+        state.set_comment_threads(Arc::new(vec![thread]));
+        settle(&mut harness);
+        assert_eq!(
+            state.focus_card.get(),
+            Some(super::CardId::Thread("notes".into()))
+        );
+        assert!(card_shown(&harness, "message-row", true));
+        assert!(state.notified.get().is_none());
+    }
+
+    #[test]
+    fn a_reply_link_unfolds_its_thread_and_scrolls_to_the_reply() {
+        // GitHub also gives the reply its own review with an empty body.
+        for suffix in ["/files#discussion_r32", "#pullrequestreview-9"] {
+            let (mut harness, app, state) = short_harness(discussion(), 320.0);
+            follow_link(
+                app,
+                state,
+                &format!("https://github.com/criccomini/perch/pull/57{suffix}"),
+            );
+            let mut discussion = discussion();
+            discussion.reviews[0].body.clear();
+            discussion.reviews[0].state = "COMMENTED".into();
+            discussion.review_comments[0].pull_request_review_id = None;
+            discussion.review_comments[0].body = "A long comment.\n\n".repeat(30);
+            let mut threads =
+                perch_core::comments::project_review_threads(&discussion, "wt", "h", |_, _| None);
+            threads[0].resolved = true;
+            let id = threads[0].id.clone();
+            deliver(app, state, discussion);
+            settle(&mut harness);
+            assert_eq!(state.focus_card.get(), None);
+
+            state.set_comment_threads(Arc::new(threads));
+            settle(&mut harness);
+            assert!(!state.is_folded(&id));
+            assert_eq!(state.focus_card.get(), Some(super::CardId::Thread(id)));
+            let rows = all_named(harness.root_id(), "message-row");
+            assert_eq!(rows.len(), 2);
+            let reply = rows[1].get_visual_rect_no_clip();
+            let viewport = find(harness.root_id(), "conversation")
+                .unwrap()
+                .get_visual_rect_no_clip();
+            assert!(
+                viewport.contains(reply.origin()) && reply.y1 <= viewport.y1 + 0.5,
+                "reply {reply:?} outside {viewport:?}"
+            );
+        }
     }
 
     /// The page painted from the cache waits; GitHub's answer brings the

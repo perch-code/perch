@@ -63,6 +63,16 @@ fn slug_words(word: &str) -> Vec<String> {
         .collect()
 }
 
+/// A location within a subject's conversation. GitHub numbers reviews,
+/// inline comments and conversation comments separately. GitLab and
+/// Bitbucket use one comment namespace for both kinds of comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentTarget {
+    Comment(u64),
+    Review(u64),
+    ReviewComment(u64),
+}
+
 /// Per-forge URL dialect: formatting, parsing, hover preview routing, and
 /// inline file-permalink anchor recovery.
 pub trait WebDialect: Send + Sync {
@@ -174,10 +184,19 @@ pub trait WebDialect: Send + Sync {
         }
     }
 
+    /// The location named by a subject link, for navigation within the page.
+    fn comment_target(&self, _url: &Url) -> Option<CommentTarget> {
+        None
+    }
+
     /// Whether a canonical subject URL points to a comment (`Some(true)`), the
     /// subject itself (`Some(false)`), or an unrelated fragment (`None`).
     fn is_comment_target(&self, url: &Url) -> Option<bool> {
-        url.fragment().is_none().then_some(false)
+        if self.comment_target(url).is_some() {
+            Some(true)
+        } else {
+            url.fragment().is_none().then_some(false)
+        }
     }
 
     /// Canonical profile/team/group URL for a Markdown `@mention` label without its leading `@`.
@@ -285,17 +304,14 @@ impl WebDialect for GitHubDialect {
         false
     }
 
-    fn is_comment_target(&self, url: &Url) -> Option<bool> {
-        match url.fragment() {
-            None => Some(false),
-            Some(f)
-                if ["issuecomment-", "discussion_r", "pullrequestreview-"]
-                    .iter()
-                    .any(|prefix| f.starts_with(prefix)) =>
-            {
-                Some(true)
-            }
-            Some(_) => None,
+    fn comment_target(&self, url: &Url) -> Option<CommentTarget> {
+        let fragment = url.fragment()?;
+        if let Some(id) = fragment.strip_prefix("issuecomment-") {
+            positive_u64(id).map(CommentTarget::Comment)
+        } else if let Some(id) = fragment.strip_prefix("pullrequestreview-") {
+            positive_u64(id).map(CommentTarget::Review)
+        } else {
+            positive_u64(fragment.strip_prefix("discussion_r")?).map(CommentTarget::ReviewComment)
         }
     }
 
@@ -530,12 +546,8 @@ impl WebDialect for GitLabDialect {
         }
     }
 
-    fn is_comment_target(&self, url: &Url) -> Option<bool> {
-        match url.fragment() {
-            None => Some(false),
-            Some(f) if f.starts_with("note_") => Some(true),
-            Some(_) => None,
-        }
+    fn comment_target(&self, url: &Url) -> Option<CommentTarget> {
+        positive_u64(url.fragment()?.strip_prefix("note_")?).map(CommentTarget::Comment)
     }
 
     fn mention_url(
@@ -786,12 +798,8 @@ impl WebDialect for BitbucketCloudDialect {
         }
     }
 
-    fn is_comment_target(&self, url: &Url) -> Option<bool> {
-        match url.fragment() {
-            None => Some(false),
-            Some(f) if f.starts_with("comment-") => Some(true),
-            Some(_) => None,
-        }
+    fn comment_target(&self, url: &Url) -> Option<CommentTarget> {
+        positive_u64(url.fragment()?.strip_prefix("comment-")?).map(CommentTarget::Comment)
     }
 
     fn mention_url(
@@ -1017,15 +1025,11 @@ impl WebDialect for BitbucketDataCenterDialect {
         }
     }
 
-    fn is_comment_target(&self, url: &Url) -> Option<bool> {
-        match url.fragment() {
-            Some(f) if f.starts_with("comment-") => Some(true),
-            None => Some(
-                url.query_pairs()
-                    .any(|(key, value)| key == "commentId" && value.parse::<u64>().is_ok()),
-            ),
-            Some(_) => None,
+    fn comment_target(&self, url: &Url) -> Option<CommentTarget> {
+        if let Some((_, id)) = url.query_pairs().find(|(key, _)| key == "commentId") {
+            return positive_u64(&id).map(CommentTarget::Comment);
         }
+        BITBUCKET_CLOUD_DIALECT.comment_target(url)
     }
 
     fn try_web_url(
@@ -1428,6 +1432,40 @@ mod tests {
             reactions: Reactions::default(),
             viewer_can_delete: false,
             viewer_can_update: false,
+        }
+    }
+
+    #[test]
+    fn comment_links_keep_their_kind_and_number() {
+        use CommentTarget::{Comment, Review, ReviewComment};
+        use ForgeKind::{BitbucketCloud, BitbucketDataCenter, GitHub, GitLab};
+
+        for (kind, suffix, expected) in [
+            (GitHub, "?w=1#issuecomment-123", Comment(123)),
+            (GitHub, "#pullrequestreview-123", Review(123)),
+            (GitHub, "/files#discussion_r123", ReviewComment(123)),
+            (GitLab, "#note_123", Comment(123)),
+            (BitbucketCloud, "#comment-123", Comment(123)),
+            (BitbucketDataCenter, "?commentId=123", Comment(123)),
+            (BitbucketDataCenter, "#comment-123", Comment(123)),
+        ] {
+            let url = Url::parse(&format!("https://forge.test/item/7{suffix}")).unwrap();
+            assert_eq!(dialect(kind).comment_target(&url), Some(expected));
+            assert_eq!(dialect(kind).is_comment_target(&url), Some(true));
+        }
+        for suffix in [
+            "",
+            "#summary",
+            "#issuecomment-0",
+            "#discussion_r12x",
+            "#note_123",
+        ] {
+            let url = Url::parse(&format!("https://github.com/a/b/pull/7{suffix}")).unwrap();
+            assert_eq!(dialect(GitHub).comment_target(&url), None);
+            assert_eq!(
+                dialect(GitHub).is_comment_target(&url),
+                suffix.is_empty().then_some(false)
+            );
         }
     }
 

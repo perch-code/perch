@@ -3139,7 +3139,8 @@ pub fn messages_view(
                 .unwrap_or_default()
         })
     });
-    dyn_stack(
+    let card = CardId::Thread(thread_id.clone());
+    let stack = dyn_stack(
         move || rows.get(),
         // The key follows what the row shows: an edit on GitHub changes
         // the body, a draft posted gains its id, a draft being edited is
@@ -3217,7 +3218,25 @@ pub fn messages_view(
         },
     )
     .debug_name("thread-messages")
-    .style(|s| s.flex_col().width_full())
+    .style(|s| s.flex_col().width_full());
+    if face == ThreadFace::Card {
+        let stack_id = stack.id();
+        Effect::new(move |first: Option<()>| {
+            let focused = state.focus_card.with(|f| f.as_ref() == Some(&card));
+            if first.is_none() || !focused {
+                return;
+            }
+            let Some(message) = state.pending_focus_message.get_untracked() else {
+                return;
+            };
+            let index =
+                rows.with_untracked(|rows| rows.iter().position(|r| r.message.id == message));
+            if let Some(row) = index.and_then(|i| stack_id.children().get(i).copied()) {
+                row.scroll_to(None);
+            }
+        });
+    }
+    stack
 }
 
 /// What is said about a thread before its comments, each set in from its
