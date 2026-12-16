@@ -6518,9 +6518,24 @@ mod tests {
         assert_eq!(all_named(file_card, "thread-messages").len(), 2);
         assert!(find(file_card, "file-threads-divider").is_some());
 
-        // Folding one thread inside the file card collapses only that thread
-        // and hides its snippet (so no divider is needed above the remaining
-        // open snippet).
+        // Folding the second thread hides its code but keeps the line gap
+        // between the open comment and the collapsed row.
+        state.toggle_fold("t2");
+        settle(&mut harness);
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert_eq!(all_named(file_card, "thread-lines").len(), 1);
+        let divider = find(file_card, "file-threads-divider").expect("gap before folded thread");
+        assert!(find(divider, "37 hidden lines").is_some());
+        let nested = all_named(file_card, "nested-thread");
+        assert!(find(nested[0], "thread-messages").is_some());
+        assert!(find(nested[1], "collapsed-row").is_some());
+        let gap = divider.get_visual_rect_no_clip();
+        assert!(nested[0].get_visual_rect_no_clip().y1 <= gap.y0);
+        assert!(gap.y1 <= nested[1].get_visual_rect_no_clip().y0);
+
+        // The code above an open thread already separates it from leading
+        // folded rows.
+        state.toggle_fold("t2");
         state.toggle_fold("t1");
         settle(&mut harness);
         let file_card = find(harness.root_id(), "card:file").unwrap();

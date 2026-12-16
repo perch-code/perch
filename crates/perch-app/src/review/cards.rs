@@ -3356,21 +3356,47 @@ pub(crate) struct AnchorCluster {
     pub(crate) threads: Vec<CommentThread>,
 }
 
-/// A collapsed seam between two code snippets in a grouped file card.
+impl AnchorCluster {
+    fn shares_line_numbers_with(&self, other: &Self) -> bool {
+        !self.outdated && !other.outdated && self.side == other.side
+    }
+}
+
+/// A divider between anchor clusters in a grouped file card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileDivider {
-    /// `count` lines of the file hidden between two snippets, with the
-    /// 1-based line number the next snippet opens on.
+    /// `count` lines hidden before the next snippet or folded anchor.
     HiddenLines { count: usize, next_line: usize },
-    /// A boundary where line numbers cannot be subtracted (switching sides
-    /// or entering an outdated historical diff hunk).
+    /// A boundary with no gap to count, or between different versions.
     Break {
         label: Option<&'static str>,
         next_line: usize,
     },
 }
 
-/// One cluster's code block in a grouped file card.
+impl FileDivider {
+    /// Separate a folded anchor or an independent diff hunk from the
+    /// previous section, even when their ranges touch or overlap.
+    fn between(prev: &AnchorCluster, end: u32, next: &AnchorCluster, start: u32) -> Self {
+        let next_line = start as usize;
+        let label = if next.outdated {
+            (!prev.outdated).then_some("Outdated")
+        } else if prev.shares_line_numbers_with(next) {
+            if start > end.saturating_add(1) {
+                return Self::HiddenLines {
+                    count: (start - end - 1) as usize,
+                    next_line,
+                };
+            }
+            None
+        } else {
+            (next.side == perch_core::Side::Left).then_some("Base")
+        };
+        Self::Break { label, next_line }
+    }
+}
+
+/// One cluster's code block, or just its divider when folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnippetBlock {
     pub(crate) lines: Vec<CodeLine>,
@@ -3437,19 +3463,18 @@ fn natural_window_start(anchor: &Anchor, has_hunk: bool) -> u32 {
 }
 
 /// Plans the code snippets and collapsed-lines dividers for each cluster in
-/// a grouped file card. Folded-only clusters emit no snippet; adjacent or
-/// closely spaced snippets (`<= 2 * CONTEXT_LINES` apart) continue without
-/// a divider, mirroring Code's folded mode.
+/// a grouped file card. A run of folded rows keeps a divider after an open
+/// thread but shows no code. Nearby open snippets continue without a divider,
+/// mirroring Code's folded mode.
 pub(crate) fn plan_snippets(
     clusters: &[AnchorCluster],
     open_flags: &[Vec<bool>],
     file: Option<&LoadedFile>,
     at_head: bool,
 ) -> Vec<Option<SnippetBlock>> {
-    struct ShownCode {
-        side: perch_core::Side,
+    struct ShownCode<'a> {
+        cluster: &'a AnchorCluster,
         from_file: bool,
-        outdated: bool,
         end_line: u32,
         truncated: bool,
         intervening_end: Option<u32>,
@@ -3457,6 +3482,8 @@ pub(crate) fn plan_snippets(
 
     let mut out = Vec::with_capacity(clusters.len());
     let mut prev: Option<ShownCode> = None;
+    // An open thread can precede a folded row even before its file loads.
+    let mut last_open: Option<&AnchorCluster> = None;
 
     for (ci, cluster) in clusters.iter().enumerate() {
         let flags = open_flags.get(ci);
@@ -3470,16 +3497,26 @@ pub(crate) fn plan_snippets(
 
         if open_threads.is_empty() {
             if let Some(prev) = prev.as_mut() {
-                if !cluster.outdated && !prev.outdated && prev.side == cluster.side {
+                if prev.cluster.shares_line_numbers_with(cluster) {
                     prev.intervening_end = Some(
                         prev.intervening_end
                             .map_or(cluster.end_line, |e| e.max(cluster.end_line)),
                     );
                 }
             }
-            out.push(None);
+            out.push(last_open.take().map(|open| SnippetBlock {
+                lines: Vec::new(),
+                overflow: Vec::new(),
+                divider: Some(FileDivider::between(
+                    open,
+                    open.end_line,
+                    cluster,
+                    cluster.min_start_line,
+                )),
+            }));
             continue;
         }
+        last_open = Some(cluster);
 
         let hunks: Vec<Option<Vec<CodeLine>>> =
             open_threads.iter().map(|t| thread_hunk_lines(t)).collect();
@@ -3503,12 +3540,7 @@ pub(crate) fn plan_snippets(
 
             let (fetch_start, fetch_end, max_lines, divider) = match &prev {
                 None => (nat_start, nat_end, theme::ANCHOR_LINES, None),
-                Some(p)
-                    if p.from_file
-                        && !p.outdated
-                        && !cluster.outdated
-                        && p.side == cluster.side =>
-                {
+                Some(p) if p.from_file && p.cluster.shares_line_numbers_with(cluster) => {
                     if !p.truncated && nat_start <= p.end_line.saturating_add(1) {
                         let start = p.end_line.saturating_add(1).min(nat_end);
                         (start, nat_end, theme::ANCHOR_LINES, None)
@@ -3544,7 +3576,7 @@ pub(crate) fn plan_snippets(
                 }
                 Some(p) => {
                     let label = if cluster.outdated {
-                        (!p.outdated).then_some("Outdated")
+                        (!p.cluster.outdated).then_some("Outdated")
                     } else if cluster.side == perch_core::Side::Left {
                         Some("Base")
                     } else {
@@ -3579,9 +3611,8 @@ pub(crate) fn plan_snippets(
                     Vec::new()
                 };
                 prev = Some(ShownCode {
-                    side: cluster.side,
+                    cluster,
                     from_file: true,
-                    outdated: cluster.outdated,
                     end_line: fetch_end,
                     truncated: !overflow.is_empty(),
                     intervening_end: None,
@@ -3599,35 +3630,16 @@ pub(crate) fn plan_snippets(
                 .map(|n| n as u32)
                 .unwrap_or(cluster.min_start_line);
             let divider = prev.as_ref().map(|p| {
-                if cluster.outdated {
-                    FileDivider::Break {
-                        label: (!p.outdated).then_some("Outdated"),
-                        next_line: next_start as usize,
-                    }
-                } else if !p.outdated && p.side == cluster.side {
-                    let base_end = p.intervening_end.unwrap_or(p.end_line);
-                    if next_start > base_end.saturating_add(1) {
-                        FileDivider::HiddenLines {
-                            count: (next_start - base_end - 1) as usize,
-                            next_line: next_start as usize,
-                        }
-                    } else {
-                        FileDivider::Break {
-                            label: None,
-                            next_line: next_start as usize,
-                        }
-                    }
-                } else {
-                    FileDivider::Break {
-                        label: (cluster.side == perch_core::Side::Left).then_some("Base"),
-                        next_line: next_start as usize,
-                    }
-                }
+                FileDivider::between(
+                    p.cluster,
+                    p.intervening_end.unwrap_or(p.end_line),
+                    cluster,
+                    next_start,
+                )
             });
             prev = Some(ShownCode {
-                side: cluster.side,
+                cluster,
                 from_file: false,
-                outdated: cluster.outdated,
                 end_line: last_num.map(|n| n as u32).unwrap_or(cluster.end_line),
                 truncated: false,
                 intervening_end: None,
@@ -3844,7 +3856,7 @@ pub fn file_threads_card(
                 .map(|(ci, cluster)| {
                     let snippet =
                         Memo::new(move |_| snippets.with(|all| all.get(ci).cloned().flatten()));
-                    let has_snippet = Memo::new(move |_| snippet.with(Option::is_some));
+                    let has_block = Memo::new(move |_| snippet.with(Option::is_some));
                     let snippet_path = body_path.clone();
                     let snippet_open = open_file.clone();
                     let cluster_base = cluster.side == perch_core::Side::Left;
@@ -3875,6 +3887,9 @@ pub fn file_threads_card(
                                     .into_any(),
                                     None => Empty::new().into_any(),
                                 };
+                                if block.lines.is_empty() {
+                                    return divider;
+                                }
                                 let code_and_more = if block.overflow.is_empty() {
                                     code_lines(block.lines).into_any()
                                 } else {
@@ -3956,7 +3971,7 @@ pub fn file_threads_card(
                             .gap(8.0)
                             .padding_horiz(theme::THREAD_INSET)
                             .padding_bottom(10.0)
-                            .padding_top(if ci == 0 || has_snippet.get() {
+                            .padding_top(if ci == 0 || has_block.get() {
                                 10.0
                             } else {
                                 0.0
@@ -4054,9 +4069,8 @@ fn file_threads_header(
     })
 }
 
-/// Collapsed-lines divider band between two non-adjacent code snippets in a
-/// grouped file card, styled like Code's diff dividers. Clicking opens the
-/// file in Code at the next snippet's line.
+/// Clicking a file card's divider opens Code at the next snippet or folded
+/// anchor.
 fn file_divider_row(
     state: ReviewState,
     open_file: OpenFile,
@@ -6670,7 +6684,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_snippets_clusters_same_end_line_and_skips_folded_clusters() {
+    fn plan_snippets_keeps_the_gaps_on_both_sides_of_a_folded_cluster() {
         let file = numbered_file(100);
         let clusters = cluster_threads(vec![
             snippet_thread("t1", 10, 12, perch_core::Side::Right, false, None),
@@ -6682,8 +6696,7 @@ mod tests {
         assert_eq!(clusters[0].threads.len(), 2);
 
         // t1 folded, t2 open -> cluster 0 still renders t2's lines (11..=12).
-        // Cluster 1 (t3 at 30..=32) folded -> emits None, and cluster 2's
-        // divider measures from 32 to 50 (17 lines).
+        // Folding t3 hides its code but leaves both 17-line gaps intact.
         let planned = plan_snippets(
             &clusters,
             &[vec![false, true], vec![false], vec![true]],
@@ -6700,7 +6713,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![11, 12]
         );
-        assert_eq!(planned[1], None);
+        let folded = planned[1].as_ref().expect("divider before t3");
+        assert!(folded.lines.is_empty() && folded.overflow.is_empty());
+        assert_eq!(
+            folded.divider,
+            Some(FileDivider::HiddenLines {
+                count: 17,
+                next_line: 30
+            })
+        );
         assert_eq!(
             planned[2].as_ref().unwrap().divider,
             Some(FileDivider::HiddenLines {
@@ -6720,6 +6741,30 @@ mod tests {
         assert_eq!(planned[0], None);
         assert_eq!(planned[1], None);
         assert_eq!(planned[2].as_ref().unwrap().divider, None);
+    }
+
+    #[test]
+    fn plan_snippets_separates_only_the_first_folded_row_after_an_open_thread() {
+        let clusters = cluster_threads(vec![
+            snippet_thread("open", 175, 186, perch_core::Side::Right, false, None),
+            snippet_thread("folded", 281, 282, perch_core::Side::Right, false, None),
+            snippet_thread("later", 300, 300, perch_core::Side::Right, false, None),
+        ]);
+        let flags = [vec![true], vec![false], vec![false]];
+        let file = numbered_file(300);
+        for loaded in [None, Some(&file)] {
+            let planned = plan_snippets(&clusters, &flags, loaded, true);
+            let folded = planned[1].as_ref().expect("gap before the folded rows");
+            assert_eq!(
+                folded.divider,
+                Some(FileDivider::HiddenLines {
+                    count: 94,
+                    next_line: 281,
+                })
+            );
+            assert!(folded.lines.is_empty() && folded.overflow.is_empty());
+            assert_eq!(planned[2], None);
+        }
     }
 
     #[test]
