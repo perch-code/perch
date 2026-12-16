@@ -1537,10 +1537,7 @@ mod tests {
     fn the_bug_icon_sits_just_before_usage_in_the_drawers_footer() {
         let (harness, _app, _review, _commands) = empty_window();
         let footer = rect(&harness, "drawer footer");
-        assert!(
-            (footer.height() - theme::TITLEBAR_HEIGHT).abs() < 1.0,
-            "{footer:?}"
-        );
+        assert_eq!(footer.height(), theme::BOTTOM_BAR_HEIGHT);
         let bug = rect(&harness, "feedback-button");
         let gauge = rect(&harness, "usage-button");
         assert!(bug.width() > 0.0, "with nothing open");
@@ -1585,7 +1582,11 @@ mod tests {
         assert_eq!(draft_with(app, |d| d.kind), Some(FeedbackKind::Bug));
         let button = rect(&harness, "feedback-button");
         let dropdown = rect(&harness, "feedback-dropdown");
-        assert!(dropdown.y1 <= button.y0, "{dropdown:?} {button:?}");
+        let footer = rect(&harness, "drawer footer");
+        assert!(
+            (footer.y0 - dropdown.y1 - 6.0).abs() < 1.0,
+            "{dropdown:?} {footer:?}"
+        );
         assert!(
             (dropdown.x0 - button.x0).abs() < 1.0,
             "left edges aligned: {dropdown:?} {button:?}"

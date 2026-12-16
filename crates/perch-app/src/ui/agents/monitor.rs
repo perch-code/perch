@@ -21,16 +21,13 @@ use crate::ui::widgets::{clickable, sidebar_glyph};
 use super::model::{elapsed_label, AgentRunPurpose, AgentRunStatus, AgentRunSummary};
 use super::{detail, expand, status_color, text_action};
 
-const BAR_HEIGHT: f64 = 36.0;
-const STRIP_HEIGHT: f64 = BAR_HEIGHT + 1.0;
-
 /// The tallest the expanded panel can be in a window of `window_height`,
 /// leaving room for the item bar, Code's tabs, the monitor's own strip,
 /// and a readable slice of the document above it.
 pub(crate) fn max_height(window_height: f64) -> f64 {
     let overhead = theme::REVIEW_HEADER_HEIGHT
         + theme::TAB_HEIGHT
-        + STRIP_HEIGHT
+        + theme::BOTTOM_BAR_HEIGHT
         + theme::AGENT_MONITOR_MIN_DOCUMENT_HEIGHT;
     (window_height - overhead).max(theme::AGENT_MONITOR_MIN_HEIGHT)
 }
@@ -127,10 +124,10 @@ pub fn strip(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl I
                 .style(|s| {
                     s.items_center()
                         .width_full()
-                        .height(STRIP_HEIGHT)
+                        .height(theme::BOTTOM_BAR_HEIGHT)
                         .padding_horiz(16.0)
                         .gap(10.0)
-                        .border_top(1.0)
+                        .border_top(theme::BOTTOM_BAR_BORDER)
                         .border_color(theme::border_muted())
                         .background(theme::canvas())
                         .hover(|s| s.background(theme::canvas_hover()))
@@ -167,7 +164,7 @@ pub fn strip(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl I
                 s.width_full()
                     .flex_col()
                     .position(Position::Relative)
-                    .border_top(1.0)
+                    .border_top(theme::BOTTOM_BAR_BORDER)
                     .border_color(theme::border_muted())
                     .background(theme::canvas())
             })
@@ -320,7 +317,7 @@ fn bar(
         toggle,
     )
     .style(|s| {
-        s.height(BAR_HEIGHT)
+        s.height(theme::BOTTOM_BAR_HEIGHT - theme::BOTTOM_BAR_BORDER)
             .padding_horiz(16.0)
             .gap(10.0)
             .items_center()
@@ -598,6 +595,16 @@ mod tests {
         set_reviews(app, vec![group]);
         settle(&mut h);
         assert!(shown(&h, "Reconciling findings"));
+    }
+
+    #[test]
+    fn the_collapsed_agent_monitor_aligns_with_the_sidebar_footer() {
+        let (mut h, app, _, _) = window();
+        add(app, &[record("live", "pr", RunStatus::Running, 1)]);
+        settle(&mut h);
+        let footer = rect(&h, "drawer footer");
+        let monitor = rect(&h, "agent monitor");
+        assert_eq!((footer.y0, footer.y1), (monitor.y0, monitor.y1));
     }
 
     #[test]

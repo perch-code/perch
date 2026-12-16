@@ -242,10 +242,9 @@ fn toggle_button(state: AppState) -> impl IntoView {
     })
 }
 
-/// The strip along the drawer's foot, as tall as the bar over the main
-/// pane: who is signed in and where, which is the menu of the window's
-/// environments, the restart for an update that's waiting, then what
-/// belongs to the app rather than to an item, bug reports and plan usage.
+/// The drawer's footer lines up with the agent strip beneath the document.
+/// It holds the environment switch, any pending update, bug reports, plan
+/// usage and settings.
 fn footer(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     let controls = match state.review.get_untracked() {
         Some(review) => Stack::horizontal((
@@ -286,12 +285,12 @@ fn footer(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     .style(|s| {
         s.items_center()
             .width_full()
-            .height(theme::TITLEBAR_HEIGHT)
+            .height(theme::BOTTOM_BAR_HEIGHT)
             // The switch's own padding brings its face to the gutter.
             .padding_left(theme::NAV_GUTTER - SWITCH_PADDING)
             .padding_right(theme::NAV_GUTTER)
             .flex_shrink(0.0_f32)
-            .border_top(theme::DIVIDER_WIDTH)
+            .border_top(theme::BOTTOM_BAR_BORDER)
             .border_color(theme::nav_divider())
     })
 }
@@ -471,10 +470,10 @@ pub(crate) fn footer_button(s: floem::style::Style, open: bool) -> floem::style:
 /// hang the same way upside down, under their buttons, right edges
 /// aligned.
 pub(crate) fn footer_popover(s: floem::style::Style) -> floem::style::Style {
-    // From the button's foot: the button, the footer above it, six points.
-    let over = FOOTER_BUTTON + (theme::TITLEBAR_HEIGHT - FOOTER_BUTTON) / 2.0 + 6.0;
+    // The button is centered in the space below the divider.
+    let below = (theme::BOTTOM_BAR_HEIGHT - theme::BOTTOM_BAR_BORDER - FOOTER_BUTTON) / 2.0;
     s.position(floem::style::Position::Absolute)
-        .inset_bottom(over)
+        .inset_bottom(theme::BOTTOM_BAR_HEIGHT - below + 6.0)
         .inset_left(0.0)
         .z_index(100)
 }
@@ -487,9 +486,8 @@ pub(crate) fn footer_popover_room(state: AppState, most: f64) -> f64 {
     if height <= 0.0 {
         return most;
     }
-    // The footer and the bar, each as tall as the other, and six points
-    // clear of each.
-    most.min(height - 2.0 * theme::TITLEBAR_HEIGHT - 12.0)
+    // Leave six points clear of both the title bar and the footer.
+    most.min(height - theme::TITLEBAR_HEIGHT - theme::BOTTOM_BAR_HEIGHT - 12.0)
         .max(160.0)
 }
 

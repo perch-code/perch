@@ -460,6 +460,9 @@ pub const FEEDBACK_DROPDOWN_MAX_HEIGHT: f64 = 640.0;
 /// The lights and the scope controls share this strip, and the bar over
 /// the item is the same height so the two read as one title bar.
 pub const TITLEBAR_HEIGHT: f64 = 56.0;
+/// The sidebar footer and collapsed agent monitor share a top divider.
+pub const BOTTOM_BAR_BORDER: f64 = 1.0;
+pub const BOTTOM_BAR_HEIGHT: f64 = 36.0 + BOTTOM_BAR_BORDER;
 /// The bar at the top of the drawer on the right, under the item's tabs.
 pub const DRAWER_HEADER_HEIGHT: f64 = 40.0;
 pub const RADIUS: f64 = 6.0;
