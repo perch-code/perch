@@ -358,7 +358,9 @@ fn item_row(
                 } else {
                     theme::weight_emphasis()
                 })
-                .color(if repeats || test_caller {
+                .color(if test_caller {
+                    theme::fg_subtle()
+                } else if repeats {
                     theme::fg_muted()
                 } else {
                     theme::fg()
@@ -576,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_test_caller_is_muted_and_its_ancestors_are_not() {
+    fn a_nested_test_caller_is_fainter_than_its_ancestors() {
         use floem::headless::{HeadlessHarness, TestRoot};
         use floem::style::TextColor;
 
@@ -607,7 +609,7 @@ mod tests {
         };
         assert_eq!(color("run"), Some(theme::fg()));
         assert_eq!(color("step"), Some(theme::fg()));
-        assert_eq!(color("handles_empty"), Some(theme::fg_muted()));
+        assert_eq!(color("handles_empty"), Some(theme::fg_subtle()));
         assert!(theme::dark_check::light_left(&mut harness).is_empty());
     }
 

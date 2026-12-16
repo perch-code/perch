@@ -603,7 +603,7 @@ pub(crate) fn line_text(text: String, symbol: String, muted: bool) -> impl IntoV
 fn layout(text: &str, symbol: &str, muted: bool) -> (String, AttrsList) {
     let code: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
     let color = if muted {
-        theme::fg_muted()
+        theme::fg_subtle()
     } else {
         theme::fg()
     };
@@ -750,8 +750,8 @@ mod tests {
         assert_eq!(normal.defaults().get_color(), Some(theme::fg()));
         assert_eq!(normal.get_span(5).get_color(), Some(theme::accent()));
         let (_, muted) = layout("self.run()", "run", true);
-        assert_eq!(muted.defaults().get_color(), Some(theme::fg_muted()));
-        assert_eq!(muted.get_span(5).get_color(), Some(theme::fg_muted()));
+        assert_eq!(muted.defaults().get_color(), Some(theme::fg_subtle()));
+        assert_eq!(muted.get_span(5).get_color(), Some(theme::fg_subtle()));
         assert_eq!(muted.get_span(5).get_weight(), Some(theme::weight_strong()));
     }
 
