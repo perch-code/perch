@@ -746,6 +746,9 @@ pub fn view(
         // file's tab showing in its place takes the page away; and kept as it
         // scrolls. The request waits for the page to be laid out.
         .scroll_to(move || {
+            if state.pending_focus_card.with_untracked(Option::is_some) {
+                return None;
+            }
             let y = state.conversation_scroll.get_untracked();
             (y > 0.0).then_some(floem::kurbo::Point::new(0.0, y))
         })
@@ -1016,8 +1019,10 @@ pub(super) fn focusable(view: impl IntoView, state: ReviewState, card: CardId) -
     let focus_id = card.clone();
     Effect::new(move |first: Option<()>| {
         let focused = state.focus_card.with(|f| f.as_ref() == Some(&focus_id));
-        if first.is_some() && focused && state.pending_focus_message.with_untracked(Option::is_none)
-        {
+        let scroll_message = state
+            .pending_focus_message
+            .with_untracked(|m| m.as_ref().is_some_and(|m| m.card == focus_id));
+        if first.is_some() && focused && !scroll_message {
             id.scroll_to(None);
         }
     });
@@ -1028,8 +1033,16 @@ pub(super) fn focusable(view: impl IntoView, state: ReviewState, card: CardId) -
         {
             state.pending_focus_card.set(None);
             state.focus_card.set(Some(card.clone()));
-            state.pending_focus_message.set(None);
-            state.notified.set(None);
+            let fallback = state
+                .pending_focus_message
+                .try_update(|m| m.take_if(|m| m.card == card).is_some_and(|m| !m.handled))
+                .unwrap_or(false);
+            if fallback {
+                id.scroll_to(None);
+            }
+            if state.notified.with_untracked(Option::is_some) {
+                state.notified.set(None);
+            }
         }
     })
 }
@@ -5555,12 +5568,16 @@ mod tests {
     }
 
     /// Follow a link through the same resolution and early page as a
-    /// click in Markdown. The discussion and threads arrive separately.
+    /// click in Markdown while viewing another item. The discussion and
+    /// threads arrive separately.
     fn follow_link(app: AppState, state: ReviewState, url: &str) {
         use crate::backend::{Backend, Command, Event};
 
         let (backend, mut commands) = Backend::recording();
         let item = state.item.get().unwrap();
+        // Leave the item so its pane is saved and `open_link` goes through
+        // cross-item resolution rather than jumping in place.
+        state.begin("Opening another item");
         assert!(crate::ui::open_box::open_link(app, &backend, url));
         let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
             panic!("no open for {url}");
@@ -5743,6 +5760,263 @@ mod tests {
                 "reply {reply:?} outside {viewport:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_comment_link_is_not_overridden_by_saved_conversation_scroll() {
+        let (mut harness, app, state) = short_harness(long_discussion(), 320.0);
+        let newest = long_comment_at(1);
+        // Leave PR #57 scrolled deep down on Conversation so reopening it
+        // restores a non-zero saved scroll offset.
+        state.conversation_scroll.set(1600.0);
+        follow_link(
+            app,
+            state,
+            &format!("https://github.com/criccomini/perch/pull/57#issuecomment-{newest}"),
+        );
+        deliver(app, state, long_discussion());
+        settle(&mut harness);
+        assert_eq!(
+            state.focus_card.get(),
+            Some(super::CardId::Entry(format!("comment:{newest}")))
+        );
+        assert!(
+            card_shown(&harness, "card:comment", true),
+            "saved conversation_scroll clobbered the linked comment at the top"
+        );
+    }
+
+    #[test]
+    fn a_same_item_comment_link_jumps_in_place_without_reloading() {
+        use crate::backend::{Backend, Command};
+
+        let (mut harness, app, state) = short_harness(long_discussion(), 320.0);
+        let newest = long_comment_at(1);
+        let (backend, mut commands) = Backend::recording();
+        // Clicking a link to an older comment on the open PR jumps directly
+        // without issuing OpenReference or resetting the open item.
+        assert!(crate::ui::open_box::open_link(
+            app,
+            &backend,
+            "https://github.com/criccomini/perch/pull/57#issuecomment-1"
+        ));
+        assert!(commands.try_recv().is_err(), "should not reload open PR");
+        assert!(state.ready.get(), "page stays ready");
+        settle(&mut harness);
+        assert_eq!(
+            state.focus_card.get(),
+            Some(super::CardId::Entry("comment:1".into()))
+        );
+        assert!(card_shown(&harness, "card:comment", false));
+
+        // GitHub's /issues/N URL also jumps in place when PR #N is open,
+        // switching back from Code without tearing down the checkout.
+        state.show_tab(crate::review::model::ItemTab::Code);
+        settle(&mut harness);
+        assert!(crate::ui::open_box::open_link(
+            app,
+            &backend,
+            &format!("https://github.com/criccomini/perch/issues/57#issuecomment-{newest}")
+        ));
+        assert!(
+            commands.try_recv().is_err(),
+            "should not ask GitHub for the open PR's kind"
+        );
+        settle(&mut harness);
+        assert_eq!(state.tab.get(), crate::review::model::ItemTab::Conversation);
+        assert_eq!(
+            state.focus_card.get(),
+            Some(super::CardId::Entry(format!("comment:{newest}")))
+        );
+        assert!(card_shown(&harness, "card:comment", true));
+
+        // A comment not yet in the loaded discussion falls back to OpenReference.
+        assert!(crate::ui::open_box::open_link(
+            app,
+            &backend,
+            "https://github.com/criccomini/perch/pull/57#issuecomment-999"
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::OpenReference { number: 57, .. })
+        ));
+    }
+
+    #[test]
+    fn a_reply_link_unfolds_a_folded_file_card_and_scrolls_to_the_reply() {
+        let (mut harness, app, state) = short_harness(discussion(), 320.0);
+        let mut d = discussion();
+        d.reviews[0].body.clear();
+        d.reviews[0].state = "COMMENTED".into();
+        d.review_comments[0].body = "A long comment.\n\n".repeat(30);
+        // Add a second review comment on the same file so the two threads
+        // collapse into a grouped FileThreads card.
+        d.review_comments.push(perch_core::ReviewComment {
+            id: 33,
+            remote_id: Some(perch_core::RemoteId::new("PRRC_33")),
+            handle: None,
+            reply_handle: None,
+            pull_request_review_id: Some(9),
+            in_reply_to_id: None,
+            user: "bob".into(),
+            user_avatar_url: String::new(),
+            body: "Another note on the same file.".into(),
+            path: d.review_comments[0].path.clone(),
+            line: Some(5),
+            original_line: Some(5),
+            start_line: None,
+            original_start_line: None,
+            diff_hunk: "@@ -1,6 +1,6 @@\n+a".into(),
+            side: perch_core::Side::Right,
+            start_side: None,
+            commit_id: "h".into(),
+            original_commit_id: "h".into(),
+            created_at: at("2026-09-16T11:36:00Z"),
+            updated_at: None,
+            html_url: "https://github.com/criccomini/perch/pull/57#discussion_r33".into(),
+            reactions: Default::default(),
+            viewer_can_update: false,
+            viewer_can_delete: false,
+        });
+        let mut threads = perch_core::comments::project_review_threads(&d, "wt", "h", |_, _| None);
+        assert_eq!(threads.len(), 2);
+        for t in &mut threads {
+            t.resolved = true;
+        }
+        let target_id = threads
+            .iter()
+            .find(|t| t.messages.len() == 2)
+            .unwrap()
+            .id
+            .clone();
+
+        follow_link(
+            app,
+            state,
+            "https://github.com/criccomini/perch/pull/57/files#r32",
+        );
+        deliver(app, state, d);
+        state.set_comment_threads(Arc::new(threads));
+        settle(&mut harness);
+
+        assert!(find(harness.root_id(), "card:file").is_some());
+        assert!(!state.is_folded(&target_id));
+        assert_eq!(
+            state.focus_card.get(),
+            Some(super::CardId::Thread(target_id))
+        );
+        let rows = all_named(harness.root_id(), "message-row");
+        assert!(rows.len() >= 2);
+        let reply = rows.last().unwrap().get_visual_rect_no_clip();
+        let viewport = find(harness.root_id(), "conversation")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert!(
+            viewport.contains(reply.origin()) && reply.y1 <= viewport.y1 + 0.5,
+            "reply {reply:?} outside {viewport:?}"
+        );
+    }
+
+    #[test]
+    fn a_review_and_reply_link_match_via_remote_id_when_html_url_is_missing() {
+        for suffix in ["/files#r32", "#pullrequestreview-9"] {
+            let (mut harness, app, state) = short_harness(discussion(), 320.0);
+            follow_link(
+                app,
+                state,
+                &format!("https://github.com/criccomini/perch/pull/57{suffix}"),
+            );
+            let mut d = discussion();
+            d.reviews[0].body.clear();
+            d.reviews[0].state = "COMMENTED".into();
+            // First comment on review 9 is missing from `threads` (e.g.
+            // filtered out); the second comment (id 32) is present without html_url.
+            d.review_comments[0].pull_request_review_id = Some(9);
+            d.review_comments[0].remote_id = Some(perch_core::RemoteId::new("gh:rc:31"));
+            d.review_comments[1].remote_id = Some(perch_core::RemoteId::new("gh:rc:32"));
+            let mut threads =
+                perch_core::comments::project_review_threads(&d, "wt", "h", |_, _| None);
+            threads[0].messages.remove(0);
+            threads[0].messages[0].html_url = None;
+            let id = threads[0].id.clone();
+
+            deliver(app, state, d);
+            state.set_comment_threads(Arc::new(threads));
+            settle(&mut harness);
+
+            assert_eq!(state.focus_card.get(), Some(super::CardId::Thread(id)));
+            assert!(card_shown(&harness, "message-row", true));
+        }
+    }
+
+    #[test]
+    fn a_missing_message_falls_back_to_scrolling_its_card() {
+        let (mut harness, _app, state) = short_harness(long_discussion(), 320.0);
+        let mut old_thread = anchored_thread(
+            "old-thread",
+            "src/lib.rs",
+            1,
+            1,
+            "2026-09-16T08:00:00Z",
+            "Very old thread",
+            ThreadOrigin::Remote,
+        );
+        old_thread.anchor = None;
+        state.set_comment_threads(Arc::new(vec![old_thread]));
+        settle(&mut harness);
+
+        let card = super::CardId::Thread("old-thread".into());
+        state
+            .pending_focus_message
+            .set(Some(crate::review::model::PendingFocusMessage {
+                card: card.clone(),
+                message: "missing-message".into(),
+                handled: false,
+            }));
+        state.pending_focus_card.set(Some(card.clone()));
+        if let Some(page) = state.conversation_page.get_untracked() {
+            page.request_layout();
+        }
+        settle(&mut harness);
+
+        assert_eq!(state.focus_card.get(), Some(card));
+        assert_eq!(state.pending_focus_message.get(), None);
+        assert!(card_shown(&harness, "card:thread", false));
+    }
+
+    #[test]
+    fn scrolling_cancels_pending_focus_even_when_notified_is_cleared() {
+        let (mut harness, _app, state) = short_harness(long_discussion(), 320.0);
+        crate::review::notified::go_to(state, super::CardId::Entry("comment:1".into()));
+        assert!(state.notified.get().is_none());
+        assert!(state.pending_focus_card.get().is_some());
+
+        let viewport = find(harness.root_id(), "conversation")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        harness.scroll_down(viewport.center().x, viewport.center().y, 40.0);
+        settle(&mut harness);
+        assert_eq!(state.pending_focus_card.get(), None);
+        assert_eq!(state.focus_card.get(), None);
+    }
+
+    #[test]
+    fn a_comment_link_does_not_apply_to_a_different_item() {
+        let (mut harness, _app, state) = short_harness(long_discussion(), 320.0);
+        let other = perch_core::SubjectKey::new(
+            "criccomini/perch".parse().unwrap(),
+            perch_core::ItemKind::PullRequest,
+            999,
+        );
+        crate::review::notified::follow_comment(
+            state,
+            perch_core::ForgeKind::GitHub,
+            other,
+            perch_forge::web::CommentTarget::Comment(1),
+        );
+        settle(&mut harness);
+        assert_eq!(state.focus_card.get(), None);
+        assert!(state.notified.get().is_none());
     }
 
     /// The page painted from the cache waits; GitHub's answer brings the

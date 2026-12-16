@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use floem::reactive::{Effect, SignalGet, SignalUpdate, SignalWith};
-use perch_core::{ForgeKind, ItemKind, Thread};
+use perch_core::{ForgeKind, ItemKind, RemoteId, SubjectKey, Thread};
 use perch_forge::web::{self, CommentTarget};
 
 use crate::review::cards;
@@ -35,7 +35,11 @@ const GIVE_UP: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 enum Target {
     Notification(Box<Thread>),
-    Comment(ForgeKind, CommentTarget),
+    Comment {
+        forge: ForgeKind,
+        subject: SubjectKey,
+        target: CommentTarget,
+    },
 }
 
 /// What the reader opened, and the page's wait for it.
@@ -66,12 +70,32 @@ pub fn follow(review: ReviewState, thread: &Thread) {
 }
 
 /// Called after the reference has resolved and the old page has gone.
-pub fn follow_comment(review: ReviewState, forge: ForgeKind, target: CommentTarget) {
+pub fn follow_comment(
+    review: ReviewState,
+    forge: ForgeKind,
+    subject: SubjectKey,
+    target: CommentTarget,
+) {
     review.notified.set(Some(Notified {
-        target: Target::Comment(forge, target),
+        target: Target::Comment {
+            forge,
+            subject,
+            target,
+        },
         opened: Instant::now(),
         wait: None,
     }));
+}
+
+/// Jump straight to a comment already present on the currently open page.
+pub fn jump_to_comment(review: ReviewState, forge: ForgeKind, target: CommentTarget) -> bool {
+    let cards = Effect::untrack(|| conversation::cards(review));
+    let Some((card, message)) = linked_card(review, &cards, forge, target) else {
+        return false;
+    };
+    cancel(review);
+    go_to_message(review, card, message);
+    true
 }
 
 /// A pull request or an issue was opened from a row that shows its
@@ -88,12 +112,15 @@ pub fn follow_subject(app: AppState, repo: &perch_core::RepoKey, kind: ItemKind,
 
 /// The reader scrolled the page or asked for another card.
 pub fn cancel(review: ReviewState) {
-    if review.notified.with_untracked(Option::is_none) {
-        return;
+    if review.notified.with_untracked(Option::is_some) {
+        review.notified.set(None);
     }
-    review.notified.set(None);
-    review.pending_focus_card.set(None);
-    review.pending_focus_message.set(None);
+    if review.pending_focus_card.with_untracked(Option::is_some) {
+        review.pending_focus_card.set(None);
+    }
+    if review.pending_focus_message.with_untracked(Option::is_some) {
+        review.pending_focus_message.set(None);
+    }
 }
 
 /// Look again whenever what the page shows changes, while an open is
@@ -119,8 +146,31 @@ pub(crate) fn settle(review: ReviewState, cards: &[Card], waited: bool) {
         cancel(review);
         return;
     }
+    let about = review.item.with_untracked(|item| {
+        item.as_ref().map(|item| {
+            item.subject
+                .as_ref()
+                .is_some_and(|s| match &notified.target {
+                    Target::Notification(thread) => thread.is_about(s.repo(), s.kind(), s.number()),
+                    Target::Comment { subject, .. } => {
+                        s.repo() == &subject.repo
+                            && s.kind() == subject.kind
+                            && s.number() == subject.number
+                    }
+                })
+        })
+    });
+    match about {
+        // Still opening.
+        None => return,
+        Some(false) => {
+            cancel(review);
+            return;
+        }
+        Some(true) => {}
+    }
     let thread = match notified.target {
-        Target::Comment(forge, target) => {
+        Target::Comment { forge, target, .. } => {
             // A cached page may be missing this comment. Never substitute
             // the newest activity for an explicit link.
             // Keep following until layout. A cached note can move from a
@@ -132,22 +182,6 @@ pub(crate) fn settle(review: ReviewState, cards: &[Card], waited: bool) {
         }
         Target::Notification(thread) => thread,
     };
-    let about = review.item.with_untracked(|item| {
-        item.as_ref().map(|item| {
-            item.subject
-                .as_ref()
-                .is_some_and(|s| thread.is_about(s.repo(), s.kind(), s.number()))
-        })
-    });
-    match about {
-        // Still opening.
-        None => return,
-        Some(false) => {
-            review.notified.set(None);
-            return;
-        }
-        Some(true) => {}
-    }
     let updated_at = thread.updated_at;
     let Some((card, at)) = timeline::notified_card(cards, updated_at) else {
         return;
@@ -167,14 +201,15 @@ pub(crate) fn settle(review: ReviewState, cards: &[Card], waited: bool) {
 }
 
 /// A note may be a standalone card or a message in a thread. The
-/// projection keeps the message's permalink even when its local id differs.
+/// projection keeps the message's permalink even when its local id differs;
+/// cached messages that predate `html_url` still carry their `remote_id`.
 fn linked_card(
     review: ReviewState,
     cards: &[Card],
     forge: ForgeKind,
     target: CommentTarget,
 ) -> Option<(CardId, Option<String>)> {
-    let target = match target {
+    let targets = match target {
         CommentTarget::Review(id) => {
             if let Some(card) = cards
                 .iter()
@@ -183,35 +218,94 @@ fn linked_card(
                 return Some((cards::card_id(card), None));
             }
             // A review with only inline comments has no summary card.
-            let first = review.discussion.with_untracked(|d| {
-                d.as_ref()?
-                    .review_comments
-                    .iter()
-                    .find(|c| c.pull_request_review_id == Some(id))
-                    .map(|c| c.id)
-            })?;
-            CommentTarget::ReviewComment(first)
+            let inline: Vec<CommentTarget> = review.discussion.with_untracked(|d| {
+                d.as_ref()
+                    .map(|d| {
+                        d.review_comments
+                            .iter()
+                            .filter(|c| c.pull_request_review_id == Some(id))
+                            .map(|c| CommentTarget::ReviewComment(c.id))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            if inline.is_empty() {
+                return None;
+            }
+            inline
         }
-        other => other,
+        other => vec![other],
     };
     let dialect = web::dialect(forge);
-    cards.iter().find_map(|card| {
-        let message = match card {
-            Card::Comment(c) if target == CommentTarget::Comment(c.id) => None,
-            Card::Thread(thread) => {
-                let message = thread.messages.iter().find(|m| {
-                    m.html_url
-                        .as_deref()
-                        .and_then(web::browser_url)
-                        .and_then(|url| dialect.comment_target(&url))
-                        == Some(target)
-                })?;
-                Some(message.id.clone())
-            }
-            _ => return None,
-        };
-        Some((cards::card_id(card), message))
-    })
+    for target in targets {
+        let remote_id = remote_id_for_target(review, forge, target);
+        let found = cards.iter().find_map(|card| {
+            let message = match card {
+                Card::Comment(c) if target == CommentTarget::Comment(c.id) => None,
+                Card::Thread(thread) => {
+                    let message = thread.messages.iter().find(|m| {
+                        m.html_url
+                            .as_deref()
+                            .and_then(web::browser_url)
+                            .and_then(|url| dialect.comment_target(&url))
+                            == Some(target)
+                            || (remote_id.is_some() && m.remote_id == remote_id)
+                    })?;
+                    Some(message.id.clone())
+                }
+                _ => return None,
+            };
+            Some((cards::card_id(card), message))
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+fn remote_id_for_target(
+    review: ReviewState,
+    forge: ForgeKind,
+    target: CommentTarget,
+) -> Option<RemoteId> {
+    match target {
+        CommentTarget::Comment(id) => review
+            .discussion
+            .with_untracked(|d| {
+                let d = d.as_ref()?;
+                d.comments
+                    .iter()
+                    .find(|c| c.id == id)
+                    .and_then(|c| c.remote_id.clone())
+                    .or_else(|| {
+                        (forge != ForgeKind::GitHub)
+                            .then(|| {
+                                d.review_comments
+                                    .iter()
+                                    .find(|c| c.id == id)
+                                    .and_then(|c| c.remote_id.clone())
+                            })
+                            .flatten()
+                    })
+            })
+            .or_else(|| {
+                review.issue_comments.with_untracked(|comments| {
+                    comments
+                        .iter()
+                        .find(|c| c.id == id)
+                        .and_then(|c| c.remote_id.clone())
+                })
+            }),
+        CommentTarget::ReviewComment(id) => review.discussion.with_untracked(|d| {
+            d.as_ref()?
+                .review_comments
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.remote_id.clone())
+        }),
+        CommentTarget::Review(_) => None,
+    }
 }
 
 /// After `WAIT`, the newest card the page has by then, if this is still
@@ -255,8 +349,18 @@ fn go_to_message(review: ReviewState, card: CardId, message: Option<String>) {
         // Where the reader left the page is not where they are going.
         review.conversation_scroll.set(0.0);
         review.show_tab(ItemTab::Conversation);
+    } else if review.conversation_page.with_untracked(Option::is_none) {
+        // The page is about to mount from a restored pane; don't let its
+        // saved scroll position override the card we're jumping to.
+        review.conversation_scroll.set(0.0);
     }
-    review.pending_focus_message.set(message);
+    review.pending_focus_message.set(message.map(|message| {
+        crate::review::model::PendingFocusMessage {
+            card: card.clone(),
+            message,
+            handled: false,
+        }
+    }));
     review.pending_focus_card.set(Some(card));
     if let Some(page) = review.conversation_page.get_untracked() {
         page.request_layout();

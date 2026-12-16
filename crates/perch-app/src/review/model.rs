@@ -1125,6 +1125,14 @@ impl ServerStatuses {
 
 type SubjectUsers<K> = HashMap<K, Option<Arc<Vec<perch_core::MentionableUser>>>>;
 
+/// A pending message-level scroll target within a focused thread card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFocusMessage {
+    pub card: CardId,
+    pub message: String,
+    pub handled: bool,
+}
+
 /// Everything the review view renders from. All fields are signals, so the
 /// struct is `Copy` and can be handed to any view closure.
 #[derive(Clone, Copy)]
@@ -1570,7 +1578,7 @@ pub struct ReviewState {
     pub pending_focus_card: RwSignal<Option<CardId>>,
     /// For a link into a thread, scroll its message instead of the
     /// whole thread. The enclosing card still opens and flashes.
-    pub pending_focus_message: RwSignal<Option<String>>,
+    pub pending_focus_message: RwSignal<Option<PendingFocusMessage>>,
     /// An unread notification or comment link being opened: Conversation goes to the
     /// card it is about once the discussion has it. See
     /// `review::notified`.

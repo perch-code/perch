@@ -3226,12 +3226,22 @@ pub fn messages_view(
             if first.is_none() || !focused {
                 return;
             }
-            let Some(message) = state.pending_focus_message.get_untracked() else {
+            let message = state.pending_focus_message.with_untracked(|m| {
+                m.as_ref()
+                    .filter(|m| m.card == card && !m.handled)
+                    .map(|m| m.message.clone())
+            });
+            let Some(message) = message else {
                 return;
             };
             let index =
                 rows.with_untracked(|rows| rows.iter().position(|r| r.message.id == message));
             if let Some(row) = index.and_then(|i| stack_id.children().get(i).copied()) {
+                state.pending_focus_message.update(|m| {
+                    if let Some(m) = m.as_mut().filter(|m| m.card == card) {
+                        m.handled = true;
+                    }
+                });
                 row.scroll_to(None);
             }
         });

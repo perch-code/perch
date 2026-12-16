@@ -310,8 +310,13 @@ impl WebDialect for GitHubDialect {
             positive_u64(id).map(CommentTarget::Comment)
         } else if let Some(id) = fragment.strip_prefix("pullrequestreview-") {
             positive_u64(id).map(CommentTarget::Review)
+        } else if let Some(id) = fragment
+            .strip_prefix("discussion_r")
+            .or_else(|| fragment.strip_prefix('r'))
+        {
+            positive_u64(id).map(CommentTarget::ReviewComment)
         } else {
-            positive_u64(fragment.strip_prefix("discussion_r")?).map(CommentTarget::ReviewComment)
+            None
         }
     }
 
@@ -1026,8 +1031,11 @@ impl WebDialect for BitbucketDataCenterDialect {
     }
 
     fn comment_target(&self, url: &Url) -> Option<CommentTarget> {
-        if let Some((_, id)) = url.query_pairs().find(|(key, _)| key == "commentId") {
-            return positive_u64(&id).map(CommentTarget::Comment);
+        if let Some(id) = url
+            .query_pairs()
+            .find_map(|(key, id)| (key == "commentId").then(|| positive_u64(&id)).flatten())
+        {
+            return Some(CommentTarget::Comment(id));
         }
         BITBUCKET_CLOUD_DIALECT.comment_target(url)
     }
@@ -1444,10 +1452,16 @@ mod tests {
             (GitHub, "?w=1#issuecomment-123", Comment(123)),
             (GitHub, "#pullrequestreview-123", Review(123)),
             (GitHub, "/files#discussion_r123", ReviewComment(123)),
+            (GitHub, "/files#r123", ReviewComment(123)),
             (GitLab, "#note_123", Comment(123)),
             (BitbucketCloud, "#comment-123", Comment(123)),
             (BitbucketDataCenter, "?commentId=123", Comment(123)),
             (BitbucketDataCenter, "#comment-123", Comment(123)),
+            (
+                BitbucketDataCenter,
+                "?commentId=bad#comment-123",
+                Comment(123),
+            ),
         ] {
             let url = Url::parse(&format!("https://forge.test/item/7{suffix}")).unwrap();
             assert_eq!(dialect(kind).comment_target(&url), Some(expected));
@@ -1458,6 +1472,8 @@ mod tests {
             "#summary",
             "#issuecomment-0",
             "#discussion_r12x",
+            "#r0",
+            "#readme",
             "#note_123",
         ] {
             let url = Url::parse(&format!("https://github.com/a/b/pull/7{suffix}")).unwrap();

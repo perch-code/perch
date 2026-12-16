@@ -164,6 +164,9 @@ fn commit_in(
         .or_else(|| perch_forge::web::unconfigured_public_kind(repo.host()))
         .or_else(|| routes?.hosts().kind_on(repo.host()))?;
     let dialect = perch_forge::web::dialect(kind);
+    if dialect.comment_target(&url).is_some() {
+        return None;
+    }
     let endpoint = dialect.endpoint(
         repo.host(),
         site.as_ref().and_then(|s| s.web_base_path.as_deref()),
@@ -1482,5 +1485,26 @@ mod tests {
             None
         )
         .is_none());
+        let gh = RepoKey::new("github.com", "acme/lib").unwrap();
+        assert_eq!(
+            commit_in(
+                "https://github.com/acme/lib/pull/7/commits/abcdef1",
+                &gh,
+                None
+            )
+            .as_deref(),
+            Some("abcdef1")
+        );
+        for suffix in ["#r123", "#discussion_r123"] {
+            assert!(
+                commit_in(
+                    &format!("https://github.com/acme/lib/pull/7/commits/abcdef1{suffix}"),
+                    &gh,
+                    None
+                )
+                .is_none(),
+                "review comment link {suffix} belongs to conversation navigation"
+            );
+        }
     }
 }
