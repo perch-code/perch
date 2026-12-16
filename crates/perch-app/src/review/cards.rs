@@ -43,6 +43,7 @@ use perch_git::{LineStatus, Row};
 
 use crate::backend::{Backend, DescriptionRewrite};
 use crate::icons::SidebarIcon;
+use crate::review::conversation::FileThreads;
 use crate::review::model::{
     AlternateReview, AlternateReviewKind, Destination, ItemTab, LoadedFile, ReviewFindingSummary,
     ReviewGroupSummary, ReviewState,
@@ -155,11 +156,11 @@ pub(crate) fn thread_key_tail(t: &CommentThread) -> String {
 /// fallback diff hunk). Message edits, replies, and streaming runs are read
 /// live inside each nested thread so activity in one thread does not rebuild
 /// sibling threads or interrupt an open composer in the same file card.
-pub fn file_threads_key(path: &str, threads: &[CommentThread]) -> String {
+pub(super) fn file_threads_key(group: &FileThreads) -> String {
     use std::fmt::Write;
 
-    let mut key = format!("file-threads:{path}");
-    for t in threads {
+    let mut key = format!("file-threads:{}:{}", group.fold_key, group.total);
+    for t in &group.threads {
         let anchor = t
             .anchor
             .as_ref()
@@ -3661,20 +3662,28 @@ pub(crate) fn plan_snippets(
 /// mirroring Code's folded mode: one file header, top-to-bottom code
 /// snippets separated by collapsed-lines dividers, and each thread in its
 /// own inset box beneath its lines.
-pub fn file_threads_card(
+pub(super) fn file_threads_card(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
     open_file: OpenFile,
-    path: String,
-    threads: Vec<CommentThread>,
+    group: FileThreads,
 ) -> impl IntoView {
+    let FileThreads {
+        path,
+        threads,
+        total,
+        fold_key: group_key,
+    } = group;
     let all_local = threads
         .iter()
         .all(|t| t.origin == perch_core::ThreadOrigin::Local);
-    let thread_count = threads.len();
+    let thread_count = if threads.len() == total {
+        count_of(total, "comment", "comments")
+    } else {
+        format!("{} of {total} comments", threads.len())
+    };
     let thread_ids: Vec<String> = threads.iter().map(|t| t.id.clone()).collect();
-    let group_key = file_group_fold_key(&path, &threads);
     let first_anchor = threads
         .iter()
         .find_map(|t| t.anchor.clone())
@@ -4010,7 +4019,7 @@ fn file_threads_header(
     state: ReviewState,
     open_file: OpenFile,
     first_anchor: Anchor,
-    count: usize,
+    count: String,
     all_local: bool,
     thread_ids: Vec<String>,
     group_key: String,
@@ -4031,7 +4040,7 @@ fn file_threads_header(
         )
         .style(|s| s.margin_right(8.0)),
         path_link(state, open_file, first_anchor),
-        Label::new(count_of(count, "comment", "comments"))
+        Label::new(count)
             .debug_name("file-threads-count")
             .style(|s| {
                 s.font_size(theme::TEXT_META)
@@ -4041,6 +4050,7 @@ fn file_threads_header(
                     .selectable(false)
             }),
         threads::test_code_pill_when(
+            Some(state.comment_filter),
             move || {
                 folded.get()
                     && !test_ids.is_empty()

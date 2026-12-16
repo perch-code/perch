@@ -354,6 +354,16 @@ as [Show Call Hierarchy](#code-navigation) (`tests/`, `*.spec.ts`,
 `#[cfg(test)]` modules, `@Test`, `describe(…)` blocks, and similar scopes) so
 production comments stay unmarked.
 
+When a review has comments on test code, choose **All**, **Non-test**, or
+**Tests** above the Conversation timeline. The counts include each thread
+once, with its replies. Click a **Test** badge on a thread to show only test
+comments. Click it again to return to **All**. General discussion stays visible.
+
+The same filter appears in the Code tab’s comment menu and above the findings
+in an expanded agent review. Each new item starts on **All**. Filtering leaves
+every draft in **Review → Your review** for submission. Following a link to a
+hidden thread or a draft’s location clears the filter to show it.
+
 **Resolve** and **Unresolve** take effect immediately on all four forges
 when you have permission. Perch restores the previous state
 if the forge rejects the change.

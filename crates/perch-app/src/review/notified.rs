@@ -342,6 +342,7 @@ pub(crate) fn go_to(review: ReviewState, card: CardId) {
 
 fn go_to_message(review: ReviewState, card: CardId, message: Option<String>) {
     if let CardId::Thread(id) = &card {
+        review.reveal_thread(id);
         if review.is_folded(id) {
             review.toggle_fold(id);
         }

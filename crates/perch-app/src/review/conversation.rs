@@ -137,27 +137,34 @@ fn newest_first(cards: &[Card]) -> impl Iterator<Item = &Card> {
 /// contiguous run of anchored threads sharing a file collapsed into one
 /// file card in top-to-bottom line order.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum TimelineEntry {
+enum TimelineEntry {
     Card(Box<Card>),
-    FileThreads {
-        path: String,
-        threads: Vec<perch_core::CommentThread>,
-    },
+    FileThreads(FileThreads),
+}
+
+/// Keep the original group's identity and total even when the filter
+/// leaves just one thread. Only matching threads need snippets and cards.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct FileThreads {
+    pub path: String,
+    pub threads: Vec<perch_core::CommentThread>,
+    pub total: usize,
+    pub fold_key: String,
 }
 
 impl TimelineEntry {
     fn key(&self) -> String {
         match self {
             TimelineEntry::Card(card) => cards::key(card),
-            TimelineEntry::FileThreads { path, threads } => cards::file_threads_key(path, threads),
+            TimelineEntry::FileThreads(group) => cards::file_threads_key(group),
         }
     }
 
     fn contains_card(&self, id: &CardId) -> bool {
         match self {
             TimelineEntry::Card(card) => cards::card_id(card) == *id,
-            TimelineEntry::FileThreads { threads, .. } => match id {
-                CardId::Thread(target) => threads.iter().any(|t| t.id == *target),
+            TimelineEntry::FileThreads(group) => match id {
+                CardId::Thread(target) => group.threads.iter().any(|t| t.id == *target),
                 _ => false,
             },
         }
@@ -210,7 +217,10 @@ fn file_thread_order(
 /// with only one thread stays a single `Card::Thread`, while two or more
 /// threads on the same file collapse into one `FileThreads` card sorted
 /// top-to-bottom by line number.
-pub(crate) fn group_entries(cards: &[Card]) -> Vec<TimelineEntry> {
+fn group_entries(
+    cards: &[Card],
+    include: impl Fn(&perch_core::CommentThread) -> bool,
+) -> Vec<TimelineEntry> {
     let mut entries = Vec::new();
     let mut run: Vec<&perch_core::CommentThread> = Vec::new();
 
@@ -230,13 +240,24 @@ pub(crate) fn group_entries(cards: &[Card]) -> Vec<TimelineEntry> {
             }
         }
         for (path, mut threads) in by_path {
-            if threads.len() == 1 {
-                out.push(TimelineEntry::Card(Box::new(Card::Thread(
-                    threads.pop().unwrap(),
-                ))));
-            } else {
+            let total = threads.len();
+            if total == 1 {
+                let thread = threads.pop().unwrap();
+                if include(&thread) {
+                    out.push(TimelineEntry::Card(Box::new(Card::Thread(thread))));
+                }
+                continue;
+            }
+            let fold_key = cards::file_group_fold_key(&path, &threads);
+            threads.retain(&include);
+            if !threads.is_empty() {
                 threads.sort_by(file_thread_order);
-                out.push(TimelineEntry::FileThreads { path, threads });
+                out.push(TimelineEntry::FileThreads(FileThreads {
+                    path,
+                    threads,
+                    total,
+                    fold_key,
+                }));
             }
         }
     };
@@ -288,8 +309,8 @@ impl Held {
             (Held::Thread(id), TimelineEntry::Card(card)) => {
                 matches!(card.as_ref(), Card::Thread(thread) if thread.id == *id)
             }
-            (Held::Thread(id), TimelineEntry::FileThreads { threads, .. }) => {
-                threads.iter().any(|t| t.id == *id)
+            (Held::Thread(id), TimelineEntry::FileThreads(group)) => {
+                group.threads.iter().any(|t| t.id == *id)
             }
             (Held::Edit(target), TimelineEntry::Card(card)) => match card.as_ref() {
                 Card::Comment(comment) => comment.matches_target(target),
@@ -575,8 +596,11 @@ pub fn view(
     // Every card, oldest first, as the timeline sorts them; a memo, so a
     // write that changes no card leaves the page alone.
     let all = Memo::new(move |_| cards(state));
-    // Grouped newest-first timeline entries (description excluded).
-    let entries = Memo::new(move |_| all.with(|cards| group_entries(cards)));
+    // Filter after timeline deduplication. The full set stays available
+    // to notification and permalink lookup, including hidden threads.
+    let entries = Memo::new(move |_| {
+        all.with(|cards| group_entries(cards, |thread| state.matches_comment_filter(thread)))
+    });
     let unfolded = unfolded(state);
     let held = Memo::new(move |_| Held::of(state));
     unfold_when_asked(state, entries, held, unfolded);
@@ -702,6 +726,7 @@ pub fn view(
                 .padding_top(theme::CARD_GAP)
                 .padding_bottom(theme::CARD_GAP)
         }),
+        super::comment_filter::conversation(state),
         timeline,
         Label::derived(|| "Nothing here yet. Ask about the worktree above.".to_string()).style(
             move |s| {
@@ -896,7 +921,6 @@ pub(crate) fn cards(state: ReviewState) -> Vec<Card> {
     } else {
         Default::default()
     };
-    let duplicates = state.duplicate_findings.get();
     state.comment_threads.with(|threads| {
         timeline(
             pull.as_deref(),
@@ -905,17 +929,9 @@ pub(crate) fn cards(state: ReviewState) -> Vec<Card> {
                 .as_deref()
                 .map(|i| (i, comments.as_slice(), issue_events.as_slice())),
             &commits,
-            // Every thread with something in it, a fixed or dismissed
-            // finding's too, which its card folds to its header. Findings
-            // consolidated as duplicates stay tucked under their canonical
-            // finding's "other reviews" drawer unless they hold follow-up or
-            // remote conversation.
-            threads.iter().filter(|thread| {
-                !thread.messages.is_empty()
-                    && (!duplicates.contains(&thread.id)
-                        || thread.messages.len() > 1
-                        || thread.has_github_message())
-            }),
+            threads
+                .iter()
+                .filter(|thread| state.in_conversation(thread)),
         )
     })
 }
@@ -935,8 +951,8 @@ fn entry_view(
         TimelineEntry::Card(card) => {
             card_view(app, state, backend, open_file, *card, gap, unfolded)
         }
-        TimelineEntry::FileThreads { path, threads } => {
-            cards::file_threads_card(app, state, backend, open_file, path, threads)
+        TimelineEntry::FileThreads(group) => {
+            cards::file_threads_card(app, state, backend, open_file, group)
                 .debug_name("card:file")
                 .style(move |s| s.width_full().margin_top(gap()))
                 .into_any()
@@ -2890,7 +2906,7 @@ mod tests {
         let held = super::Held::Edit("IC_EDIT".into());
         assert_eq!(
             super::built(
-                &super::group_entries(&super::cards(state)),
+                &super::group_entries(&super::cards(state), |_| true),
                 usize::MAX,
                 super::BATCH,
                 Some(&held)
@@ -6341,7 +6357,7 @@ mod tests {
             )),
         ];
 
-        let entries = group_entries(&cards);
+        let entries = group_entries(&cards, |_| true);
         assert_eq!(entries.len(), 4);
         assert!(
             matches!(&entries[0], TimelineEntry::Card(card) if matches!(card.as_ref(), Card::Thread(t) if t.id == "t5")),
@@ -6351,7 +6367,7 @@ mod tests {
             matches!(&entries[1], TimelineEntry::Card(card) if matches!(card.as_ref(), Card::Event(_)))
         );
         match &entries[2] {
-            TimelineEntry::FileThreads { path, threads } => {
+            TimelineEntry::FileThreads(super::FileThreads { path, threads, .. }) => {
                 assert_eq!(path, "src/cache.rs");
                 let ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
                 assert_eq!(ids, vec!["t2", "t4"], "sorted top-to-bottom by line");
@@ -6359,7 +6375,7 @@ mod tests {
             other => panic!("expected cache.rs file group, got {other:?}"),
         }
         match &entries[3] {
-            TimelineEntry::FileThreads { path, threads } => {
+            TimelineEntry::FileThreads(super::FileThreads { path, threads, .. }) => {
                 assert_eq!(path, "src/vfs_uring.rs");
                 let ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
                 assert_eq!(ids, vec!["t1", "t3"], "sorted top-to-bottom by line");
@@ -6776,6 +6792,107 @@ mod tests {
             "light colours left in dark:\n{}",
             left.join("\n")
         );
+    }
+
+    #[test]
+    fn comment_filter_follows_a_mixed_file_between_conversation_and_code() {
+        use crate::review::model::{CommentFilter, ItemTab};
+
+        let path = "src/cache.rs";
+        let (mut harness, _, state) =
+            app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
+                let note = |id, path, line, body| {
+                    anchored_thread(
+                        id,
+                        path,
+                        line,
+                        line,
+                        "2026-09-17T18:00:00Z",
+                        body,
+                        ThreadOrigin::Remote,
+                    )
+                };
+                let mut general = thread();
+                general.anchor = None;
+                state.set_comment_threads(Arc::new(vec![
+                    note("prod", path, 3, "production note"),
+                    note("unit", path, 9, "unit test note"),
+                    note("integration", "tests/cache.rs", 1, "integration test note"),
+                    general,
+                ]));
+            });
+        state.finish_load(path, Arc::new(numbered_loaded_file(path, 12)));
+        settle(&mut harness);
+        assert!(!shown(&harness, "comment-filter-bar"));
+        state.set_test_threads(Arc::new(["unit".into(), "integration".into()].into()));
+        settle(&mut harness);
+        assert!(shown(&harness, "comment-filter-bar"));
+        assert!(shown(&harness, "All  3"));
+        assert!(shown(&harness, "Tests  2"));
+        assert!(shown(&harness, "Non-test  1"));
+        let pick = |h: &mut HeadlessHarness, name| {
+            let id = find(h.root_id(), name).unwrap_or_else(|| panic!("missing {name}"));
+            click_on(h, id);
+            settle(h);
+        };
+        let bar = find(harness.root_id(), "comment-filter-bar").unwrap();
+        to_top(&mut harness, bar);
+        pick(&mut harness, "comment-filter:Non-test");
+        assert_eq!(state.comment_filter.get(), CommentFilter::NonTest);
+        assert!(shown(&harness, "1 of 2 comments"));
+        assert!(shown(&harness, "production note"));
+        assert!(!shown(&harness, "unit test note"));
+        assert!(!shown(&harness, "tests/cache.rs"));
+        assert!(shown(&harness, "card:thread"), "general discussion stays");
+        assert!(shown(&harness, "card:comment"));
+
+        state.open_tab(path);
+        state.show_tab(ItemTab::Code);
+        settle(&mut harness);
+        assert!(shown(&harness, "Non-test · 1 of 3"));
+        let file = state.active_file().unwrap();
+        assert!(state.thread_ending_at(&file, 2).is_some());
+        assert!(state.thread_ending_at(&file, 8).is_none());
+        assert_eq!(state.cards_in(path).len(), 1);
+        assert!(shown(&harness, "production note"));
+        assert!(!shown(&harness, "unit test note"));
+        pick(&mut harness, "comment-filter-menu");
+        pick(&mut harness, "menu-row:Tests");
+        assert_eq!(state.comment_filter.get(), CommentFilter::Tests);
+        assert!(state.thread_ending_on(&file, Side::Right, 2).is_none());
+        assert!(state.thread_ending_on(&file, Side::Right, 8).is_some());
+        assert!(!shown(&harness, "production note"));
+        assert!(shown(&harness, "unit test note"));
+
+        state.show_tab(ItemTab::Conversation);
+        settle(&mut harness);
+        assert!(shown(&harness, "unit test note"));
+        assert!(shown(&harness, "integration test note"));
+        assert!(!shown(&harness, "production note"));
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        let pill = find(file_card, "test-code-pill").unwrap();
+        to_top(&mut harness, pill);
+        click_on(&mut harness, pill);
+        settle(&mut harness);
+        assert_eq!(state.comment_filter.get(), CommentFilter::All);
+        assert!(
+            !state.is_folded("unit"),
+            "badge click did not fold the thread"
+        );
+        assert!(shown(&harness, "2 comments"));
+        assert!(shown(&harness, "production note"));
+        let pill = find(harness.root_id(), "test-code-pill").unwrap();
+        to_top(&mut harness, pill);
+        click_on(&mut harness, pill);
+        settle(&mut harness);
+        assert_eq!(state.comment_filter.get(), CommentFilter::Tests);
+
+        // An explicit jump to a hidden thread should still reach it.
+        let target = super::CardId::Thread("prod".into());
+        crate::review::notified::go_to(state, target.clone());
+        settle(&mut harness);
+        assert_eq!(state.comment_filter.get(), CommentFilter::All);
+        assert_eq!(state.focus_card.get(), Some(target));
     }
 
     #[test]

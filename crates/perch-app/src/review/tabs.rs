@@ -87,6 +87,7 @@ pub fn tab_bar(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
                 .border_bottom(theme::DIVIDER_WIDTH)
                 .border_color(theme::border())
         }),
+        super::comment_filter::code(state),
         change_nav(state),
         tiles(app, state, backend),
     ))

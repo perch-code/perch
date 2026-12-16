@@ -26,7 +26,7 @@ use crate::backend::Backend;
 use crate::icons::SidebarIcon;
 use crate::review::cards::{finding_severity_label, severity_inks, tip};
 use crate::review::model::{ReviewFindingSummary, ReviewGroupSummary, ReviewState};
-use crate::review::{review_launch, review_menu};
+use crate::review::{comment_filter, review_launch, review_menu};
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::widgets::{badge, clickable, icon_action, sidebar_glyph};
@@ -761,9 +761,12 @@ fn findings(app: AppState, review: ReviewState, summary: ReviewGroupSummary) -> 
                 .collect::<Vec<_>>()
         })
     });
-    dyn_container(
-        move || rows.get(),
-        move |rows| {
+    let counts = Memo::new(move |_| {
+        rows.with(|rows| comment_filter::Counts::new(rows.iter().map(|r| r.test_code)))
+    });
+    let list = dyn_container(
+        move || (rows.get(), review.comment_filter.get()),
+        move |(mut rows, filter)| {
             if rows.is_empty() {
                 return Label::derived(move || {
                     if show_nothing_found {
@@ -779,6 +782,12 @@ fn findings(app: AppState, review: ReviewState, summary: ReviewGroupSummary) -> 
                         .apply_if(!show_nothing_found, |s| s.hide())
                 })
                 .into_any();
+            }
+            rows.retain(|row| filter.matches(row.test_code));
+            if rows.is_empty() {
+                return Label::new("No findings match this filter.")
+                    .style(|s| s.font_size(theme::TEXT_META).color(theme::fg_muted()))
+                    .into_any();
             }
             Container::new(
                 Stack::vertical_from_iter(
@@ -802,9 +811,17 @@ fn findings(app: AppState, review: ReviewState, summary: ReviewGroupSummary) -> 
             .into_any()
         },
     )
+    .style(|s| s.width_full());
+    Stack::vertical((
+        comment_filter::bar(review, "Findings", counts)
+            .style(move |s| s.apply_if(rows.with(Vec::is_empty), |s| s.hide())),
+        list,
+    ))
     // Nothing at all while a running review has found nothing yet.
     .style(move |s| {
-        s.width_full()
+        s.flex_col()
+            .width_full()
+            .gap(6.0)
             .apply_if(!show_nothing_found && rows.with(|r| r.is_empty()), |s| {
                 s.hide()
             })
@@ -895,7 +912,7 @@ fn finding_row(review: ReviewState, row: FindingRow, first: bool) -> impl IntoVi
                 .flex_basis(0.0)
         }),
         if test_code {
-            crate::review::threads::test_code_badge()
+            crate::review::threads::test_code_badge(Some(review.comment_filter))
                 .style(|s| s.flex_shrink(0.0_f32).margin_top(1.0))
                 .into_any()
         } else {
@@ -1743,6 +1760,42 @@ mod tests {
             )),
             "Retry did not retry the incomplete attempt"
         );
+    }
+
+    #[test]
+    fn comment_filter_in_an_agent_review_uses_its_own_counts_and_the_shared_selection() {
+        use crate::review::model::CommentFilter;
+
+        let (mut harness, _, state) = popover();
+        state.set_test_threads(Arc::new(["t-low".into()].into()));
+        state.comment_filter.set(CommentFilter::Tests);
+        click(&mut harness, "agent-review-head");
+        let body = named(harness.root_id(), "agent-review-body").unwrap();
+        assert!(named(body, "Tests  1").is_some());
+        assert!(named(body, "A comment is stale.").is_some());
+        assert!(named(body, "The lock is held").is_none());
+        let pick = |h: &mut HeadlessHarness, name| {
+            let at = named(body, name)
+                .unwrap()
+                .get_visual_rect_no_clip()
+                .center();
+            h.click(at.x, at.y);
+            settle(h);
+        };
+        pick(&mut harness, "comment-filter:Non-test");
+        assert_eq!(state.comment_filter.get(), CommentFilter::NonTest);
+        assert!(named(body, "The lock is held").is_some());
+        assert!(named(body, "A comment is stale.").is_none());
+        state.set_test_threads(Arc::new(["t-low".into(), "t-high".into()].into()));
+        settle(&mut harness);
+        assert!(named(body, "No findings match this filter.").is_some());
+        assert!(named(body, "Nothing found.").is_none());
+        pick(&mut harness, "comment-filter:All");
+        assert!(named(body, "The lock is held").is_some());
+        assert!(named(body, "A comment is stale.").is_some());
+        pick(&mut harness, "test-code-pill");
+        assert_eq!(state.comment_filter.get(), CommentFilter::Tests);
+        assert!(state.review_open.get(), "the badge did not navigate");
     }
 
     #[test]

@@ -489,6 +489,7 @@ fn draft_row(
                         crate::review::doc::CardId::Thread(thread_id.clone()),
                     );
                 } else {
+                    state.reveal_thread(&thread_id);
                     state.go_to_file(path, Some((line.saturating_sub(1), 0)));
                 }
             })
@@ -506,6 +507,7 @@ fn draft_row(
                     .apply_if(linked, |s| clickable(s).hover(|s| s.color(theme::github())))
             }),
             crate::review::threads::test_code_pill_when(
+                None,
                 move || state.is_test_thread(&test_thread_id),
                 6.0,
             ),
@@ -2520,6 +2522,35 @@ mod tests {
         assert!(named(harness.root_id(), "submit-review-option:comment").is_some());
         assert!(named(harness.root_id(), "submit-review-option:approve").is_none());
         assert!(named(harness.root_id(), "submit-review-option:request-changes").is_none());
+    }
+
+    #[test]
+    fn comment_filter_keeps_all_drafts_and_a_location_reveals_a_hidden_draft() {
+        use crate::review::model::CommentFilter;
+
+        let root = TestRoot::new();
+        let state = review_state();
+        state.set_comment_threads(Arc::new(vec![
+            draft_thread("test", "head-42", None, "Test draft"),
+            draft_thread("prod", "head-42", None, "Production draft"),
+        ]));
+        state.set_test_threads(Arc::new(["test".into()].into()));
+        state.comment_filter.set(CommentFilter::NonTest);
+        open(state, None);
+        let view = control(AppState::new(), state, Rc::new(Backend::detached()));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 800.0);
+        harness.rebuild();
+        harness.paint();
+
+        let mut rows = Vec::new();
+        find_all(harness.root_id(), "draft-row", &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(state.drafts().len(), 2);
+        assert!(find(harness.root_id(), "Review · 2").is_some());
+        assert!(named(rows[0], "test-code-pill").is_some());
+        click(&mut harness, "draft-location");
+        assert_eq!(state.comment_filter.get(), CommentFilter::All);
+        assert_eq!(state.pending_jump.get(), Some(("src/x.rs".into(), 40, 0)));
     }
 
     #[test]

@@ -46,6 +46,26 @@ pub enum ItemTab {
     Code,
 }
 
+/// Which review threads to read on this item. Item-level discussion and
+/// the drafts going out with a review are independent of this choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CommentFilter {
+    #[default]
+    All,
+    NonTest,
+    Tests,
+}
+
+impl CommentFilter {
+    pub fn matches(self, test: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::NonTest => !test,
+            Self::Tests => test,
+        }
+    }
+}
+
 /// Which tab the bar's Review popover shows on an open pull request: the
 /// reader's own review for GitHub, or the agents' reviews of the branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1543,6 +1563,8 @@ pub struct ReviewState {
     /// Threads whose anchored lines sit in test code, as classified by the
     /// engine from path conventions and enclosing syntax scopes.
     pub test_threads: RwSignal<Arc<std::collections::BTreeSet<String>>>,
+    /// Shared by Conversation, Code and the agent findings list.
+    pub comment_filter: RwSignal<CommentFilter>,
     /// The threads of the item's findings that are fixed or dismissed.
     /// Code leaves them out, and Conversation folds them to their header
     /// as it does a resolved thread. Empty on a past review, which shows
@@ -2101,6 +2123,7 @@ impl ReviewState {
             docs: RwSignal::new(None),
             comment_threads: RwSignal::new(Arc::new(Vec::new())),
             test_threads: RwSignal::new(Arc::new(std::collections::BTreeSet::new())),
+            comment_filter: RwSignal::new(CommentFilter::All),
             settled_findings: RwSignal::new(HashSet::new()),
             duplicate_findings: RwSignal::new(HashSet::new()),
             composer: RwSignal::new(None),
@@ -2380,6 +2403,7 @@ impl ReviewState {
         self.comment_threads.set(Arc::new(Vec::new()));
         self.test_threads
             .set(Arc::new(std::collections::BTreeSet::new()));
+        self.comment_filter.set(CommentFilter::All);
         self.settled_findings.set(HashSet::new());
         self.duplicate_findings.set(HashSet::new());
         self.composer.set(None);
@@ -5163,6 +5187,10 @@ impl ReviewState {
     /// Update the set of threads classified as test code, avoiding redundant
     /// notifications when unchanged.
     pub fn set_test_threads(&self, test_threads: Arc<std::collections::BTreeSet<String>>) {
+        // Losing the last test thread also removes the filter control.
+        if test_threads.is_empty() && self.comment_filter.get_untracked() != CommentFilter::All {
+            self.comment_filter.set(CommentFilter::All);
+        }
         if self.test_threads.with_untracked(|cur| *cur != test_threads) {
             self.test_threads.set(test_threads);
         }
@@ -5171,6 +5199,41 @@ impl ReviewState {
     /// Whether `thread_id`'s anchored lines sit in test code. Tracked.
     pub fn is_test_thread(&self, thread_id: &str) -> bool {
         self.test_threads.with(|ids| ids.contains(thread_id))
+    }
+
+    /// A thread with its own place in Conversation, including settled
+    /// findings. A duplicate's initial report lives in Other reviews until
+    /// it gains a follow-up or a remote comment.
+    pub fn in_conversation(&self, thread: &CommentThread) -> bool {
+        !thread.messages.is_empty()
+            && (thread.messages.len() > 1
+                || !self.duplicate_findings.with(|ids| ids.contains(&thread.id))
+                || thread.has_github_message())
+    }
+
+    pub fn matches_comment_filter(&self, thread: &CommentThread) -> bool {
+        let filter = self.comment_filter.get();
+        filter == CommentFilter::All
+            || thread.anchor.is_none()
+            || filter.matches(self.is_test_thread(&thread.id))
+    }
+
+    /// Following a direct link or a draft's location must still work
+    /// when the reader has filtered its thread out.
+    pub fn reveal_thread(&self, id: &str) {
+        if self.comment_filter.get_untracked() == CommentFilter::All {
+            return;
+        }
+        let hidden = floem::reactive::Effect::untrack(|| {
+            self.comment_threads.with(|threads| {
+                threads
+                    .iter()
+                    .any(|t| t.id == id && !self.matches_comment_filter(t))
+            })
+        });
+        if hidden {
+            self.comment_filter.set(CommentFilter::All);
+        }
     }
 
     /// The composer's laid-out rows are the card's that was, and the next
@@ -6022,11 +6085,13 @@ impl ReviewState {
         })
     }
 
-    /// Whether a thread is drawn in the code. One holding a draft always
-    /// is: the draft posts with the review, and nothing posts from out of
-    /// sight. One with nothing in it never is, as a finding's is once its
-    /// draft is deleted, and neither is a fixed or dismissed finding's.
+    /// Whether a thread is drawn in Code. Within the selection, a draft
+    /// stays visible even on a settled finding. The submission list reads
+    /// all threads directly, including drafts outside the selection.
     pub fn thread_visible(&self, thread: &CommentThread) -> bool {
+        if !self.matches_comment_filter(thread) {
+            return false;
+        }
         if holds_draft(thread) {
             return true;
         }
@@ -6533,14 +6598,10 @@ mod tests {
         assert_eq!(state.anchors_in("src/y.rs"), vec![(0, 2), (8, 8)]);
     }
 
-    /// The code leaves out a fixed or dismissed finding's thread, but
-    /// never one with a draft in it, which would post from out of sight;
-    /// and a thread with nothing in it, as a finding's is once its draft
-    /// is deleted, is never drawn. Conversation folds the settled one to
-    /// its header, though GitHub has not resolved it, and not the one
-    /// with a draft.
+    /// Settling a finding leaves any draft in view. An empty thread is
+    /// never drawn, as when the last draft in it has been deleted.
     #[test]
-    fn a_draft_is_never_hidden_and_an_empty_thread_never_drawn() {
+    fn settling_a_finding_keeps_its_draft_visible_and_an_empty_thread_is_never_drawn() {
         use perch_core::ThreadOrigin;
         let at = "2026-09-18T10:00:00Z";
         let finding = anchored("t1", 3, 3, at, false);
@@ -6572,6 +6633,32 @@ mod tests {
         assert!(state.thread_visible(&drafted));
         assert!(!state.thread_visible(&empty));
         assert!(!state.is_folded("t1"));
+    }
+
+    #[test]
+    fn comment_filter_tracks_reclassification_and_resets_for_a_new_item() {
+        let state = ReviewState::new();
+        let at = "2026-09-18T10:00:00Z";
+        state.set_comment_threads(Arc::new(vec![
+            anchored("one", 3, 3, at, false),
+            anchored("two", 5, 5, at, false),
+        ]));
+        state.set_test_threads(Arc::new(["one".into()].into()));
+        assert_eq!(state.comment_filter.get(), CommentFilter::All);
+        state.comment_filter.set(CommentFilter::Tests);
+        assert_eq!(state.anchors_in("src/x.rs"), [(2, 2)]);
+        state.set_test_threads(Arc::new(["two".into()].into()));
+        state.reveal_thread("two");
+        assert_eq!(state.comment_filter.get(), CommentFilter::Tests);
+        assert_eq!(state.anchors_in("src/x.rs"), [(4, 4)]);
+        state.set_test_threads(Arc::default());
+        assert_eq!(state.comment_filter.get(), CommentFilter::All);
+        assert_eq!(state.anchors_in("src/x.rs"), [(2, 2), (4, 4)]);
+
+        state.set_test_threads(Arc::new(["one".into()].into()));
+        state.comment_filter.set(CommentFilter::NonTest);
+        state.begin_item("another", "Opening");
+        assert_eq!(state.comment_filter.get(), CommentFilter::All);
     }
 
     /// A thread of the reader's own anchored on head lines `start` to

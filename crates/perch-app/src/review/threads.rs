@@ -32,7 +32,7 @@ use crate::icons::{self, SidebarIcon};
 use crate::review::agent_card::with_agent_card;
 use crate::review::cards;
 use crate::review::doc::CardId;
-use crate::review::model::{AgentChoice, Composer, Destination, ReviewState};
+use crate::review::model::{AgentChoice, CommentFilter, Composer, Destination, ReviewState};
 use crate::review::timeline::count_of;
 use crate::state::AppState;
 use crate::theme;
@@ -2165,23 +2165,45 @@ pub fn outdated_pill(outdated: bool) -> impl IntoView {
     .into_any()
 }
 
-/// The quiet `Test` badge shared by thread headers, findings, and drafts.
-pub(crate) fn test_code_badge() -> impl IntoView {
-    cards::tip(
-        badge(
-            || "Test".to_string(),
-            theme::fg_muted,
-            theme::badge_bg,
-            Some(theme::border),
-        )
-        .debug_name("test-code-pill"),
-        "Anchored to test code.".to_string(),
+/// Select just the tests or return to All. In the unfiltered submission
+/// list the badge only identifies where the draft is anchored.
+pub(crate) fn test_code_badge(filter: Option<RwSignal<CommentFilter>>) -> impl IntoView {
+    let badge = badge(
+        || "Test".to_string(),
+        theme::fg_muted,
+        theme::badge_bg,
+        Some(theme::border),
     )
+    .debug_name("test-code-pill");
+    let Some(filter) = filter else {
+        return cards::tip(badge, "Anchored to test code.".into()).into_any();
+    };
+    let selected = move || filter.get() == CommentFilter::Tests;
+    let button = crate::ui::widgets::on_press(badge, move || {
+        filter.set(if selected() {
+            CommentFilter::All
+        } else {
+            CommentFilter::Tests
+        });
+    })
+    .style(move |s| {
+        s.apply_if(selected(), |s| s.background(theme::accent_subtle()))
+            .hover(|s| s.border_color(theme::accent()))
+    });
+    cards::tip_with(button, move || {
+        if selected() {
+            "Show all review comments".into()
+        } else {
+            "Show only comments on test code".into()
+        }
+    })
+    .into_any()
 }
 
 /// The `Test` pill shown when `shown()` is true, hidden otherwise so parents
 /// with a flex gap leave no empty space.
 pub(crate) fn test_code_pill_when(
+    filter: Option<RwSignal<CommentFilter>>,
     shown: impl Fn() -> bool + 'static,
     margin_left: f64,
 ) -> impl IntoView {
@@ -2192,7 +2214,7 @@ pub(crate) fn test_code_pill_when(
             if !is_test {
                 return Empty::new().style(|s| s.hide()).into_any();
             }
-            test_code_badge()
+            test_code_badge(filter)
                 .style(move |s| s.apply_if(margin_left > 0.0, |s| s.margin_left(margin_left)))
                 .into_any()
         },
@@ -2202,7 +2224,11 @@ pub(crate) fn test_code_pill_when(
 
 /// The `Test` pill beside a thread whose anchored lines sit in test code.
 pub(crate) fn test_code_pill(state: ReviewState, thread_id: String) -> impl IntoView {
-    test_code_pill_when(move || state.is_test_thread(&thread_id), 8.0)
+    test_code_pill_when(
+        Some(state.comment_filter),
+        move || state.is_test_thread(&thread_id),
+        8.0,
+    )
 }
 
 // ---------------------------------------------------------------------

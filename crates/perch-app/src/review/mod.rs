@@ -6,6 +6,7 @@ pub mod cards;
 pub mod close_as_issue;
 pub mod close_menu;
 pub mod code_refs;
+pub(crate) mod comment_filter;
 pub mod composer_styling;
 pub mod conversation;
 pub mod conversation_find;
