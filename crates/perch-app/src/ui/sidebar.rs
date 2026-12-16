@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use floem::event::EventPropagation;
 use floem::prelude::*;
-use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
+use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{
     dyn_container, dyn_stack, Button, Container, Decorators, Empty, Label, ScrollExt, Stack,
     TextInput,
@@ -54,13 +54,26 @@ pub fn sidebar(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl
 }
 
 const TAB_PADDING: f64 = 9.0;
+const TOGGLE_WIDTH: f64 = 26.0;
 
-/// The strip the traffic lights sit over, followed by the drawer control,
-/// the three tabs, and `+` for new work.
-fn lights_strip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
+/// The drawer moves left this far, and its lights lane moves back by as much.
+pub(super) fn hidden_width(state: AppState) -> f64 {
+    state.sidebar_width.get() - state.sidebar_shown_width()
+}
+
+/// The two bars must agree on whether the toggle shows a shortcut while
+/// the drawer's edge runs through it.
+#[derive(Clone, Copy, PartialEq)]
+struct StripHints {
+    tabs: bool,
+    toggle: bool,
+    new_work: bool,
+}
+
+fn strip_hints(state: AppState) -> Memo<StripHints> {
     // Measure only when the keymap changes. As the strip narrows, keep the
     // tab names and controls in place, giving their hints the spare room.
-    let widths = floem::reactive::Memo::new(move |_| {
+    let widths = Memo::new(move |_| {
         let mut tabs = 0.0;
         let mut tab_keys = 0.0;
         for tab in SidebarTab::ALL {
@@ -78,33 +91,53 @@ fn lights_strip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             shortcut_overhang(Action::NewWork),
         )
     });
-    let room = move || state.sidebar_width.get() - theme::lights_lane_width();
-    let tabs_fit = move || {
-        let (base, tabs, _, _) = widths.get();
-        room() >= base + tabs
-    };
-    let icons_fit = move || {
+    Memo::new(move |_| {
         let (base, tabs, toggle, new_work) = widths.get();
-        let available = room() - base - if tabs_fit() { tabs } else { 0.0 };
+        let room = state.sidebar_width.get() - theme::lights_lane_width() - base;
+        let tabs_fit = room >= tabs;
+        let available = room - if tabs_fit { tabs } else { 0.0 };
         // If only one binding fits, prefer the smaller one, then the toggle.
-        if toggle + new_work <= available {
+        let (toggle, new_work) = if toggle + new_work <= available {
             (true, true)
         } else if toggle <= new_work {
             (toggle <= available, false)
         } else {
             (false, new_work <= available)
+        };
+        StripHints {
+            tabs: tabs_fit,
+            toggle,
+            new_work,
         }
-    };
+    })
+}
+
+/// The strip the traffic lights sit over, followed by the drawer control,
+/// the three tabs, and `+` for new work.
+fn lights_strip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
+    let hints = strip_hints(state);
     title_bar(
         Stack::horizontal((
-            lights_lane(state, 0.0).style(move |s| s.apply_if(!icons_fit().0, without_shortcuts)),
+            // Native lights stay put. Keep the toggle beside them and let
+            // the tabs slide behind the lane, out of reach of the pointer.
+            title_bar(lights_lane(state, 0.0)).style(move |s| {
+                let hidden = hidden_width(state);
+                s.apply_if(!hints.get().toggle, without_shortcuts)
+                    .apply_if(hidden > 0.0, |s| {
+                        s.inset_left(hidden)
+                            .height_full()
+                            .z_index(1)
+                            .background(theme::nav_canvas())
+                            .pointer_events_auto()
+                    })
+            }),
             scope_tabs(state).style(move |s| {
                 s.margin_left(4.0)
-                    .apply_if(!tabs_fit(), |s| s.class(ShortcutHint, |s| s.hide()))
+                    .apply_if(!hints.get().tabs, |s| s.class(ShortcutHint, |s| s.hide()))
             }),
             Empty::new().style(|s| s.flex_grow(1.0_f32).pointer_events_none()),
             new_work_button(state, backend)
-                .style(move |s| s.apply_if(!icons_fit().1, without_shortcuts)),
+                .style(move |s| s.apply_if(!hints.get().new_work, without_shortcuts)),
         ))
         .debug_name("drawer strip")
         .style(|s| s.items_center().width_full().padding_right(6.0)),
@@ -131,7 +164,7 @@ fn lights_strip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
 /// The lane is part of whichever bar it is in, and lets a press through to
 /// it, so the window drags from beside the lights; the control alone
 /// takes the pointer.
-pub fn lights_lane(state: AppState, inset: f64) -> impl IntoView {
+fn lights_lane(state: AppState, inset: f64) -> impl IntoView {
     Stack::horizontal((
         Empty::new().style(move |s| s.width(theme::lights_lane_width() - inset)),
         toggle_button(state),
@@ -139,25 +172,26 @@ pub fn lights_lane(state: AppState, inset: f64) -> impl IntoView {
     .style(|s| s.items_center().flex_shrink(0.0_f32).pointer_events_none())
 }
 
-/// The lane at the start of the main pane's bar, there while the drawer
-/// is off the lights. The drawer slides shut carrying its own control, and
-/// this one comes up once the pane's edge is under the lights, already
-/// where it rests: the lane takes only what the drawer has left of it.
+/// Keep the two toggles aligned as the drawer's edge crosses the button.
+/// The drawer covers the part of this one that is still in its strip.
 pub fn pane_lights_lane(state: AppState) -> impl IntoView {
     let inset = theme::REVIEW_HEADER_PADDING;
-    Stack::horizontal((
-        Empty::new().style(move |s| {
-            let lane = theme::lights_lane_width() - inset;
-            s.width((lane - state.sidebar_shown_width()).max(0.0))
-        }),
-        toggle_button(state),
-    ))
-    .style(move |s| {
-        let lane = (theme::lights_lane_width() - inset).max(0.0);
-        s.items_center()
-            .flex_shrink(0.0_f32)
-            .pointer_events_none()
-            .apply_if(state.sidebar_shown_width() > lane, |s| s.hide())
+    let hints = strip_hints(state);
+    // Once the toggle and the 8pt gap before Back fit to the left
+    // of the bar's padding, Back follows the drawer's edge.
+    let room = Memo::new(move |_| {
+        let mut width = TOGGLE_WIDTH;
+        if hints.get().toggle && state.shortcut_hints.get() == crate::state::ShortcutHints::Visible
+        {
+            width += shortcut_overhang(Action::ToggleSidebar);
+        }
+        theme::lights_lane_width() + width + 8.0 - inset
+    });
+    lights_lane(state, inset).style(move |s| {
+        let shown = state.sidebar_shown_width();
+        s.margin_left(-shown)
+            .apply_if(shown > 0.0 && !hints.get().toggle, without_shortcuts)
+            .apply_if(shown > room.get(), |s| s.hide())
     })
 }
 
@@ -199,7 +233,7 @@ fn toggle_button(state: AppState) -> impl IntoView {
         crate::ui::widgets::clickable(s)
             .height(26.0)
             .padding_horiz(5.0)
-            .min_width(26.0)
+            .min_width(TOGGLE_WIDTH)
             .items_center()
             .justify_center()
             .border_radius(8.0)

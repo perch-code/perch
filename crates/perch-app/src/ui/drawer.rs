@@ -15,7 +15,8 @@ use std::time::Duration;
 use floem::event::DragConfig;
 use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate};
-use floem::style::{CursorStyle, Position};
+use floem::style::{CursorStyle, Position, Style};
+use floem::taffy::Overflow;
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 
 use crate::backend::Backend;
@@ -156,6 +157,13 @@ fn restore_opener(state: AppState) {
     }
 }
 
+/// Both drawers need a finite clip while sliding. With only horizontal
+/// overflow hidden, Floem extends the clip to infinity vertically and
+/// vger drops everything outside the list's own clip, including the header.
+pub(super) fn clip_slide(s: Style) -> Style {
+    s.overflow_x(Overflow::Hidden).overflow_y(Overflow::Hidden)
+}
+
 /// The drawer, in the main pane's row after its body. Shut, it takes no
 /// room at all. The tree is built as it comes and dropped as it goes, and
 /// no more: a memo, since the signals under it are written more often
@@ -215,7 +223,7 @@ pub fn panel(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl
             .border_left(1.0)
             .border_color(theme::border_muted())
             .position(Position::Relative)
-            .apply_if(sliding, |s| s.overflow_x(floem::taffy::Overflow::Hidden));
+            .apply_if(sliding, clip_slide);
         match placement {
             Placement::Docked(_) => s,
             // Over the body's right edge, from under the tabs to the

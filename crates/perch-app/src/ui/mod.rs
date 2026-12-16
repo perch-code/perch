@@ -340,9 +340,9 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                             // right edge stays on the box's: the rest of it
                             // is off the window's left.
                             .style(move |s| {
-                                let hidden =
-                                    state.sidebar_width.get() - state.sidebar_shown_width();
-                                s.height_full().flex_shrink(0.0_f32).margin_left(-hidden)
+                                s.height_full()
+                                    .flex_shrink(0.0_f32)
+                                    .margin_left(-sidebar::hidden_width(state))
                             }),
                         )
                         .debug_name("left drawer")
@@ -355,8 +355,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                                 .flex_shrink(0.0_f32)
                                 .position(floem::style::Position::Relative)
                                 .apply_if(sliding, |s| {
-                                    s.width(state.sidebar_shown_width())
-                                        .overflow_x(floem::taffy::Overflow::Hidden)
+                                    drawer::clip_slide(s.width(state.sidebar_shown_width()))
                                 })
                         })
                         .into_any()
@@ -1686,6 +1685,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn both_drawers_clip_to_their_visible_bounds_only_while_sliding() {
+        let (mut harness, app, _) = window_and_state_with_a_file_open();
+        app.drawer_open.set(true);
+        for slide in [Some(0.5), None] {
+            app.sidebar_slide.set(slide);
+            app.drawer_slide.set(slide);
+            harness.rebuild();
+            for name in ["left drawer", "right-drawer"] {
+                let drawer = named(harness.root_id(), name).unwrap();
+                assert_eq!(
+                    drawer.get_local_clip().map(|clip| clip.rect()),
+                    slide.map(|_| drawer.get_layout_rect_local()),
+                    "{name} at {slide:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sliding_the_drawer_keeps_its_width_and_the_pane_follows_its_edge() {
         let state = AppState::new();
         let review = ReviewState::new();
@@ -1706,6 +1724,8 @@ pub(crate) mod tests {
                 .get_visual_rect_no_clip()
         };
         assert_eq!((strip().x0, pane().x0), (0.0, theme::SIDEBAR_WIDTH));
+        let toggle = named(drawer, "drawer toggle").unwrap();
+        let fixed = toggle.get_visual_rect_no_clip();
 
         // Half way shut: half of it is off the window's left, at its full
         // width, and the pane has the half it left.
@@ -1721,6 +1741,7 @@ pub(crate) mod tests {
         // The strip ends at the drawer's border, a pixel short of its edge.
         assert_eq!((strip().x0, strip().x1), (-half, half - 1.0));
         assert_eq!(pane().x0, half);
+        assert_eq!(toggle.get_visual_rect(), fixed);
         assert!(
             named(harness.root_id(), "empty bar")
                 .and_then(|bar| named(bar, "drawer toggle"))
@@ -1728,28 +1749,25 @@ pub(crate) mod tests {
             "the pane's control is up while the drawer covers the lights"
         );
 
-        // Nearly shut, the pane's control is up, where it rests. Off macOS
-        // there are no lights and no lane past the bar's padding, so the
-        // control waits for the drawer to be gone.
-        state.sidebar_slide.set(Some(10.0 / theme::SIDEBAR_WIDTH));
+        // As the edge crosses the toggle, both bars draw it in the same
+        // place. The drawer clips its copy at the edge.
+        state
+            .sidebar_slide
+            .set(Some(fixed.center().x / theme::SIDEBAR_WIDTH));
         harness.rebuild();
-        let toggle = named(harness.root_id(), "empty bar")
+        let pane_toggle = named(harness.root_id(), "empty bar")
             .and_then(|bar| named(bar, "drawer toggle"))
             .unwrap();
-        assert!((pane().x0 - 10.0).abs() < 1e-6);
-        if theme::ACTIVITY_RAIL_WIDTH - theme::REVIEW_HEADER_PADDING >= 10.0 {
-            assert!(
-                (toggle.get_visual_rect_no_clip().x0 - theme::ACTIVITY_RAIL_WIDTH).abs() < 1e-6
-            );
-        } else {
-            assert!(toggle.get_visual_rect_no_clip().is_zero_area());
-        }
+        assert_eq!(toggle.get_visual_rect_no_clip(), fixed);
+        assert_eq!(toggle.get_visual_rect().x1, pane().x0);
+        assert_eq!(pane_toggle.get_visual_rect(), fixed);
 
         // There: the drawer is gone.
         state.sidebar_slide.set(None);
         harness.rebuild();
         assert!(named(harness.root_id(), "left drawer").is_none());
         assert_eq!(pane().x0, 0.0);
+        assert_eq!(pane_toggle.get_visual_rect(), fixed);
     }
 
     #[test]
@@ -2453,6 +2471,16 @@ pub(crate) mod tests {
             hint.is_hidden() && !icon.is_hidden(),
             "no room for the keys"
         );
+
+        // When the edge crosses the button, its two halves must agree.
+        let center = icon.get_visual_rect_no_clip().center().x;
+        app.sidebar_slide
+            .set(Some(center / app.sidebar_width.get()));
+        harness.rebuild();
+        let bar = named(root, "item bar").unwrap();
+        let toggle = named(bar, "drawer toggle").unwrap();
+        assert!(!toggle.is_hidden());
+        assert!(named(toggle, "shortcut hint").unwrap().is_hidden());
     }
 
     #[cfg(not(target_os = "macos"))]
