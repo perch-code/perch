@@ -3,7 +3,10 @@
 I got tired of flipping between github.com, VS Code, and Claude/Codex, so I
 made Perch to combine them into one native application.
 
-<img src="docs/screenshot.png" width="720" alt="Perch showing a pull request's code, a review thread, callers of a function, and the inbox">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/screenshot.png">
+  <img src="docs/perch-demo-small.webp" width="896" alt="Perch’s Git inbox, threaded discussions, agent chat and reviews, IDE navigation with LSP, worktrees, and SSH environments">
+</picture>
 
 ## Connect your repositories
 

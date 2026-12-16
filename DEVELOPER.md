@@ -47,6 +47,12 @@ engine, builds `perchd` up to four times before the app.
 See [How an app gets its
 engines](docs/reference.md#how-an-app-gets-its-engines).
 
+## README animation
+
+The [demo generator](scripts/demo/README.md) uses the website's UI captures.
+See its instructions to refresh screenshots, preview individual scenes, or
+add a feature to the 90-second WebP.
+
 ## Local forge fixtures
 
 The adapter tests below write to disposable repositories. Run the commands
