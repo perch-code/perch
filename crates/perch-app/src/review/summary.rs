@@ -300,7 +300,7 @@ fn worktree_summary(
                 } else {
                     crate::review::markdown::render_document(&description, state).into_any()
                 };
-                clamped(state, body_view, whole, Empty::new())
+                clamped(state, body_view, whole, || None)
                     .style(move |s| s.width_full().apply_if(editing.get(), |s| s.hide()))
             };
 
@@ -1155,7 +1155,7 @@ fn row_button(
     act: impl Fn() + 'static,
 ) -> impl IntoView {
     match icon {
-        Some(icon) => action_button_with_icon(icon, label, id, false, enabled, act)
+        Some(icon) => action_button_with_icon(move || icon, label, id, false, enabled, act)
             .style(|s| s.height(22.0).padding_horiz(8.0))
             .into_any(),
         None => action_button(label, id, false, enabled, act)

@@ -58,8 +58,8 @@ use crate::theme;
 use crate::timefmt;
 use crate::ui::profile_card::with_profile_card_for;
 use crate::ui::widgets::{
-    avatar, clickable, confirmation, copy_to_clipboard, open_in_browser, sidebar_glyph,
-    underlined_link, Name,
+    action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard, icon_in,
+    open_in_browser, sidebar_glyph, underlined_link, Name,
 };
 
 /// What a card's row in the column is keyed by. A row with the same key is
@@ -1791,29 +1791,16 @@ pub fn description_card(
             .apply_if(hidden, |s| s.hide())
     });
 
-    let credit = Memo::new(move |_| match bar_state.get() {
-        RewriteBar::Ready(model) if show_summary.get() => {
-            Some(format!("Summarized by {}", threads::model_label(&model)))
-        }
+    let summary_model = move || match bar_state.get() {
+        RewriteBar::Ready(model) if show_summary.get() => Some(model),
         _ => None,
-    });
-    let attribution = Label::derived(move || credit.get().unwrap_or_default())
-        .debug_name("description-summary-model")
-        .style(move |s| {
-            s.margin_left(LengthAuto::Auto)
-                .font_size(theme::TEXT_META)
-                .color(theme::fg_subtle())
-                .selectable(false)
-                .min_width(0.0)
-                .text_ellipsis()
-                .apply_if(credit.with(Option::is_none), |s| s.hide())
-        });
+    };
 
     let react = reactable(&target);
     let reactions = reactions_under(app, state, backend.clone(), &react);
     let shown = Stack::vertical((
         rewrite_bar,
-        clamped(state, body_view.into_any(), whole, attribution),
+        clamped(state, body_view.into_any(), whole, summary_model),
         reactions,
     ))
     .style(|s| s.flex_col().width_full())
@@ -1964,12 +1951,13 @@ pub(crate) fn clamped(
     state: ReviewState,
     text: floem::AnyView,
     whole: RwSignal<bool>,
-    attribution: impl IntoView,
+    summary_model: impl Fn() -> Option<String> + 'static,
 ) -> impl IntoView {
     // The text's own height: it does not shrink to the cut, which only
     // clips it.
     let height = RwSignal::new(0.0_f64);
-    let long = Memo::new(move |_| height.get() > DESCRIPTION_CLAMP);
+    let can_toggle =
+        Memo::new(move |_| height.get() > DESCRIPTION_CLAMP && !state.conversation_find_open.get());
     let cut_again = Rc::new(Cell::new(false));
     let asked = cut_again.clone();
     let text = text
@@ -1983,8 +1971,15 @@ pub(crate) fn clamped(
             },
         )
         .style(|s| s.width_full().flex_shrink(0.0_f32));
-    let cut = Memo::new(move |_| long.get() && !whole.get() && !state.conversation_find_open.get());
-    let more = text_action(
+    let cut = Memo::new(move |_| can_toggle.get() && !whole.get());
+    let more = action_button_with_icon(
+        move || {
+            if whole.get() {
+                SidebarIcon::ChevronUp
+            } else {
+                SidebarIcon::ChevronDown
+            }
+        },
         move || {
             if whole.get() {
                 "Show less".to_string()
@@ -1993,6 +1988,8 @@ pub(crate) fn clamped(
             }
         },
         "description-more",
+        false,
+        || true,
         move || {
             if whole.get_untracked() {
                 asked.set(true);
@@ -2001,11 +1998,40 @@ pub(crate) fn clamped(
         },
     )
     .style(move |s| {
-        s.margin_left(-8.0)
-            .apply_if(!long.get() || state.conversation_find_open.get(), |s| {
-                s.hide()
-            })
+        s.height(theme::PROPERTY_HEIGHT)
+            .padding_left(7.0)
+            .padding_right(theme::PROPERTY_PADDING)
+            .border_radius(theme::PROPERTY_RADIUS)
+            .background(theme::property_fill())
+            .border_color(theme::property_ring())
+            .hover(|s| s.background(theme::property_hover()))
+            .apply_if(!can_toggle.get(), |s| s.hide())
     });
+    let model = Memo::new(move |_| summary_model());
+    let credit = dyn_container(
+        move || model.get(),
+        |model| match model {
+            Some(id) => summary_credit(id).into_any(),
+            None => Empty::new().into_any(),
+        },
+    )
+    .style(|s| {
+        s.margin_left(LengthAuto::Auto)
+            .min_width(0.0)
+            .max_width_pct(60.0)
+    });
+    let footer = Stack::horizontal((more, credit))
+        .debug_name("description-footer")
+        .style(move |s| {
+            // The fade already leaves space above the button.
+            s.width_full()
+                .items_center()
+                .gap(12.0)
+                .margin_top(if cut.get() { 2.0 } else { 12.0 })
+                .apply_if(!can_toggle.get() && model.with(Option::is_none), |s| {
+                    s.hide()
+                })
+        });
     let clamped = Stack::vertical((
         Stack::vertical((
             text.clip().debug_name("description-text").style(move |s| {
@@ -2016,13 +2042,7 @@ pub(crate) fn clamped(
             cut_fade(cut),
         ))
         .style(|s| s.flex_col().width_full()),
-        Stack::horizontal((more, attribution)).style(|s| {
-            s.width_full()
-                .items_center()
-                .gap(8.0)
-                .margin_top(2.0)
-                .margin_bottom(-2.0)
-        }),
+        footer,
     ))
     .debug_name("description-clamped");
     let id = clamped.id();
@@ -2085,44 +2105,35 @@ fn cut_fade(cut: Memo<bool>) -> impl IntoView {
         })
 }
 
-/// A quiet word to press, as Show more under a long description: muted
-/// text that washes on hover, pressed by a click, and by Enter or Space
-/// once it has the keyboard.
-pub(crate) fn text_action(
-    label: impl Fn() -> String + 'static,
-    debug: &'static str,
-    action: impl Fn() + 'static,
-) -> impl IntoView {
-    let action: Rc<dyn Fn()> = Rc::new(action);
-    let click = action.clone();
-    Container::new(Label::derived(label).style(|s| {
-        s.font_size(theme::TEXT_META)
-            .font_weight(theme::weight_emphasis())
-            .color(theme::fg_muted())
-            .selectable(false)
-            .pointer_events_none()
-    }))
-    .on_event_stop(el::Click, move |_, _| click())
-    .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-        if matches!(key.code, Code::Enter | Code::Space) {
-            action();
-            EventPropagation::Stop
-        } else {
-            EventPropagation::Continue
-        }
-    })
-    .debug_name(debug)
-    .style(|s| {
-        clickable(s)
-            .height(26.0)
-            .items_center()
-            .flex_shrink(0.0_f32)
-            .padding_horiz(8.0)
-            .border_radius(theme::RADIUS)
-            .keyboard_navigable()
-            .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
-            .hover(|s| s.background(theme::canvas_hover()))
-    })
+/// A summary's byline, with the full model id on hover even when the
+/// name is too long to fit.
+fn summary_credit(model: String) -> impl IntoView {
+    let backend = threads::agent_backend("", &model);
+    let credit = Stack::horizontal((
+        Label::new("Summarized by").style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .color(theme::fg_subtle())
+                .flex_shrink(0.0_f32)
+                .selectable(false)
+        }),
+        icon_in(
+            move || crate::icons::agent_avatar_icon(backend, theme::fg_muted()),
+            theme::fg_muted,
+        )
+        .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32)),
+        Label::new(threads::model_label(&model)).style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .font_weight(theme::weight_emphasis())
+                .color(theme::fg_muted())
+                .selectable(false)
+                .min_width(0.0)
+                .text_ellipsis()
+        }),
+    ))
+    .style(|s| s.min_width(0.0).items_center().gap(5.0));
+    tip(credit, model)
+        .debug_name("description-summary-model")
+        .style(|s| s.min_width(0.0))
 }
 
 /// One conversation comment, with the reactions on it under.

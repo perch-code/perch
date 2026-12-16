@@ -2883,6 +2883,7 @@ mod tests {
     fn a_long_description_is_cut_until_show_more() {
         let (harness, _, _) = app_harness();
         assert!(!shown(&harness, "description-more"), "a short one is cut");
+        assert!(!shown(&harness, "description-footer"));
 
         let mut long = discussion();
         long.body = "A paragraph of the description.\n\n".repeat(40);
@@ -2934,6 +2935,7 @@ mod tests {
         settle(&mut harness);
         assert!(text(&harness) > 2.0 * crate::review::cards::DESCRIPTION_CLAMP);
         assert!(!shown(&harness, "description-more"));
+        assert!(!shown(&harness, "description-footer"));
     }
 
     fn deliver_summary(app: AppState, item_id: &str, body: &str, fresh: bool) {
@@ -3093,6 +3095,8 @@ mod tests {
 
     #[test]
     fn the_model_sits_opposite_show_more_and_show_less() {
+        use floem::prelude::{Code, Modifiers, NamedKey};
+
         let (mut harness, app, _) = app_harness();
         deliver_summary(
             app,
@@ -3106,18 +3110,31 @@ mod tests {
         settle(&mut harness);
         let root = harness.root_id();
         let more = find(root, "description-more").unwrap();
-        let model = find(root, "Summarized by Neon 4").unwrap();
+        let model = find(root, "description-summary-model").unwrap();
+        assert!(find(model, "Summarized by").is_some());
+        assert!(find(model, "Neon 4").is_some());
         let body = find(root, "description-text").unwrap();
         for label in ["Show more", "Show less"] {
             assert!(find(more, label).is_some());
             let text = body.get_visual_rect_no_clip();
             let credit = model.get_visual_rect_no_clip();
             let button = more.get_visual_rect_no_clip();
+            assert!((button.x0 - text.x0).abs() < 1.0);
             assert!(credit.y0 >= text.y1 && credit.x0 > button.x1);
             assert!((credit.x1 - text.x1).abs() < 1.0);
             assert!((credit.center().y - button.center().y).abs() < 1.0);
             if label == "Show more" {
-                click_on(&mut harness, more);
+                // One full key press should toggle the button exactly once.
+                more.request_focus();
+                harness.rebuild();
+                for up in [false, true] {
+                    harness.dispatch_event(key(
+                        Code::Enter,
+                        NamedKey::Enter,
+                        Modifiers::empty(),
+                        up,
+                    ));
+                }
                 settle(&mut harness);
             }
         }

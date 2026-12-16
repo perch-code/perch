@@ -998,12 +998,19 @@ pub(crate) fn action_button(
     enabled: impl Fn() -> bool + 'static,
     action: impl Fn() + 'static,
 ) -> impl View {
-    action_button_inner(None, label, debug, prominent, enabled, action)
+    action_button_inner(
+        None::<fn() -> SidebarIcon>,
+        label,
+        debug,
+        prominent,
+        enabled,
+        action,
+    )
 }
 
-/// An `action_button` with a leading glyph beside its label.
+/// An `action_button` whose leading glyph can change with its label.
 pub(crate) fn action_button_with_icon(
-    icon: SidebarIcon,
+    icon: impl Fn() -> SidebarIcon + 'static,
     label: impl Fn() -> String + 'static,
     debug: impl Into<String>,
     prominent: bool,
@@ -1014,7 +1021,7 @@ pub(crate) fn action_button_with_icon(
 }
 
 fn action_button_inner(
-    icon: Option<SidebarIcon>,
+    icon: Option<impl Fn() -> SidebarIcon + 'static>,
     label: impl Fn() -> String + 'static,
     debug: impl Into<String>,
     prominent: bool,
@@ -1061,7 +1068,7 @@ fn action_button_inner(
             };
             Stack::horizontal((
                 icon_in(
-                    move || icons::sidebar_icon(icon, glyph_color(source_enabled())),
+                    move || icons::sidebar_icon(icon(), glyph_color(source_enabled())),
                     move || glyph_color(color_enabled()),
                 )
                 .style(|s| {
