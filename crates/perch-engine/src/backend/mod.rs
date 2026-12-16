@@ -801,6 +801,10 @@ pub enum Command {
     UnlinkReviewDuplicate {
         finding_id: String,
     },
+    UseReviewAlternate {
+        finding_id: String,
+        observation_id: String,
+    },
     LoadAgentRuns {
         history_limit: usize,
     },
@@ -4334,6 +4338,13 @@ impl Backend {
         });
     }
 
+    pub fn use_review_alternate(&self, finding_id: &str, observation_id: &str) {
+        let _ = self.commands.send(Command::UseReviewAlternate {
+            finding_id: finding_id.to_string(),
+            observation_id: observation_id.to_string(),
+        });
+    }
+
     pub fn load_agent_runs(&self, history_limit: usize) {
         let _ = self.commands.send(Command::LoadAgentRuns { history_limit });
     }
@@ -6286,6 +6297,12 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 tokio::spawn(async move {
                     reviews::unlink_duplicate(&ctx, &finding_id).await;
                 });
+            }
+            Command::UseReviewAlternate {
+                finding_id,
+                observation_id,
+            } => {
+                reviews::use_alternate_as_draft(&ctx, &finding_id, &observation_id);
             }
             Command::LoadAgentRuns { history_limit } => {
                 send_agent_runs(&ctx, history_limit);

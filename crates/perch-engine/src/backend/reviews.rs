@@ -150,9 +150,90 @@ pub(super) fn link_duplicate(ctx: &Ctx, finding_id: &str, canonical_finding_id: 
     }
 }
 
+pub(super) fn use_alternate_as_draft(ctx: &Ctx, finding_id: &str, observation_id: &str) {
+    let obs = match cache(ctx, |cache| cache.load_observation(observation_id)) {
+        Ok(Some(obs)) => obs,
+        Ok(None) => {
+            ctx.notice("Could not find that review comment to use as draft".to_string());
+            return;
+        }
+        Err(error) => {
+            ctx.notice(format!("Could not load review comment: {error}"));
+            return;
+        }
+    };
+    let body = super::review_consolidation::format_observation_message(&obs);
+    match cache(ctx, |cache| {
+        cache.select_alternate_review_as_draft(finding_id, observation_id, &body, Timestamp::now())
+    }) {
+        Ok(finding) => {
+            let item_id = finding.item_id.clone();
+            ctx.send_threads(&item_id);
+            publish_finding(ctx, finding);
+        }
+        Err(error) => ctx.notice(format!("Could not use alternate review as draft: {error}")),
+    }
+}
+
 pub(super) async fn unlink_duplicate(ctx: &Ctx, finding_id: &str) {
     let evidence =
         user_action_evidence("Corrected the duplicate association from the finding card");
+    let loaded = match cache(ctx, |cache| cache.load_finding(finding_id)) {
+        Ok(finding) => finding,
+        Err(error) => {
+            ctx.notice(format!("Could not unlink duplicate finding: {error}"));
+            return;
+        }
+    };
+    let Some(loaded) = loaded else {
+        return;
+    };
+
+    if loaded.duplicate_of.is_none() {
+        let Some(selected_obs_id) = loaded.primary_observation_id.as_deref() else {
+            return;
+        };
+        let selected_obs = match cache(ctx, |cache| cache.load_observation(selected_obs_id)) {
+            Ok(Some(obs)) if obs.finding_id != loaded.id => obs,
+            Ok(_) => return,
+            Err(error) => {
+                ctx.notice(format!("Could not unlink duplicate finding: {error}"));
+                return;
+            }
+        };
+        let (restore_body, restore_as_draft) =
+            prepare_unlink_restore_for_observation(ctx, &loaded.item_id, &selected_obs)
+                .await
+                .unwrap_or_default();
+        match cache(ctx, |cache| {
+            cache.unlink_canonical_from_active_duplicate(
+                finding_id,
+                Some("Unlinked by the user in Perch"),
+                &evidence,
+                restore_body.as_deref(),
+                restore_as_draft,
+                Timestamp::now(),
+            )
+        }) {
+            Ok(updated) if !updated.is_empty() => {
+                ctx.send_threads(&loaded.item_id);
+                let mut groups = HashSet::new();
+                for finding in updated {
+                    if let Some(gid) = finding.created_group_id.clone() {
+                        groups.insert(gid);
+                    }
+                    publish_finding(ctx, finding);
+                }
+                for gid in groups {
+                    send_group(ctx, &gid);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => ctx.notice(format!("Could not unlink duplicate finding: {error}")),
+        }
+        return;
+    }
+
     // Prepare the restored opening message (and check whether it is still
     // draftable on the open PR) before mutating the database, in case linking
     // previously removed this finding's draft and left its thread empty.
@@ -171,19 +252,29 @@ pub(super) async fn unlink_duplicate(ctx: &Ctx, finding_id: &str) {
     }) {
         Ok((finding, previous_canonical)) => {
             let item_id = finding.item_id.clone();
-            let group_id = finding.created_group_id.clone();
+            let mut groups = HashSet::new();
+            if let Some(gid) = finding.created_group_id.clone() {
+                groups.insert(gid);
+            }
             ctx.send_threads(&item_id);
             publish_finding(ctx, finding);
-            if let Some(canonical_id) = previous_canonical {
+            let mut next_id = previous_canonical;
+            let mut visited = HashSet::new();
+            while let Some(canonical_id) = next_id {
+                if !visited.insert(canonical_id.clone()) {
+                    break;
+                }
                 if let Ok(Some(canonical)) = cache(ctx, |cache| cache.load_finding(&canonical_id)) {
-                    let canonical_group = canonical.created_group_id.clone();
-                    publish_finding(ctx, canonical);
-                    if let Some(gid) = canonical_group {
-                        send_group(ctx, &gid);
+                    next_id = canonical.duplicate_of.clone();
+                    if let Some(gid) = canonical.created_group_id.clone() {
+                        groups.insert(gid);
                     }
+                    publish_finding(ctx, canonical);
+                } else {
+                    break;
                 }
             }
-            if let Some(gid) = group_id {
+            for gid in groups {
                 send_group(ctx, &gid);
             }
         }
@@ -202,10 +293,18 @@ async fn prepare_unlink_restore(
     let Some(primary) = super::review_consolidation::primary_observation(&observations) else {
         return Ok((None, false));
     };
-    let body = super::review_consolidation::format_observation_message(primary);
-    let as_draft = match primary.anchor.as_ref() {
+    prepare_unlink_restore_for_observation(ctx, &finding.item_id, primary).await
+}
+
+async fn prepare_unlink_restore_for_observation(
+    ctx: &Ctx,
+    item_id: &str,
+    observation: &Observation,
+) -> Result<(Option<String>, bool), String> {
+    let body = super::review_consolidation::format_observation_message(observation);
+    let as_draft = match observation.anchor.as_ref() {
         Some(anchor) => match ctx.review_snapshots.open(&anchor.snapshot_id) {
-            Ok(Some(snapshot)) => match DraftLines::of(ctx, &finding.item_id, &snapshot).await {
+            Ok(Some(snapshot)) => match DraftLines::of(ctx, item_id, &snapshot).await {
                 Some(mut lines) => lines.takes(anchor).await,
                 None => false,
             },
@@ -287,9 +386,10 @@ fn summary_of(
     observations: &[Observation],
     duplicates: &[(Finding, Vec<Observation>)],
 ) -> Result<ReviewFindingSummary, String> {
-    let primary = super::review_consolidation::primary_observation(observations)
-        .or_else(|| observations.last());
+    let primary =
+        super::review_consolidation::active_primary_observation(&finding, observations, duplicates);
     let primary_id = primary.map(|o| o.id.as_str());
+    let primary_owner_finding_id = primary.map(|o| o.finding_id.as_str());
 
     let mut attempts: HashMap<String, ReviewerAttempt> = HashMap::new();
     let mut group_numbers: HashMap<String, Option<u64>> = HashMap::new();
@@ -365,38 +465,33 @@ fn summary_of(
         }
     };
     let mut other_reviews = Vec::new();
-    // On the canonical finding itself, keep at most the newest report per
-    // other `(backend, model)` so repeated reviews by the same model do not
-    // pile duplicate entries into the drawer (they are already captured in
-    // `seen_in_reviews`).
-    let mut own_by_model: HashMap<(String, String), AlternateReview> = HashMap::new();
-    for obs in observations {
-        if Some(obs.id.as_str()) == primary_id
-            || !super::review_consolidation::is_report_observation(obs)
-        {
-            continue;
-        }
-        let alt = build_alternate(&finding.id, obs, false);
-        if primary_model == Some((alt.backend.as_str(), alt.model.as_str())) {
-            continue;
-        }
-        own_by_model.insert((alt.backend.clone(), alt.model.clone()), alt);
-    }
-    other_reviews.extend(own_by_model.into_values());
-
-    // On each linked duplicate finding, keep the newest report per distinct
-    // `(backend, model)` so every linked finding stays visible and unlinkable
-    // without repeating the same reviewer across re-reviews.
-    for (dup, dup_obs) in duplicates {
-        let mut dup_by_model: HashMap<(String, String), AlternateReview> = HashMap::new();
-        for obs in dup_obs {
-            if !super::review_consolidation::is_report_observation(obs) {
+    // On the finding that owns the active/primary observation, keep at most
+    // the newest report per other `(backend, model)` so repeated reviews by
+    // the same model do not crowd the drawer (they are already captured in
+    // `seen_in_reviews`). On every other finding in the cluster, keep the
+    // newest report per distinct `(backend, model)` and allow unlinking.
+    let cluster_members = std::iter::once((finding.id.as_str(), observations)).chain(
+        duplicates
+            .iter()
+            .map(|(dup, dup_obs)| (dup.id.as_str(), dup_obs.as_slice())),
+    );
+    for (member_id, member_obs) in cluster_members {
+        let owns_primary = primary_owner_finding_id == Some(member_id);
+        let can_unlink = !owns_primary;
+        let mut by_model: HashMap<(String, String), AlternateReview> = HashMap::new();
+        for obs in member_obs {
+            if Some(obs.id.as_str()) == primary_id
+                || !super::review_consolidation::is_report_observation(obs)
+            {
                 continue;
             }
-            let alt = build_alternate(&dup.id, obs, true);
-            dup_by_model.insert((alt.backend.clone(), alt.model.clone()), alt);
+            let alt = build_alternate(member_id, obs, can_unlink);
+            if owns_primary && primary_model == Some((alt.backend.as_str(), alt.model.as_str())) {
+                continue;
+            }
+            by_model.insert((alt.backend.clone(), alt.model.clone()), alt);
         }
-        other_reviews.extend(dup_by_model.into_values());
+        other_reviews.extend(by_model.into_values());
     }
     other_reviews.sort_by(|a, b| {
         a.created_at
@@ -494,6 +589,7 @@ fn historical_finding_summaries(
         finding.dismissal_reason = None;
         finding.possible_duplicate_of = None;
         finding.duplicate_of = None;
+        finding.primary_observation_id = None;
         finding.last_verified_snapshot_id = None;
         finding.last_verified_head_sha = None;
         finding.last_checked_snapshot_id = None;

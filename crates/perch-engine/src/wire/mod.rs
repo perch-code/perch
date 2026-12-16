@@ -87,7 +87,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// 31: Quick Open can request workspace symbols and file outlines carry named symbols.
 /// 32: Review consolidation model/provider/effort settings and collapsed
 /// alternate review reports on `ReviewFindingSummary`.
-pub const PROTOCOL: u32 = 32;
+/// 33: `Command::UseReviewAlternate` swaps an alternate review into a finding's
+/// active draft and `Finding` carries `primary_observation_id`.
+pub const PROTOCOL: u32 = 33;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -85,7 +85,9 @@ pub fn notifications_cursor_key(forge_id: &str) -> String {
 /// its rows their handles again. It also moves each kept issue's `node_id`
 /// into its `handle`, which is all an issue keeps to act on it by.
 /// Version 48 keeps notification pins across the forge's replaceable snapshots.
-pub const SCHEMA_VERSION: u32 = 48;
+/// Version 49 tracks the reader's selected primary observation on consolidated
+/// review findings so swapping an alternate review into the draft persists.
+pub const SCHEMA_VERSION: u32 = 49;
 
 const NOTIFICATION_PIN_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS notification_pins (
@@ -696,6 +698,7 @@ fn initialize_schema(
             }
             46 => migration_comments::migrate_46_to_47(&tx)?,
             47 => tx.execute_batch(NOTIFICATION_PIN_SCHEMA)?,
+            48 => review_store::add_finding_primary_observation(&tx)?,
             other => return Err(CacheError::UnsupportedSchema { found: other }),
         }
         from += 1;
@@ -9319,6 +9322,43 @@ mod tests {
                 "SELECT EXISTS(
                      SELECT 1 FROM pragma_table_info('review_snapshots')
                      WHERE name='worktree_parent_sha'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_column);
+    }
+
+    #[test]
+    fn schema_48_gains_finding_primary_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perch.db");
+        {
+            let cache = Cache::open(&path, None).unwrap();
+            cache
+                .conn
+                .execute(
+                    "ALTER TABLE review_findings DROP COLUMN primary_observation_id",
+                    [],
+                )
+                .unwrap();
+            cache.set_meta("schema_version", "48").unwrap();
+        }
+        let (cache, outcome) = Cache::open_with_outcome(&path, None).unwrap();
+        assert_eq!(
+            outcome,
+            CacheOpen::Migrated {
+                from: 48,
+                to: SCHEMA_VERSION
+            }
+        );
+        let has_column: bool = cache
+            .conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM pragma_table_info('review_findings')
+                     WHERE name='primary_observation_id'
                  )",
                 [],
                 |row| row.get(0),

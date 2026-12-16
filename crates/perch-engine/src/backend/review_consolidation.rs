@@ -221,16 +221,11 @@ struct RawConsolidationGroup {
 /// creating a finding message during ingestion and when checking or promoting
 /// it during consolidation.
 pub(super) fn format_finding_message(severity: FindingSeverity, title: &str, body: &str) -> String {
-    format!(
-        "**{} · {}**\n\n{}",
-        stored_severity_label(severity),
-        title,
-        body
-    )
+    perch_core::format_finding_message(severity, title, body)
 }
 
 pub(super) fn format_observation_message(obs: &Observation) -> String {
-    format_finding_message(obs.severity, &obs.title, &obs.body)
+    obs.formatted_message()
 }
 
 fn ordered_pair(a: &str, b: &str) -> (String, String) {
@@ -269,21 +264,8 @@ fn load_unlinked_pairs_for(
     Ok(pairs)
 }
 
-pub(super) fn stored_severity_label(severity: FindingSeverity) -> &'static str {
-    match severity {
-        FindingSeverity::Critical => "Critical",
-        FindingSeverity::High => "High",
-        FindingSeverity::Medium => "Medium",
-        FindingSeverity::Low => "Low",
-        FindingSeverity::Note | FindingSeverity::Unknown => "Note",
-    }
-}
-
 pub(super) fn is_report_observation(obs: &Observation) -> bool {
-    matches!(
-        obs.kind,
-        ObservationKind::Reported | ObservationKind::VerifiedPresent
-    ) && !obs.source_output_id.starts_with("verification:")
+    obs.is_report()
 }
 
 /// The newest real reviewer report observation (ignoring prior-finding
@@ -309,6 +291,27 @@ pub(super) fn primary_observation(observations: &[Observation]) -> Option<&Obser
                 .find(|o| o.kind == ObservationKind::Reported)
         })
         .or_else(|| observations.iter().find(|o| is_report_observation(o)))
+}
+
+/// Which observation currently supplies a finding's active wording and
+/// primary attribution: an observation explicitly chosen by the reader via
+/// "Use as draft" (on either this finding or a linked duplicate), else the
+/// finding's default primary observation.
+pub(super) fn active_primary_observation<'a>(
+    finding: &Finding,
+    observations: &'a [Observation],
+    duplicates: &'a [(Finding, Vec<Observation>)],
+) -> Option<&'a Observation> {
+    if let Some(selected_id) = finding.primary_observation_id.as_deref() {
+        if let Some(obs) = observations
+            .iter()
+            .chain(duplicates.iter().flat_map(|(_, dup_obs)| dup_obs.iter()))
+            .find(|o| o.id == selected_id && is_report_observation(o))
+        {
+            return Some(obs);
+        }
+    }
+    primary_observation(observations).or_else(|| observations.last())
 }
 
 /// Whether a finding's thread is locked against automatic linking or message
@@ -428,7 +431,9 @@ pub(super) fn gather_input(
         let thread = threads.get(&finding.thread_id);
         let has_pr_draft =
             !dismissed && thread.is_some_and(|t| t.messages.iter().any(|m| m.is_draft()));
-        let locked = dismissed || is_finding_locked(thread, primary);
+        let locked = dismissed
+            || finding.primary_observation_id.is_some()
+            || is_finding_locked(thread, primary);
 
         let finding_idx = candidates.len();
         let finding_alias = format!("F{}", finding_idx + 1);
@@ -925,6 +930,7 @@ async fn commit_plan(
             .ok_or_else(|| "The local database is unavailable".to_string())?
             .map_err(|e| e.to_string())?;
         let winner_locked = winner.disposition == FindingDisposition::Dismissed
+            || winner.primary_observation_id.is_some()
             || is_finding_locked(
                 threads.get(&winner.thread_id),
                 primary_observation(&winner_obs),
@@ -949,7 +955,9 @@ async fn commit_plan(
                 .with_cache(|c| c.list_finding_observations(&dup.id))
                 .ok_or_else(|| "The local database is unavailable".to_string())?
                 .map_err(|e| e.to_string())?;
-            if is_finding_locked(threads.get(&dup.thread_id), primary_observation(&dup_obs)) {
+            if dup.primary_observation_id.is_some()
+                || is_finding_locked(threads.get(&dup.thread_id), primary_observation(&dup_obs))
+            {
                 continue;
             }
             safe_dupes.push(dup.id);
@@ -1091,6 +1099,7 @@ mod tests {
             dismissal_reason: None,
             possible_duplicate_of: None,
             duplicate_of: None,
+            primary_observation_id: None,
             last_verified_snapshot_id: Some("s1".into()),
             last_verified_head_sha: Some("abc".into()),
             last_checked_snapshot_id: Some("s1".into()),
@@ -2199,6 +2208,518 @@ mod tests {
             cluster.winner_finding_id, "f-neon",
             "expected the clearest, most actionable explanation (f-neon) to win"
         );
+    }
+
+    #[tokio::test]
+    async fn use_alternate_review_as_draft_swaps_attribution_body_and_other_reviews() {
+        use perch_core::{
+            FindingTarget, NewFinding, NewObservation, NewReviewerAttempt, ReconciledObservation,
+            ReviewAdmission, ReviewIngestion, ReviewResultKind, ReviewSnapshot,
+            ReviewThreadMessage, ReviewVerificationInput, ReviewerPhase, StoredReviewerOutput,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _rx) = super::super::tests::ctx(dir.path(), &super::super::tests::nowhere(), &[]);
+        let item = super::super::tests::store_pull(&ctx, 102);
+        let at = |s: i64| stamp(s);
+
+        ctx.with_cache(|c| {
+            c.admit_review_group(&ReviewAdmission {
+                group_id: "g1".into(),
+                snapshot: ReviewSnapshot {
+                    id: "s1".into(),
+                    item_id: item.id.clone(),
+                    repository: item.repo.display_name().to_owned(),
+                    branch_label: Some("main".into()),
+                    requested_base_ref: "main".into(),
+                    base_tip_sha: "base".into(),
+                    merge_base_sha: "mb".into(),
+                    head_sha: "head1".into(),
+                    dirty_edits_excluded: false,
+                    retention_key: "rk1".into(),
+                    retained_ref: None,
+                    manifest_path: None,
+                    diff_path: None,
+                    created_at: at(1),
+                    worktree_parent_sha: None,
+                },
+                attempts: vec![
+                    NewReviewerAttempt {
+                        id: "att-neon".into(),
+                        run_id: None,
+                        backend: "gemini".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "gemini-4-neon".into(),
+                        effort: "xhigh".into(),
+                        adapter_version: "1".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(1),
+                    },
+                    NewReviewerAttempt {
+                        id: "att-astra".into(),
+                        run_id: None,
+                        backend: "codex".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "codex-astra-6-3".into(),
+                        effort: "max".into(),
+                        adapter_version: "1".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(1),
+                    },
+                    NewReviewerAttempt {
+                        id: "att-claude".into(),
+                        run_id: None,
+                        backend: "claude-code".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "opus".into(),
+                        effort: "high".into(),
+                        adapter_version: "1".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(1),
+                    },
+                ],
+                instructions: None,
+                admitted_at: at(1),
+            })
+            .unwrap();
+            c.transition_review_group("g1", ReviewGroupStatus::Reviewing, at(1))
+                .unwrap();
+
+            for (idx, (att_id, fid, tid, oid, sev, title, body, line)) in [
+                (
+                    "att-neon",
+                    "f-neon",
+                    "t-neon",
+                    "obs-neon",
+                    FindingSeverity::High,
+                    "Neon flush test title",
+                    "Neon explanation of the concurrency test.",
+                    1264u32,
+                ),
+                (
+                    "att-astra",
+                    "f-astra",
+                    "t-astra",
+                    "obs-astra",
+                    FindingSeverity::Medium,
+                    "Make the concurrency test distinguish actual flush coalescing",
+                    "Codex detailed explanation of WAL flush coalescing.",
+                    5711u32,
+                ),
+                (
+                    "att-claude",
+                    "f-claude",
+                    "t-claude",
+                    "obs-claude",
+                    FindingSeverity::Low,
+                    "Claude flush test title",
+                    "Claude explanation of the concurrency test.",
+                    1270u32,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let t = at(2 + idx as i64);
+                c.transition_reviewer_attempt(att_id, ReviewerPhase::Reviewing, t)
+                    .unwrap();
+                c.save_reviewer_output(&StoredReviewerOutput {
+                    attempt_id: att_id.into(),
+                    output_id: format!("out-{idx}"),
+                    raw_result: body.into(),
+                    diagnostics: None,
+                    verification_input: ReviewVerificationInput::default(),
+                    saved_at: t,
+                })
+                .unwrap();
+                c.ingest_review_output(&ReviewIngestion {
+                    attempt_id: att_id.into(),
+                    output_id: format!("out-{idx}"),
+                    result_kind: ReviewResultKind::Findings,
+                    observations: vec![ReconciledObservation {
+                        finding: FindingTarget::New(Box::new(NewFinding {
+                            id: fid.into(),
+                            stable_key: format!("key-{fid}"),
+                            thread_id: tid.into(),
+                            initial_message: ReviewThreadMessage {
+                                id: format!("msg-{oid}"),
+                                body: format_finding_message(sev, title, body),
+                            },
+                            draft: true,
+                            possible_duplicate_of: None,
+                            possible_duplicate_evidence: ReviewEvidence::default(),
+                        })),
+                        observation: NewObservation {
+                            id: oid.into(),
+                            source_output_id: format!("src:{oid}"),
+                            kind: ObservationKind::Reported,
+                            title: title.into(),
+                            body: body.into(),
+                            severity: sev,
+                            anchor: Some(ReviewAnchor {
+                                snapshot_id: "s1".into(),
+                                path: "slatedb/src/db.rs".into(),
+                                side: Side::Right,
+                                start_line: line,
+                                end_line: line + 5,
+                                commit_sha: "head1".into(),
+                                blob_sha: "blob1".into(),
+                            }),
+                            evidence: ReviewEvidence::default(),
+                            additional_message: None,
+                            created_at: t,
+                        },
+                    }],
+                    anchor_mappings: Vec::new(),
+                    completed_at: t,
+                })
+                .unwrap();
+            }
+            c.consolidate_finding_cluster(
+                &FindingConsolidation {
+                    winner_finding_id: "f-neon".into(),
+                    promote_observation: None,
+                    duplicate_finding_ids: vec!["f-astra".into(), "f-claude".into()],
+                    reason: "Same test gap".into(),
+                    evidence: ReviewEvidence::default(),
+                },
+                at(10),
+            )
+            .unwrap();
+        });
+
+        // Initially Neon is primary and Codex + Claude are in other_reviews.
+        let (_, _, _, before) = reviews::dashboard(&ctx, &item.id).await.unwrap();
+        let before_neon = before.iter().find(|s| s.finding.id == "f-neon").unwrap();
+        assert_eq!(before_neon.attributions[0].0, "gemini");
+        assert_eq!(before_neon.severity, FindingSeverity::High);
+        assert_eq!(
+            before_neon
+                .other_reviews
+                .iter()
+                .map(|r| r.observation_id.as_str())
+                .collect::<Vec<_>>(),
+            ["obs-astra", "obs-claude"]
+        );
+
+        // User hits "Use as draft" on Codex.
+        reviews::use_alternate_as_draft(&ctx, "f-neon", "obs-astra");
+
+        // Draft body updates to Codex's wording in place on t-neon.
+        let drafts = ctx
+            .with_cache(|c| c.load_drafts(&item.id).unwrap())
+            .unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].thread_id, "t-neon");
+        assert_eq!(
+            drafts[0].body,
+            "**Medium · Make the concurrency test distinguish actual flush coalescing**\n\nCodex detailed explanation of WAL flush coalescing."
+        );
+
+        // Header switches to Codex first with Codex's severity/title, and Neon moves into other_reviews!
+        let (_, _, _, after_swap) = reviews::dashboard(&ctx, &item.id).await.unwrap();
+        let swapped = after_swap
+            .iter()
+            .find(|s| s.finding.id == "f-neon")
+            .unwrap();
+        assert_eq!(swapped.attributions.len(), 3);
+        assert_eq!(swapped.attributions[0].0, "codex");
+        assert_eq!(swapped.severity, FindingSeverity::Medium);
+        assert_eq!(
+            swapped.title,
+            "Make the concurrency test distinguish actual flush coalescing"
+        );
+        assert_eq!(swapped.backend.as_deref(), Some("codex"));
+        assert_eq!(swapped.model.as_deref(), Some("codex-astra-6-3"));
+        assert_eq!(
+            swapped
+                .other_reviews
+                .iter()
+                .map(|r| (
+                    r.finding_id.as_str(),
+                    r.observation_id.as_str(),
+                    r.can_unlink
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("f-neon", "obs-neon", true),
+                ("f-claude", "obs-claude", true)
+            ]
+        );
+
+        // Selecting an alternate locks the finding against future automatic overwriting.
+        let locked_input = gather_input(&ctx, &item.id, "g1").unwrap();
+        assert!(
+            locked_input.is_none()
+                || locked_input
+                    .unwrap()
+                    .candidates
+                    .iter()
+                    .find(|c| c.finding.id == "f-neon")
+                    .is_none_or(|c| c.locked)
+        );
+
+        // Swapping back to Neon restores Neon up top and puts Codex back into other_reviews.
+        reviews::use_alternate_as_draft(&ctx, "f-neon", "obs-neon");
+        let (_, _, _, after_back) = reviews::dashboard(&ctx, &item.id).await.unwrap();
+        let back = after_back
+            .iter()
+            .find(|s| s.finding.id == "f-neon")
+            .unwrap();
+        assert_eq!(back.attributions[0].0, "gemini");
+        assert_eq!(back.severity, FindingSeverity::High);
+        assert_eq!(
+            back.other_reviews
+                .iter()
+                .map(|r| r.observation_id.as_str())
+                .collect::<Vec<_>>(),
+            ["obs-astra", "obs-claude"]
+        );
+
+        // Swap to Codex again, then unlink Neon (the original canonical) from the drawer.
+        reviews::use_alternate_as_draft(&ctx, "f-neon", "obs-astra");
+        reviews::unlink_duplicate(&ctx, "f-neon").await;
+
+        let (_, _, _, after_unlink) = reviews::dashboard(&ctx, &item.id).await.unwrap();
+        let neon_alone = after_unlink
+            .iter()
+            .find(|s| s.finding.id == "f-neon")
+            .unwrap();
+        assert_eq!(neon_alone.finding.duplicate_of, None);
+        assert_eq!(neon_alone.attributions.len(), 1);
+        assert_eq!(neon_alone.attributions[0].0, "gemini");
+        assert!(neon_alone.other_reviews.is_empty());
+
+        let codex_promoted = after_unlink
+            .iter()
+            .find(|s| s.finding.id == "f-astra")
+            .unwrap();
+        assert_eq!(codex_promoted.finding.duplicate_of, None);
+        assert_eq!(codex_promoted.attributions.len(), 2);
+        assert_eq!(codex_promoted.attributions[0].0, "codex");
+        assert_eq!(
+            codex_promoted
+                .other_reviews
+                .iter()
+                .map(|r| r.finding_id.as_str())
+                .collect::<Vec<_>>(),
+            ["f-claude"]
+        );
+
+        let threads = ctx
+            .with_cache(|c| c.load_comment_threads(&item.id).unwrap())
+            .unwrap();
+        assert!(
+            threads.iter().find(|t| t.id == "t-neon").unwrap().messages[0]
+                .body
+                .contains("Neon flush test title")
+        );
+        assert!(
+            threads.iter().find(|t| t.id == "t-astra").unwrap().messages[0]
+                .body
+                .contains("Make the concurrency test distinguish actual flush coalescing")
+        );
+    }
+
+    #[tokio::test]
+    async fn use_alternate_review_as_draft_works_for_same_finding_observations() {
+        use perch_core::{
+            FindingTarget, NewFinding, NewObservation, NewReviewerAttempt, ReconciledObservation,
+            ReviewAdmission, ReviewIngestion, ReviewResultKind, ReviewSnapshot,
+            ReviewThreadMessage, ReviewVerificationInput, ReviewerPhase, StoredReviewerOutput,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _rx) = super::super::tests::ctx(dir.path(), &super::super::tests::nowhere(), &[]);
+        let item = super::super::tests::store_pull(&ctx, 103);
+        let at = |s: i64| stamp(s);
+
+        ctx.with_cache(|c| {
+            c.admit_review_group(&ReviewAdmission {
+                group_id: "g1".into(),
+                snapshot: ReviewSnapshot {
+                    id: "s1".into(),
+                    item_id: item.id.clone(),
+                    repository: item.repo.display_name().to_owned(),
+                    branch_label: Some("main".into()),
+                    requested_base_ref: "main".into(),
+                    base_tip_sha: "base".into(),
+                    merge_base_sha: "mb".into(),
+                    head_sha: "head1".into(),
+                    dirty_edits_excluded: false,
+                    retention_key: "rk1".into(),
+                    retained_ref: None,
+                    manifest_path: None,
+                    diff_path: None,
+                    created_at: at(1),
+                    worktree_parent_sha: None,
+                },
+                attempts: vec![
+                    NewReviewerAttempt {
+                        id: "att-neon".into(),
+                        run_id: None,
+                        backend: "gemini".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "gemini-4-neon".into(),
+                        effort: "xhigh".into(),
+                        adapter_version: "1".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(1),
+                    },
+                    NewReviewerAttempt {
+                        id: "att-astra".into(),
+                        run_id: None,
+                        backend: "codex".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "codex-astra-6-3".into(),
+                        effort: "max".into(),
+                        adapter_version: "1".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(1),
+                    },
+                ],
+                instructions: None,
+                admitted_at: at(1),
+            })
+            .unwrap();
+            c.transition_review_group("g1", ReviewGroupStatus::Reviewing, at(1))
+                .unwrap();
+
+            c.transition_reviewer_attempt("att-neon", ReviewerPhase::Reviewing, at(2))
+                .unwrap();
+            c.save_reviewer_output(&StoredReviewerOutput {
+                attempt_id: "att-neon".into(),
+                output_id: "out-1".into(),
+                raw_result: "neon".into(),
+                diagnostics: None,
+                verification_input: ReviewVerificationInput::default(),
+                saved_at: at(2),
+            })
+            .unwrap();
+            c.ingest_review_output(&ReviewIngestion {
+                attempt_id: "att-neon".into(),
+                output_id: "out-1".into(),
+                result_kind: ReviewResultKind::Findings,
+                observations: vec![ReconciledObservation {
+                    finding: FindingTarget::New(Box::new(NewFinding {
+                        id: "f-shared".into(),
+                        stable_key: "key-shared".into(),
+                        thread_id: "t-shared".into(),
+                        initial_message: ReviewThreadMessage {
+                            id: "msg-shared".into(),
+                            body: format_finding_message(
+                                FindingSeverity::High,
+                                "Neon title",
+                                "Neon body",
+                            ),
+                        },
+                        draft: true,
+                        possible_duplicate_of: None,
+                        possible_duplicate_evidence: ReviewEvidence::default(),
+                    })),
+                    observation: NewObservation {
+                        id: "obs-neon".into(),
+                        source_output_id: "src:neon".into(),
+                        kind: ObservationKind::Reported,
+                        title: "Neon title".into(),
+                        body: "Neon body".into(),
+                        severity: FindingSeverity::High,
+                        anchor: Some(ReviewAnchor {
+                            snapshot_id: "s1".into(),
+                            path: "src/lib.rs".into(),
+                            side: Side::Right,
+                            start_line: 10,
+                            end_line: 12,
+                            commit_sha: "head1".into(),
+                            blob_sha: "blob1".into(),
+                        }),
+                        evidence: ReviewEvidence::default(),
+                        additional_message: None,
+                        created_at: at(2),
+                    },
+                }],
+                anchor_mappings: Vec::new(),
+                completed_at: at(2),
+            })
+            .unwrap();
+
+            c.transition_reviewer_attempt("att-astra", ReviewerPhase::Reviewing, at(3))
+                .unwrap();
+            c.save_reviewer_output(&StoredReviewerOutput {
+                attempt_id: "att-astra".into(),
+                output_id: "out-2".into(),
+                raw_result: "codex".into(),
+                diagnostics: None,
+                verification_input: ReviewVerificationInput::default(),
+                saved_at: at(3),
+            })
+            .unwrap();
+            c.ingest_review_output(&ReviewIngestion {
+                attempt_id: "att-astra".into(),
+                output_id: "out-2".into(),
+                result_kind: ReviewResultKind::Findings,
+                observations: vec![ReconciledObservation {
+                    finding: FindingTarget::Existing {
+                        finding_id: "f-shared".into(),
+                    },
+                    observation: NewObservation {
+                        id: "obs-astra".into(),
+                        source_output_id: "src:astra".into(),
+                        kind: ObservationKind::VerifiedPresent,
+                        title: "Codex title".into(),
+                        body: "Codex body".into(),
+                        severity: FindingSeverity::Medium,
+                        anchor: Some(ReviewAnchor {
+                            snapshot_id: "s1".into(),
+                            path: "src/lib.rs".into(),
+                            side: Side::Right,
+                            start_line: 10,
+                            end_line: 12,
+                            commit_sha: "head1".into(),
+                            blob_sha: "blob1".into(),
+                        }),
+                        evidence: ReviewEvidence::default(),
+                        additional_message: None,
+                        created_at: at(3),
+                    },
+                }],
+                anchor_mappings: Vec::new(),
+                completed_at: at(3),
+            })
+            .unwrap();
+        });
+
+        reviews::use_alternate_as_draft(&ctx, "f-shared", "obs-astra");
+
+        let (_, _, _, summaries) = reviews::dashboard(&ctx, &item.id).await.unwrap();
+        let shared = summaries
+            .iter()
+            .find(|s| s.finding.id == "f-shared")
+            .unwrap();
+        assert_eq!(shared.attributions[0].0, "codex");
+        assert_eq!(shared.severity, FindingSeverity::Medium);
+        assert_eq!(shared.title, "Codex title");
+        assert_eq!(
+            shared
+                .other_reviews
+                .iter()
+                .map(|r| (
+                    r.finding_id.as_str(),
+                    r.observation_id.as_str(),
+                    r.can_unlink
+                ))
+                .collect::<Vec<_>>(),
+            [("f-shared", "obs-neon", false)]
+        );
+        let drafts = ctx
+            .with_cache(|c| c.load_drafts(&item.id).unwrap())
+            .unwrap();
+        assert_eq!(drafts[0].body, "**Medium · Codex title**\n\nCodex body");
     }
 
     fn find_on_path(bin: &str) -> Option<String> {

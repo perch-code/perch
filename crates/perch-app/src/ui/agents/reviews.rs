@@ -1188,6 +1188,7 @@ mod tests {
                 dismissal_reason: None,
                 possible_duplicate_of: None,
                 duplicate_of: None,
+                primary_observation_id: None,
                 last_verified_snapshot_id: None,
                 last_verified_head_sha: None,
                 last_checked_snapshot_id: None,

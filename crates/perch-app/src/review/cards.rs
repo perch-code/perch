@@ -4974,31 +4974,34 @@ pub(crate) fn other_reviews(
             return None;
         }
         let historical = state.historical_review.with(Option::is_some);
-        let item_id = state
-            .item
-            .with(|item| item.as_ref().map(|item| item.id.clone()));
-        let draft_target = (!historical)
-            .then(|| {
-                let item_id = item_id?;
-                state.comment_threads.with(|threads| {
-                    let thread = threads.iter().find(|t| t.id == summary_thread)?;
-                    let draft = thread.messages.iter().find(|m| m.is_draft())?;
-                    Some((item_id, thread.anchor.clone(), draft.id.clone()))
-                })
-            })
-            .flatten();
+        let can_use_as_draft = !historical
+            && state.comment_threads.with(|threads| {
+                threads
+                    .iter()
+                    .find(|t| t.id == summary_thread)
+                    .and_then(|t| t.messages.first())
+                    .is_some_and(|m| m.is_draft())
+            });
         Some((
+            summary.finding.id,
             summary.other_reviews,
             summary.original_review_number,
             historical,
-            draft_target,
+            can_use_as_draft,
         ))
     });
     let has_any = Memo::new(move |_| data.with(Option::is_some));
     dyn_container(
         move || data.get(),
         move |entry| {
-            let Some((reviews, original_review, historical, draft_target)) = entry else {
+            let Some((
+                canonical_finding_id,
+                reviews,
+                original_review,
+                historical,
+                can_use_as_draft,
+            )) = entry
+            else {
                 return Empty::new().into_any();
             };
             let count = reviews.len();
@@ -5065,7 +5068,7 @@ pub(crate) fn other_reviews(
             });
 
             let list_backend = backend.clone();
-            let list_thread = thread_id.clone();
+            let list_finding = canonical_finding_id;
             let list = dyn_container(
                 move || expanded.get(),
                 move |is_open| {
@@ -5076,11 +5079,11 @@ pub(crate) fn other_reviews(
                         alternate_review_row(
                             state,
                             list_backend.clone(),
-                            list_thread.clone(),
+                            list_finding.clone(),
                             alt,
                             original_review,
                             historical,
-                            draft_target.clone(),
+                            can_use_as_draft,
                             inset,
                         )
                     });
@@ -5111,11 +5114,11 @@ pub(crate) fn other_reviews(
 fn alternate_review_row(
     state: ReviewState,
     backend: Rc<Backend>,
-    thread_id: String,
+    canonical_finding_id: String,
     alt: AlternateReview,
     original_review: Option<u64>,
     historical: bool,
-    draft_target: Option<(String, Option<Anchor>, String)>,
+    can_use_as_draft: bool,
     inset: f64,
 ) -> floem::AnyView {
     let reviewer = threads::agent_name(&alt.backend, &alt.model, &alt.effort);
@@ -5134,22 +5137,16 @@ fn alternate_review_row(
         }
     });
 
-    let use_as_draft = match draft_target {
-        Some((item_id, anchor, message_id)) => {
-            let save_backend = backend.clone();
-            let draft_body = formatted.clone();
-            quiet_action("Use as draft", "other-review-use-draft", move || {
-                save_backend.save_draft(
-                    &item_id,
-                    Some(thread_id.clone()),
-                    anchor.clone(),
-                    &draft_body,
-                    Some(message_id.clone()),
-                );
-            })
-            .into_any()
-        }
-        None => absent(),
+    let use_as_draft = if can_use_as_draft {
+        let use_backend = backend.clone();
+        let finding_id = canonical_finding_id;
+        let observation_id = alt.observation_id.clone();
+        quiet_action("Use as draft", "other-review-use-draft", move || {
+            use_backend.use_review_alternate(&finding_id, &observation_id);
+        })
+        .into_any()
+    } else {
+        absent()
     };
     let copy_text = formatted.clone();
     let copy = quiet_action("Copy", "other-review-copy", move || {
@@ -5640,6 +5637,7 @@ mod tests {
             dismissal_reason: None,
             possible_duplicate_of: None,
             duplicate_of: None,
+            primary_observation_id: None,
             last_verified_snapshot_id: None,
             last_verified_head_sha: Some("d1dc594".into()),
             last_checked_snapshot_id: None,

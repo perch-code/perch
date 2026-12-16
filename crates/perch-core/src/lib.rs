@@ -80,12 +80,13 @@ pub use reactions::{ReactionGroup, ReactionKind, Reactions};
 pub use references::IssueReference;
 pub use reviewers::{RequestedReviewers, MAX_REVIEWERS};
 pub use reviews::{
-    AnchorMapping, AnchorMappingMethod, AnchorMappingStatus, DeletedReviewHistory, Finding,
-    FindingAuditAction, FindingAuditEntry, FindingDisposition, FindingSeverity, FindingTarget,
-    FindingVerification, NewFinding, NewObservation, NewReviewerAttempt, Observation,
-    ObservationKind, ReconciledObservation, ReviewAdmission, ReviewAnchor, ReviewEvidence,
-    ReviewEvidenceSpan, ReviewGroup, ReviewGroupStatus, ReviewIngestion, ReviewIngestionResult,
-    ReviewIngestionState, ReviewPreference, ReviewResultKind, ReviewSnapshot, ReviewThreadMessage,
+    format_finding_message, stored_severity_label, AnchorMapping, AnchorMappingMethod,
+    AnchorMappingStatus, DeletedReviewHistory, Finding, FindingAuditAction, FindingAuditEntry,
+    FindingDisposition, FindingSeverity, FindingTarget, FindingVerification, NewFinding,
+    NewObservation, NewReviewerAttempt, Observation, ObservationKind, ReconciledObservation,
+    ReviewAdmission, ReviewAnchor, ReviewEvidence, ReviewEvidenceSpan, ReviewGroup,
+    ReviewGroupStatus, ReviewIngestion, ReviewIngestionResult, ReviewIngestionState,
+    ReviewPreference, ReviewResultKind, ReviewSnapshot, ReviewThreadMessage,
     ReviewVerificationInput, ReviewerAttempt, ReviewerOutputSave, ReviewerPhase,
     StoredReviewerOutput, MAX_REVIEW_VERIFICATION_FINDINGS,
 };

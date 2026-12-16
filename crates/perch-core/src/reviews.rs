@@ -362,6 +362,12 @@ pub struct Finding {
     pub dismissal_reason: Option<String>,
     pub possible_duplicate_of: Option<String>,
     pub duplicate_of: Option<String>,
+    /// Report observation explicitly chosen by the reader to supply this
+    /// finding's active draft text and primary attribution (either on this
+    /// finding itself or on one of its linked `duplicate_of` findings).
+    /// `None` uses the finding's own default primary observation.
+    #[serde(default)]
+    pub primary_observation_id: Option<String>,
     pub last_verified_snapshot_id: Option<String>,
     pub last_verified_head_sha: Option<String>,
     pub last_checked_snapshot_id: Option<String>,
@@ -426,6 +432,44 @@ pub struct Observation {
     pub evidence: ReviewEvidence,
     pub message_id: Option<String>,
     pub created_at: Timestamp,
+}
+
+impl Observation {
+    /// Whether this observation is a real reviewer report rather than a
+    /// prior-finding verification or disagreement note.
+    pub fn is_report(&self) -> bool {
+        matches!(
+            self.kind,
+            ObservationKind::Reported | ObservationKind::VerifiedPresent
+        ) && !self.source_output_id.starts_with("verification:")
+    }
+
+    /// Opening comment body formatted from this observation's severity, title,
+    /// and body.
+    pub fn formatted_message(&self) -> String {
+        format_finding_message(self.severity, &self.title, &self.body)
+    }
+}
+
+/// Stored severity label used in formatted finding comment headers.
+pub fn stored_severity_label(severity: FindingSeverity) -> &'static str {
+    match severity {
+        FindingSeverity::Critical => "Critical",
+        FindingSeverity::High => "High",
+        FindingSeverity::Medium => "Medium",
+        FindingSeverity::Low => "Low",
+        FindingSeverity::Note | FindingSeverity::Unknown => "Note",
+    }
+}
+
+/// Single source of truth for a finding's opening comment body.
+pub fn format_finding_message(severity: FindingSeverity, title: &str, body: &str) -> String {
+    format!(
+        "**{} · {}**\n\n{}",
+        stored_severity_label(severity),
+        title,
+        body
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]

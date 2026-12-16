@@ -9424,6 +9424,7 @@ mod tests {
                     dismissal_reason: None,
                     possible_duplicate_of: None,
                     duplicate_of: None,
+                    primary_observation_id: None,
                     last_verified_snapshot_id: None,
                     last_verified_head_sha: None,
                     last_checked_snapshot_id: None,
@@ -10977,6 +10978,7 @@ mod tests {
                     dismissal_reason: None,
                     possible_duplicate_of: None,
                     duplicate_of: None,
+                    primary_observation_id: None,
                     last_verified_snapshot_id: None,
                     last_verified_head_sha: None,
                     last_checked_snapshot_id: None,
@@ -11020,14 +11022,24 @@ mod tests {
         );
 
         let (backend, mut commands) = crate::backend::Backend::recording();
-        let view = cards::other_reviews(
-            app,
-            state,
-            Rc::new(backend),
-            draft_thread.id.clone(),
-            ThreadFace::Card,
-        )
-        .style(|s| s.width(640.0));
+        let backend = Rc::new(backend);
+        let view = Stack::vertical((
+            cards::finding_controls(
+                app,
+                state,
+                backend.clone(),
+                draft_thread.id.clone(),
+                theme::THREAD_INSET,
+            ),
+            cards::other_reviews(
+                app,
+                state,
+                backend,
+                draft_thread.id.clone(),
+                ThreadFace::Card,
+            ),
+        ))
+        .style(|s| s.flex_col().width(640.0));
         let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 500.0);
         harness.rebuild();
         harness.paint();
@@ -11035,6 +11047,7 @@ mod tests {
         // Collapsed by default: toggle bar is shown, alternate review list is not.
         assert!(shown(&harness, "other-reviews-toggle"));
         assert!(!shown(&harness, "other-reviews-list"));
+        assert!(shown(&harness, "Gemini Neon 4 (xhigh), Claude Opus (high)"));
 
         // Expanding reveals the alternate review row, Use as draft, and Unlink.
         click(&mut harness, "other-reviews-toggle");
@@ -11047,28 +11060,77 @@ mod tests {
 
         click(&mut harness, "other-review-use-draft");
         match commands.try_recv() {
-            Ok(Command::SaveDraft {
-                item_id,
-                thread_id,
-                editing,
-                body,
-                ..
+            Ok(Command::UseReviewAlternate {
+                finding_id,
+                observation_id,
             }) => {
-                assert_eq!(item_id, "item-1");
-                assert_eq!(thread_id.as_deref(), Some("finding-1"));
-                assert_eq!(editing.as_deref(), Some("draft-1"));
-                assert_eq!(
-                    body,
-                    "**Medium · Claude alternate title**\n\nClaude alternate explanation"
-                );
+                assert_eq!(finding_id, "f-neon");
+                assert_eq!(observation_id, "obs-claude");
             }
-            other => panic!("expected SaveDraft command, got {other:?}"),
+            other => panic!("expected UseReviewAlternate command, got {other:?}"),
         }
+
+        // When the swapped summary arrives, the header puts Claude first and the
+        // still-expanded drawer shows Neon with Use as draft and Unlink.
+        app.update_review_finding(
+            "item-1".into(),
+            crate::review::model::ReviewFindingSummary {
+                finding: perch_core::Finding {
+                    id: "f-neon".into(),
+                    item_id: "item-1".into(),
+                    stable_key: "lock".into(),
+                    thread_id: "finding-1".into(),
+                    created_group_id: Some("g-1".into()),
+                    disposition: perch_core::FindingDisposition::Open,
+                    verification: perch_core::FindingVerification::Present,
+                    dismissal_reason: None,
+                    possible_duplicate_of: None,
+                    duplicate_of: None,
+                    primary_observation_id: Some("obs-claude".into()),
+                    last_verified_snapshot_id: None,
+                    last_verified_head_sha: None,
+                    last_checked_snapshot_id: None,
+                    last_checked_head_sha: None,
+                    created_at: at,
+                    updated_at: at,
+                },
+                severity: perch_core::FindingSeverity::Medium,
+                attributions: vec![
+                    ("claude-code".into(), "opus".into(), "high".into()),
+                    ("gemini".into(), "gemini-4-neon".into(), "xhigh".into()),
+                ],
+                seen_in_reviews: vec![1],
+                backend: Some("claude-code".into()),
+                model: Some("opus".into()),
+                original_review_number: Some(1),
+                title: "Claude alternate title".into(),
+                other_reviews: vec![crate::review::model::AlternateReview {
+                    finding_id: "f-neon".into(),
+                    observation_id: "obs-neon".into(),
+                    backend: "gemini".into(),
+                    model: "gemini-4-neon".into(),
+                    effort: "xhigh".into(),
+                    review_number: Some(1),
+                    severity: perch_core::FindingSeverity::High,
+                    title: "Neon winning title".into(),
+                    body: "Neon winning body".into(),
+                    anchor: None,
+                    can_unlink: true,
+                    created_at: at,
+                }],
+            },
+        );
+        harness.rebuild();
+        harness.paint();
+        assert!(shown(&harness, "Claude Opus (high), Gemini Neon 4 (xhigh)"));
+        assert!(shown(&harness, "1 other review · Gemini Neon 4"));
+        assert!(shown(&harness, "other-reviews-list"));
+        assert!(shown(&harness, "other-review-use-draft"));
 
         click(&mut harness, "other-review-unlink");
         match commands.try_recv() {
             Ok(Command::UnlinkReviewDuplicate { finding_id }) => {
-                assert_eq!(finding_id, "f-claude");
+                assert_eq!(finding_id, "f-neon");
             }
             other => panic!("expected UnlinkReviewDuplicate command, got {other:?}"),
         }
