@@ -89,7 +89,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// alternate review reports on `ReviewFindingSummary`.
 /// 33: `Command::UseReviewAlternate` swaps an alternate review into a finding's
 /// active draft and `Finding` carries `primary_observation_id`.
-pub const PROTOCOL: u32 = 33;
+/// 34: `AlternateReview` carries `kind` so verification comments appear in
+/// `other_reviews` distinct from independent reports.
+pub const PROTOCOL: u32 = 34;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

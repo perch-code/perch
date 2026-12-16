@@ -1691,9 +1691,9 @@ no shell. The menu explains why a missing or incompatible CLI cannot run.
 settings. **Review latest** takes a new snapshot of the branch. When multiple
 reviewers or repeat reviews report the same problem, Perch runs an automatic
 consolidation pass to group duplicates and pick the clearest version as the
-primary comment and PR draft. Other reviewers’ reports stay collapsed in an
-**other reviews** drawer underneath it, where you can expand to compare, copy,
-swap into the draft, or unlink. Later reviews that repeat a dismissed finding
+primary comment and PR draft. Other reviewers’ reports and verification notes
+stay collapsed in an **other reviews** drawer underneath it, where you can
+expand to compare, copy, swap into the draft, or unlink. Later reviews that repeat a dismissed finding
 are linked under it without reopening or re-drafting it. Configure which model
 runs consolidation under **Settings → Agents → Review consolidation model**
 (or set it to **Off** to keep heuristic matching only). History includes each

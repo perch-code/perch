@@ -11048,6 +11048,7 @@ mod tests {
                     model: "opus".into(),
                     effort: "high".into(),
                     review_number: Some(1),
+                    kind: crate::review::model::AlternateReviewKind::Report,
                     severity: perch_core::FindingSeverity::Medium,
                     title: "Claude alternate title".into(),
                     body: "Claude alternate explanation".into(),
@@ -11094,12 +11095,13 @@ mod tests {
         assert!(!shown(&harness, "other-reviews-list"));
         assert!(shown(&harness, "Gemini Neon 4 (xhigh), Claude Opus (high)"));
 
-        // Expanding reveals the alternate review row, Use as draft, and Unlink.
+        // Expanding reveals the alternate review row, severity chip, Use as draft, and Unlink.
         click(&mut harness, "other-reviews-toggle");
         harness.rebuild();
         harness.paint();
         assert!(shown(&harness, "other-reviews-list"));
         assert!(shown(&harness, "other-review-row"));
+        assert!(shown(&harness, "other-review-severity"));
         assert!(shown(&harness, "other-review-use-draft"));
         assert!(shown(&harness, "other-review-unlink"));
 
@@ -11156,6 +11158,7 @@ mod tests {
                     model: "gemini-4-neon".into(),
                     effort: "xhigh".into(),
                     review_number: Some(1),
+                    kind: crate::review::model::AlternateReviewKind::Report,
                     severity: perch_core::FindingSeverity::High,
                     title: "Neon winning title".into(),
                     body: "Neon winning body".into(),
@@ -11246,5 +11249,141 @@ mod tests {
             crate::theme::dark_check::light_left(&mut harness).is_empty(),
             "test-code pills follow dark mode"
         );
+    }
+
+    #[test]
+    fn other_reviews_shows_verification_rows_with_verified_badges_and_without_draft_or_unlink() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_item();
+        let at: jiff::Timestamp = "2026-12-16T19:13:17Z".parse().unwrap();
+        let draft_thread = CommentThread {
+            id: "finding-v1".into(),
+            worktree_id: "item-1".into(),
+            origin: ThreadOrigin::Remote,
+            remote: None,
+            anchor: Some(perch_core::Anchor {
+                path: "src/writer.rs".into(),
+                start_line: 283,
+                line: 286,
+                side: perch_core::Side::Right,
+                commit_sha: "558408a".into(),
+            }),
+            outdated: false,
+            resolved: false,
+            can_resolve: false,
+            created_at: at,
+            messages: vec![CommentMessage {
+                id: "draft-v1".into(),
+                thread_id: "finding-v1".into(),
+                origin: ThreadOrigin::Remote,
+                author: Author::User,
+                body: "**High · Bound memtable flushes**\n\nCodex report".into(),
+                created_at: at,
+                run: None,
+                remote_id: None,
+                handle: None,
+                html_url: None,
+                diff_hunk: None,
+                reactions: Default::default(),
+            }],
+        };
+        state
+            .comment_threads
+            .set(Arc::new(vec![draft_thread.clone()]));
+        app.update_review_finding(
+            "item-1".into(),
+            crate::review::model::ReviewFindingSummary {
+                finding: perch_core::Finding {
+                    id: "f-codex".into(),
+                    item_id: "item-1".into(),
+                    stable_key: "wal-flush".into(),
+                    thread_id: "finding-v1".into(),
+                    created_group_id: Some("g-1".into()),
+                    disposition: perch_core::FindingDisposition::Open,
+                    verification: perch_core::FindingVerification::Present,
+                    dismissal_reason: None,
+                    possible_duplicate_of: None,
+                    duplicate_of: None,
+                    primary_observation_id: None,
+                    last_verified_snapshot_id: None,
+                    last_verified_head_sha: None,
+                    last_checked_snapshot_id: None,
+                    last_checked_head_sha: None,
+                    created_at: at,
+                    updated_at: at,
+                },
+                severity: perch_core::FindingSeverity::High,
+                attributions: vec![
+                    ("codex".into(), "gpt-6.3-astra".into(), "xhigh".into()),
+                    ("gemini".into(), "gemini-4-neon".into(), "xhigh".into()),
+                ],
+                seen_in_reviews: vec![1, 2],
+                backend: Some("codex".into()),
+                model: Some("gpt-6.3-astra".into()),
+                original_review_number: Some(1),
+                title: "Bound memtable flushes".into(),
+                other_reviews: vec![
+                    crate::review::model::AlternateReview {
+                        finding_id: "f-codex".into(),
+                        observation_id: "obs-gemini-verif".into(),
+                        backend: "gemini".into(),
+                        model: "gemini-4-neon".into(),
+                        effort: "xhigh".into(),
+                        review_number: Some(1),
+                        kind: crate::review::model::AlternateReviewKind::VerifiedPresent,
+                        severity: perch_core::FindingSeverity::High,
+                        title: "Bound memtable flushes".into(),
+                        body: "Gemini verified the hang in writer.rs:283-286.".into(),
+                        anchor: None,
+                        can_unlink: false,
+                        created_at: at,
+                    },
+                    crate::review::model::AlternateReview {
+                        finding_id: "f-codex".into(),
+                        observation_id: "obs-codex-fixed".into(),
+                        backend: "codex".into(),
+                        model: "gpt-6.3-astra".into(),
+                        effort: "xhigh".into(),
+                        review_number: Some(2),
+                        kind: crate::review::model::AlternateReviewKind::VerifiedFixed,
+                        severity: perch_core::FindingSeverity::High,
+                        title: "Bound memtable flushes".into(),
+                        body: "Fixed in commit abc1234.".into(),
+                        anchor: None,
+                        can_unlink: false,
+                        created_at: at,
+                    },
+                ],
+            },
+        );
+
+        let (backend, _commands) = crate::backend::Backend::recording();
+        let view = cards::other_reviews(
+            app,
+            state,
+            Rc::new(backend),
+            draft_thread.id.clone(),
+            ThreadFace::Card,
+        )
+        .style(|s| s.width(640.0));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 500.0);
+        harness.rebuild();
+        harness.paint();
+
+        assert!(shown(&harness, "other-reviews-toggle"));
+        assert!(!shown(&harness, "other-reviews-list"));
+
+        click(&mut harness, "other-reviews-toggle");
+        harness.rebuild();
+        harness.paint();
+
+        assert!(shown(&harness, "other-reviews-list"));
+        assert!(shown(&harness, "other-review-verified"));
+        assert!(shown(&harness, "other-review-verified-fixed"));
+        assert!(shown(&harness, "other-review-copy"));
+        assert!(!shown(&harness, "other-review-severity"));
+        assert!(!shown(&harness, "other-review-use-draft"));
+        assert!(!shown(&harness, "other-review-unlink"));
     }
 }

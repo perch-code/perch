@@ -26,8 +26,8 @@ use perch_git::{CaptureOutcome, DiffSide, SnapshotAnchor, SnapshotCapture};
 use serde::Deserialize;
 
 use crate::review::model::{
-    AlternateReview, ReviewFindingSummary, ReviewGroupSummary, ReviewLaunchChoice,
-    ReviewLaunchRequest, ReviewPreferenceChoice,
+    AlternateReview, AlternateReviewKind, ReviewFindingSummary, ReviewGroupSummary,
+    ReviewLaunchChoice, ReviewLaunchRequest, ReviewPreferenceChoice,
 };
 
 use super::{append_stored_event, run_labels, send_agent_runs, Ctx, Event};
@@ -39,6 +39,17 @@ const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// for the base again when the findings are in.
 const BASE_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const VERIFICATION_DELIMITER: &str = "\n\n--- Perch prior-finding verification ---\n\n";
+const MISSING_VERIFICATION_BODY: &str =
+    "The verification pass did not establish whether this earlier finding is present or fixed.";
+const MISSING_VERIFICATION_NOTE: &str =
+    "No validated verification record was returned; no disposition was changed";
+
+fn is_missing_verification_placeholder(obs: &Observation) -> bool {
+    obs.kind == ObservationKind::NotVerified
+        && (obs.body.trim().is_empty()
+            || obs.body == MISSING_VERIFICATION_BODY
+            || obs.evidence.note.as_deref() == Some(MISSING_VERIFICATION_NOTE))
+}
 
 /// What a reviewer said, out of the result a review run keeps: the prose
 /// before the findings it filed through a tool and before the verification
@@ -441,29 +452,43 @@ fn summary_of(
             .get(&o.attempt_id)
             .map(|(backend, model, _)| (backend.as_str(), model.as_str()))
     });
-    let build_alternate = |owner_finding_id: &str, obs: &Observation, can_unlink: bool| {
-        let (backend, model, effort) = attribution_by_attempt
-            .get(&obs.attempt_id)
-            .cloned()
-            .unwrap_or_else(|| ("unknown".to_string(), "reviewer".to_string(), String::new()));
-        let review_number = attempts
-            .get(&obs.attempt_id)
-            .and_then(|a| group_numbers.get(&a.group_id).copied().flatten());
-        AlternateReview {
-            finding_id: owner_finding_id.to_string(),
-            observation_id: obs.id.clone(),
-            backend,
-            model,
-            effort,
-            review_number,
-            severity: obs.severity,
-            title: obs.title.clone(),
-            body: obs.body.clone(),
-            anchor: obs.anchor.clone(),
-            can_unlink,
-            created_at: obs.created_at,
+    let build_alternate =
+        |owner_finding_id: &str, obs: &Observation, kind: AlternateReviewKind, can_unlink: bool| {
+            let (backend, model, effort) = attribution_by_attempt
+                .get(&obs.attempt_id)
+                .cloned()
+                .unwrap_or_else(|| ("unknown".to_string(), "reviewer".to_string(), String::new()));
+            let review_number = attempts
+                .get(&obs.attempt_id)
+                .and_then(|a| group_numbers.get(&a.group_id).copied().flatten());
+            AlternateReview {
+                finding_id: owner_finding_id.to_string(),
+                observation_id: obs.id.clone(),
+                backend,
+                model,
+                effort,
+                review_number,
+                kind,
+                severity: obs.severity,
+                title: obs.title.clone(),
+                body: obs.body.clone(),
+                anchor: obs.anchor.clone(),
+                can_unlink,
+                created_at: obs.created_at,
+            }
+        };
+    let mut report_model_reviews: HashMap<(String, String), HashSet<Option<u64>>> = HashMap::new();
+    if let Some(primary_obs) = primary {
+        if let Some((backend, model, _)) = attribution_by_attempt.get(&primary_obs.attempt_id) {
+            let review_number = attempts
+                .get(&primary_obs.attempt_id)
+                .and_then(|a| group_numbers.get(&a.group_id).copied().flatten());
+            report_model_reviews
+                .entry((backend.clone(), model.clone()))
+                .or_default()
+                .insert(review_number);
         }
-    };
+    }
     let mut other_reviews = Vec::new();
     // On the finding that owns the active/primary observation, keep at most
     // the newest report per other `(backend, model)` so repeated reviews by
@@ -485,7 +510,11 @@ fn summary_of(
             {
                 continue;
             }
-            let alt = build_alternate(member_id, obs, can_unlink);
+            let alt = build_alternate(member_id, obs, AlternateReviewKind::Report, can_unlink);
+            report_model_reviews
+                .entry((alt.backend.clone(), alt.model.clone()))
+                .or_default()
+                .insert(alt.review_number);
             if owns_primary && primary_model == Some((alt.backend.as_str(), alt.model.as_str())) {
                 continue;
             }
@@ -493,6 +522,81 @@ fn summary_of(
         }
         other_reviews.extend(by_model.into_values());
     }
+
+    // Also surface concrete verification-pass comments (confirmed present,
+    // verified fixed, or explained not-verified) so readers can expand to see
+    // why another reviewer or follow-up review agreed, marked the issue fixed,
+    // or could not verify it. Skip boilerplate placeholders emitted when no
+    // validated verification record was returned, and skip `VerifiedPresent`
+    // notes from models that already have a full independent report here.
+    let mut verifications_by_model: HashMap<(String, String), (bool, AlternateReview)> =
+        HashMap::new();
+    let all_obs = std::iter::once((finding.id.as_str(), observations))
+        .chain(
+            duplicates
+                .iter()
+                .map(|(dup, dup_obs)| (dup.id.as_str(), dup_obs.as_slice())),
+        )
+        .flat_map(|(owner_id, member_obs)| {
+            let owns_primary = primary_owner_finding_id == Some(owner_id);
+            member_obs
+                .iter()
+                .map(move |obs| (owner_id, owns_primary, obs))
+        });
+    for (owner_id, prefers_owner, obs) in all_obs {
+        if Some(obs.id.as_str()) == primary_id
+            || super::review_consolidation::is_report_observation(obs)
+            || is_missing_verification_placeholder(obs)
+            || obs.body.trim().is_empty()
+        {
+            continue;
+        }
+        let kind = match obs.kind {
+            ObservationKind::VerifiedPresent => AlternateReviewKind::VerifiedPresent,
+            ObservationKind::VerifiedFixed => AlternateReviewKind::VerifiedFixed,
+            ObservationKind::NotVerified => AlternateReviewKind::NotVerified,
+            ObservationKind::Reported | ObservationKind::Disagreement => continue,
+        };
+        let alt = build_alternate(owner_id, obs, kind, false);
+        let model_key = (alt.backend.clone(), alt.model.clone());
+        match kind {
+            AlternateReviewKind::VerifiedPresent => {
+                if report_model_reviews.contains_key(&model_key) {
+                    continue;
+                }
+            }
+            AlternateReviewKind::VerifiedFixed | AlternateReviewKind::NotVerified => {
+                if report_model_reviews
+                    .get(&model_key)
+                    .is_some_and(|reviews| reviews.contains(&alt.review_number))
+                {
+                    continue;
+                }
+            }
+            AlternateReviewKind::Report => unreachable!(),
+        }
+        let replace = match verifications_by_model.get(&model_key) {
+            None => true,
+            Some((cur_preferred, cur)) => {
+                (
+                    alt.review_number,
+                    prefers_owner,
+                    alt.created_at,
+                    alt.observation_id.as_str(),
+                ) > (
+                    cur.review_number,
+                    *cur_preferred,
+                    cur.created_at,
+                    cur.observation_id.as_str(),
+                )
+            }
+        };
+        if replace {
+            verifications_by_model.insert(model_key, (prefers_owner, alt));
+        }
+    }
+    other_reviews.extend(verifications_by_model.into_values().map(|(_, alt)| alt));
+
     other_reviews.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
@@ -3078,14 +3182,10 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
             ),
             None => (
                 ObservationKind::NotVerified,
-                "The verification pass did not establish whether this earlier finding is present or fixed."
-                    .into(),
+                MISSING_VERIFICATION_BODY.into(),
                 None,
                 ReviewEvidence {
-                    note: Some(
-                        "No validated verification record was returned; no disposition was changed"
-                            .into(),
-                    ),
+                    note: Some(MISSING_VERIFICATION_NOTE.into()),
                     ..ReviewEvidence::default()
                 },
             ),
@@ -5409,5 +5509,521 @@ mod tests {
         assert!(validate_launch(&ctx, &codex_bad)
             .unwrap_err()
             .contains("does not support high effort"));
+    }
+
+    #[tokio::test]
+    async fn other_reviews_includes_sibling_and_followup_verification_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _rx) = super::super::tests::ctx(dir.path(), &super::super::tests::nowhere(), &[]);
+        let item = super::super::tests::store_pull(&ctx, 91);
+        let base: Timestamp = "2026-12-16T19:00:00Z".parse().unwrap();
+        let at = |secs: i64| base + jiff::SignedDuration::from_secs(secs);
+
+        // Admit Review #1 with Claude, Codex, and Gemini.
+        ctx.with_cache(|c| {
+            c.admit_review_group(&ReviewAdmission {
+                group_id: "g1".into(),
+                snapshot: ReviewSnapshot {
+                    id: "s1".into(),
+                    item_id: item.id.clone(),
+                    repository: item.repo.display_name().to_owned(),
+                    branch_label: Some("feat".into()),
+                    requested_base_ref: "main".into(),
+                    base_tip_sha: "base".into(),
+                    merge_base_sha: "base".into(),
+                    head_sha: "head1".into(),
+                    dirty_edits_excluded: false,
+                    retention_key: "ret-1".into(),
+                    retained_ref: None,
+                    manifest_path: None,
+                    diff_path: None,
+                    created_at: at(0),
+                    worktree_parent_sha: None,
+                },
+                attempts: vec![
+                    NewReviewerAttempt {
+                        id: "a1-claude".into(),
+                        run_id: None,
+                        backend: "claude-code".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "fable".into(),
+                        effort: "high".into(),
+                        adapter_version: "6".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(0),
+                    },
+                    NewReviewerAttempt {
+                        id: "a1-codex".into(),
+                        run_id: None,
+                        backend: "codex".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "gpt-6.3-astra".into(),
+                        effort: "xhigh".into(),
+                        adapter_version: "6".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(0),
+                    },
+                    NewReviewerAttempt {
+                        id: "a1-gemini".into(),
+                        run_id: None,
+                        backend: "gemini".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "gemini-4-neon".into(),
+                        effort: "xhigh".into(),
+                        adapter_version: "6".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(0),
+                    },
+                ],
+                admitted_at: at(0),
+                instructions: None,
+            })
+            .unwrap();
+            c.transition_review_group("g1", ReviewGroupStatus::Reviewing, at(1))
+                .unwrap();
+
+            let ingest = |attempt: &str, out: &str, sec: i64, observations| {
+                c.transition_reviewer_attempt(attempt, ReviewerPhase::Reviewing, at(sec))
+                    .unwrap();
+                c.save_reviewer_output(&StoredReviewerOutput {
+                    attempt_id: attempt.into(),
+                    output_id: out.into(),
+                    raw_result: "raw".into(),
+                    diagnostics: None,
+                    verification_input: ReviewVerificationInput::default(),
+                    saved_at: at(sec),
+                })
+                .unwrap();
+                c.ingest_review_output(&ReviewIngestion {
+                    attempt_id: attempt.into(),
+                    output_id: out.into(),
+                    result_kind: ReviewResultKind::Findings,
+                    observations,
+                    anchor_mappings: vec![],
+                    completed_at: at(sec),
+                })
+                .unwrap();
+                c.transition_reviewer_attempt(attempt, ReviewerPhase::Completed, at(sec))
+                    .unwrap();
+            };
+
+            let new_finding = |fid: &str, tid: &str, title: &str, body: &str| {
+                FindingTarget::New(Box::new(NewFinding {
+                    id: fid.into(),
+                    stable_key: format!("key-{fid}"),
+                    thread_id: tid.into(),
+                    initial_message: ReviewThreadMessage {
+                        id: format!("msg-{fid}"),
+                        body: format!("**High · {title}**\n\n{body}"),
+                    },
+                    draft: false,
+                    possible_duplicate_of: None,
+                    possible_duplicate_evidence: ReviewEvidence::default(),
+                }))
+            };
+
+            // Claude reports f-dup-canon (which Codex will both duplicate and verify).
+            ingest(
+                "a1-claude",
+                "out-1-claude",
+                2,
+                vec![ReconciledObservation {
+                    finding: new_finding(
+                        "f-dup-canon",
+                        "t-dup-canon",
+                        "WAL error hidden",
+                        "Close masks the WAL upload error.",
+                    ),
+                    observation: NewObservation {
+                        id: "obs-claude-dup".into(),
+                        source_output_id: "claude:0".into(),
+                        kind: ObservationKind::Reported,
+                        title: "WAL error hidden".into(),
+                        body: "Close masks the WAL upload error.".into(),
+                        severity: perch_core::FindingSeverity::High,
+                        anchor: None,
+                        evidence: ReviewEvidence::default(),
+                        additional_message: None,
+                        created_at: at(2),
+                    },
+                }],
+            );
+
+            // Codex reports f-only-verified, reports duplicate f-dup-codex,
+            // and verifies Claude's f-dup-canon in the same review.
+            ingest(
+                "a1-codex",
+                "out-1-codex",
+                3,
+                vec![
+                    ReconciledObservation {
+                        finding: new_finding(
+                            "f-only-verified",
+                            "t-only-verified",
+                            "Bound memtable flushes",
+                            "Codex detailed report.",
+                        ),
+                        observation: NewObservation {
+                            id: "obs-codex-1".into(),
+                            source_output_id: "codex:0".into(),
+                            kind: ObservationKind::Reported,
+                            title: "Bound memtable flushes".into(),
+                            body: "Codex detailed report.".into(),
+                            severity: perch_core::FindingSeverity::High,
+                            anchor: None,
+                            evidence: ReviewEvidence::default(),
+                            additional_message: None,
+                            created_at: at(3),
+                        },
+                    },
+                    ReconciledObservation {
+                        finding: new_finding(
+                            "f-dup-codex",
+                            "t-dup-codex",
+                            "Preserve WAL upload error",
+                            "Codex independent report of the close error.",
+                        ),
+                        observation: NewObservation {
+                            id: "obs-codex-dup".into(),
+                            source_output_id: "codex:1".into(),
+                            kind: ObservationKind::Reported,
+                            title: "Preserve WAL upload error".into(),
+                            body: "Codex independent report of the close error.".into(),
+                            severity: perch_core::FindingSeverity::High,
+                            anchor: None,
+                            evidence: ReviewEvidence::default(),
+                            additional_message: None,
+                            created_at: at(3),
+                        },
+                    },
+                    ReconciledObservation {
+                        finding: FindingTarget::Existing {
+                            finding_id: "f-dup-canon".into(),
+                        },
+                        observation: NewObservation {
+                            id: "obs-codex-verif-dup".into(),
+                            source_output_id: "verification:f-dup-canon".into(),
+                            kind: ObservationKind::VerifiedPresent,
+                            title: "WAL error hidden".into(),
+                            body: "Codex verification of Claude's finding.".into(),
+                            severity: perch_core::FindingSeverity::High,
+                            anchor: None,
+                            evidence: ReviewEvidence {
+                                note: Some("Separate prior-finding verification pass".into()),
+                                ..ReviewEvidence::default()
+                            },
+                            additional_message: None,
+                            created_at: at(4),
+                        },
+                    },
+                ],
+            );
+
+            // Gemini verifies f-only-verified (no independent report), and records
+            // a missing-verification placeholder on f-dup-codex (should be ignored).
+            ingest(
+                "a1-gemini",
+                "out-1-gemini",
+                5,
+                vec![
+                    ReconciledObservation {
+                        finding: FindingTarget::Existing {
+                            finding_id: "f-only-verified".into(),
+                        },
+                        observation: NewObservation {
+                            id: "obs-gemini-verif-1".into(),
+                            source_output_id: "verification:f-only-verified".into(),
+                            kind: ObservationKind::VerifiedPresent,
+                            title: "Bound memtable flushes".into(),
+                            body: "Gemini confirmed the flush hang in writer.rs:283-286.".into(),
+                            severity: perch_core::FindingSeverity::High,
+                            anchor: None,
+                            evidence: ReviewEvidence {
+                                note: Some("Separate prior-finding verification pass".into()),
+                                ..ReviewEvidence::default()
+                            },
+                            additional_message: None,
+                            created_at: at(5),
+                        },
+                    },
+                    ReconciledObservation {
+                        finding: FindingTarget::Existing {
+                            finding_id: "f-dup-codex".into(),
+                        },
+                        observation: NewObservation {
+                            id: "obs-gemini-missing".into(),
+                            source_output_id: "verification:f-dup-codex".into(),
+                            kind: ObservationKind::NotVerified,
+                            title: "Preserve WAL upload error".into(),
+                            body: MISSING_VERIFICATION_BODY.into(),
+                            severity: perch_core::FindingSeverity::High,
+                            anchor: None,
+                            evidence: ReviewEvidence {
+                                note: Some(MISSING_VERIFICATION_NOTE.into()),
+                                ..ReviewEvidence::default()
+                            },
+                            additional_message: None,
+                            created_at: at(5),
+                        },
+                    },
+                ],
+            );
+
+            // Link f-dup-codex as a duplicate of f-dup-canon.
+            c.link_duplicate(
+                "f-dup-codex",
+                "f-dup-canon",
+                Some("same issue"),
+                &ReviewEvidence::default(),
+                at(6),
+            )
+            .unwrap();
+            c.finish_review_group("g1", ReviewGroupStatus::Completed, at(7))
+                .unwrap();
+        })
+        .unwrap();
+
+        let (_, _, _, summaries) = dashboard(&ctx, &item.id).await.unwrap();
+
+        // 1. Sibling verification comment appears under Codex's finding.
+        let f1 = summaries
+            .iter()
+            .find(|s| s.finding.id == "f-only-verified")
+            .unwrap();
+        assert_eq!(f1.other_reviews.len(), 1);
+        assert_eq!(f1.other_reviews[0].backend, "gemini");
+        assert_eq!(f1.other_reviews[0].model, "gemini-4-neon");
+        assert_eq!(
+            f1.other_reviews[0].kind,
+            AlternateReviewKind::VerifiedPresent
+        );
+        assert!(!f1.other_reviews[0].can_unlink);
+        assert_eq!(
+            f1.other_reviews[0].body,
+            "Gemini confirmed the flush hang in writer.rs:283-286."
+        );
+
+        // 2. Duplicate cluster keeps Codex's independent report only, skipping
+        //    Codex's redundant same-review verification and Gemini's missing placeholder.
+        let f2 = summaries
+            .iter()
+            .find(|s| s.finding.id == "f-dup-canon")
+            .unwrap();
+        assert_eq!(f2.other_reviews.len(), 1);
+        assert_eq!(f2.other_reviews[0].backend, "codex");
+        assert_eq!(f2.other_reviews[0].kind, AlternateReviewKind::Report);
+        assert!(f2.other_reviews[0].can_unlink);
+        assert_eq!(f2.other_reviews[0].finding_id, "f-dup-codex");
+
+        // 3. Admit Review #2 where Codex verifies f-only-verified as fixed,
+        //    Gemini fails to return a verification record (placeholder must not
+        //    overwrite Gemini's #1 comment), and Claude returns an explained
+        //    NotVerified on f-dup-canon.
+        ctx.with_cache(|c| {
+            c.admit_review_group(&ReviewAdmission {
+                group_id: "g2".into(),
+                snapshot: ReviewSnapshot {
+                    id: "s2".into(),
+                    item_id: item.id.clone(),
+                    repository: item.repo.display_name().to_owned(),
+                    branch_label: Some("feat".into()),
+                    requested_base_ref: "main".into(),
+                    base_tip_sha: "base".into(),
+                    merge_base_sha: "base".into(),
+                    head_sha: "head2".into(),
+                    dirty_edits_excluded: false,
+                    retention_key: "ret-2".into(),
+                    retained_ref: None,
+                    manifest_path: None,
+                    diff_path: None,
+                    created_at: at(10),
+                    worktree_parent_sha: None,
+                },
+                attempts: vec![
+                    NewReviewerAttempt {
+                        id: "a2-codex".into(),
+                        run_id: None,
+                        backend: "codex".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "gpt-6.3-astra".into(),
+                        effort: "xhigh".into(),
+                        adapter_version: "6".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(10),
+                    },
+                    NewReviewerAttempt {
+                        id: "a2-gemini".into(),
+                        run_id: None,
+                        backend: "gemini".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "gemini-4-neon".into(),
+                        effort: "xhigh".into(),
+                        adapter_version: "6".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(10),
+                    },
+                    NewReviewerAttempt {
+                        id: "a2-claude".into(),
+                        run_id: None,
+                        backend: "claude-code".into(),
+                        executable: None,
+                        executable_version: None,
+                        model: "fable".into(),
+                        effort: "high".into(),
+                        adapter_version: "6".into(),
+                        output_format_version: "1".into(),
+                        created_at: at(10),
+                    },
+                ],
+                admitted_at: at(10),
+                instructions: None,
+            })
+            .unwrap();
+            c.transition_review_group("g2", ReviewGroupStatus::Reviewing, at(11))
+                .unwrap();
+
+            for (attempt, out, sec, obs) in [
+                (
+                    "a2-codex",
+                    "out-2-codex",
+                    12,
+                    ReconciledObservation {
+                        finding: FindingTarget::Existing {
+                            finding_id: "f-only-verified".into(),
+                        },
+                        observation: NewObservation {
+                            id: "obs-codex-fixed-2".into(),
+                            source_output_id: "verification:f-only-verified".into(),
+                            kind: ObservationKind::VerifiedFixed,
+                            title: "Bound memtable flushes".into(),
+                            body: "Flush target now bounds by flushed WAL seq.".into(),
+                            severity: perch_core::FindingSeverity::High,
+                            anchor: None,
+                            evidence: ReviewEvidence {
+                                note: Some("Separate prior-finding verification pass".into()),
+                                ..ReviewEvidence::default()
+                            },
+                            additional_message: None,
+                            created_at: at(12),
+                        },
+                    },
+                ),
+                (
+                    "a2-gemini",
+                    "out-2-gemini",
+                    13,
+                    ReconciledObservation {
+                        finding: FindingTarget::Existing {
+                            finding_id: "f-only-verified".into(),
+                        },
+                        observation: NewObservation {
+                            id: "obs-gemini-missing-2".into(),
+                            source_output_id: "verification:f-only-verified".into(),
+                            kind: ObservationKind::NotVerified,
+                            title: "Bound memtable flushes".into(),
+                            body: MISSING_VERIFICATION_BODY.into(),
+                            severity: perch_core::FindingSeverity::High,
+                            anchor: None,
+                            evidence: ReviewEvidence {
+                                note: Some(MISSING_VERIFICATION_NOTE.into()),
+                                ..ReviewEvidence::default()
+                            },
+                            additional_message: None,
+                            created_at: at(13),
+                        },
+                    },
+                ),
+                (
+                    "a2-claude",
+                    "out-2-claude",
+                    14,
+                    ReconciledObservation {
+                        finding: FindingTarget::Existing {
+                            finding_id: "f-dup-canon".into(),
+                        },
+                        observation: NewObservation {
+                            id: "obs-claude-not-verified-2".into(),
+                            source_output_id: "verification:f-dup-canon".into(),
+                            kind: ObservationKind::NotVerified,
+                            title: "WAL error hidden".into(),
+                            body: "Cannot verify without seeing the external handler.".into(),
+                            severity: perch_core::FindingSeverity::High,
+                            anchor: None,
+                            evidence: ReviewEvidence {
+                                note: Some("Separate prior-finding verification pass".into()),
+                                ..ReviewEvidence::default()
+                            },
+                            additional_message: None,
+                            created_at: at(14),
+                        },
+                    },
+                ),
+            ] {
+                c.transition_reviewer_attempt(attempt, ReviewerPhase::Reviewing, at(sec))
+                    .unwrap();
+                c.save_reviewer_output(&StoredReviewerOutput {
+                    attempt_id: attempt.into(),
+                    output_id: out.into(),
+                    raw_result: "raw".into(),
+                    diagnostics: None,
+                    verification_input: ReviewVerificationInput::default(),
+                    saved_at: at(sec),
+                })
+                .unwrap();
+                c.ingest_review_output(&ReviewIngestion {
+                    attempt_id: attempt.into(),
+                    output_id: out.into(),
+                    result_kind: ReviewResultKind::Findings,
+                    observations: vec![obs],
+                    anchor_mappings: vec![],
+                    completed_at: at(sec),
+                })
+                .unwrap();
+                c.transition_reviewer_attempt(attempt, ReviewerPhase::Completed, at(sec))
+                    .unwrap();
+            }
+            c.finish_review_group("g2", ReviewGroupStatus::Completed, at(15))
+                .unwrap();
+        })
+        .unwrap();
+
+        let (_, _, _, after_g2) = dashboard(&ctx, &item.id).await.unwrap();
+
+        // f-only-verified keeps Gemini's #1 VerifiedPresent (ignoring #2 placeholder)
+        // and gains Codex's #2 VerifiedFixed explanation.
+        let f1 = after_g2
+            .iter()
+            .find(|s| s.finding.id == "f-only-verified")
+            .unwrap();
+        assert_eq!(f1.other_reviews.len(), 2);
+        assert_eq!(f1.other_reviews[0].backend, "gemini");
+        assert_eq!(
+            f1.other_reviews[0].kind,
+            AlternateReviewKind::VerifiedPresent
+        );
+        assert_eq!(f1.other_reviews[0].review_number, Some(1));
+        assert_eq!(f1.other_reviews[1].backend, "codex");
+        assert_eq!(f1.other_reviews[1].kind, AlternateReviewKind::VerifiedFixed);
+        assert_eq!(f1.other_reviews[1].review_number, Some(2));
+        assert!(!f1.other_reviews[1].can_unlink);
+
+        // f-dup-canon keeps Codex's #1 Report and gains Claude's #2 explained NotVerified.
+        let f2 = after_g2
+            .iter()
+            .find(|s| s.finding.id == "f-dup-canon")
+            .unwrap();
+        assert_eq!(f2.other_reviews.len(), 2);
+        assert_eq!(f2.other_reviews[0].backend, "codex");
+        assert_eq!(f2.other_reviews[0].kind, AlternateReviewKind::Report);
+        assert!(f2.other_reviews[0].can_unlink);
+        assert_eq!(f2.other_reviews[1].backend, "claude-code");
+        assert_eq!(f2.other_reviews[1].kind, AlternateReviewKind::NotVerified);
+        assert_eq!(f2.other_reviews[1].review_number, Some(2));
+        assert!(!f2.other_reviews[1].can_unlink);
     }
 }

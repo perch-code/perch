@@ -44,8 +44,8 @@ use perch_git::{LineStatus, Row};
 use crate::backend::{Backend, DescriptionRewrite};
 use crate::icons::SidebarIcon;
 use crate::review::model::{
-    AlternateReview, Destination, ItemTab, LoadedFile, ReviewFindingSummary, ReviewGroupSummary,
-    ReviewState,
+    AlternateReview, AlternateReviewKind, Destination, ItemTab, LoadedFile, ReviewFindingSummary,
+    ReviewGroupSummary, ReviewState,
 };
 use crate::review::threads::{self, ThreadFace};
 use crate::review::timeline::{
@@ -4969,9 +4969,10 @@ pub(crate) fn finding_controls(
     .style(|s| s.width_full())
 }
 
-/// Other reviewers' reports consolidated beneath a winning finding, collapsed
-/// by default so the reader sees only the winning review comment first and can
-/// expand to compare, swap into the draft, copy, or unlink.
+/// Other reviewers' reports and verification notes consolidated beneath a
+/// winning finding, collapsed by default so the reader sees only the winning
+/// review comment first and can expand to compare, swap into the draft, copy,
+/// or unlink.
 pub(crate) fn other_reviews(
     app: AppState,
     state: ReviewState,
@@ -5135,9 +5136,65 @@ fn alternate_review_row(
     inset: f64,
 ) -> floem::AnyView {
     let reviewer = threads::agent_name(&alt.backend, &alt.model, &alt.effort);
-    let (severity_ink, severity_fill) = severity_inks(alt.severity);
-    let severity = finding_severity_label(alt.severity);
-    let formatted = format!("**{severity} \u{b7} {}**\n\n{}", alt.title, alt.body);
+    let is_report = alt.kind == AlternateReviewKind::Report;
+    let (badge_label, badge_tip, badge_ink, badge_fill, badge_debug): (
+        &'static str,
+        Option<&'static str>,
+        ChipInk,
+        ChipInk,
+        &'static str,
+    ) = match alt.kind {
+        AlternateReviewKind::Report => {
+            let (ink, fill) = severity_inks(alt.severity);
+            (
+                finding_severity_label(alt.severity),
+                None,
+                ink,
+                fill,
+                "other-review-severity",
+            )
+        }
+        AlternateReviewKind::VerifiedPresent => (
+            "Verified",
+            Some("Confirmed present in a prior-finding verification pass"),
+            theme::news_fg,
+            theme::news_bg,
+            "other-review-verified",
+        ),
+        AlternateReviewKind::VerifiedFixed => (
+            "\u{2713} Verified fixed",
+            Some("Verified fixed in a prior-finding verification pass"),
+            theme::open,
+            theme::diff_added_bg,
+            "other-review-verified-fixed",
+        ),
+        AlternateReviewKind::NotVerified => (
+            "Couldn't verify",
+            Some("Could not verify in a prior-finding verification pass"),
+            theme::fg_muted,
+            theme::badge_bg,
+            "other-review-not-verified",
+        ),
+    };
+    let badge_view = {
+        let chip =
+            crate::ui::widgets::badge(move || badge_label.to_string(), badge_ink, badge_fill, None)
+                .debug_name(badge_debug);
+        match badge_tip {
+            Some(detail) => tip(chip, detail.to_string()).into_any(),
+            None => chip.into_any(),
+        }
+    };
+    let formatted = if is_report {
+        format!(
+            "**{} \u{b7} {}**\n\n{}",
+            finding_severity_label(alt.severity),
+            alt.title,
+            alt.body
+        )
+    } else {
+        alt.body.clone()
+    };
     let review_tag = alt
         .review_number
         .filter(|num| Some(*num) != original_review)
@@ -5150,7 +5207,7 @@ fn alternate_review_row(
         }
     });
 
-    let use_as_draft = if can_use_as_draft {
+    let use_as_draft = if can_use_as_draft && is_report {
         let use_backend = backend.clone();
         let finding_id = canonical_finding_id;
         let observation_id = alt.observation_id.clone();
@@ -5186,12 +5243,7 @@ fn alternate_review_row(
                 .flex_shrink(0.0_f32)
                 .selectable(false)
         }),
-        crate::ui::widgets::badge(
-            move || severity.to_string(),
-            severity_ink,
-            severity_fill,
-            None,
-        ),
+        badge_view,
         match review_tag {
             Some(tag) => Label::derived(move || tag.clone())
                 .style(finding_meta)
@@ -5223,7 +5275,11 @@ fn alternate_review_row(
             .min_width(0.0)
     });
 
-    let body_md = format!("**{}**\n\n{}", alt.title, alt.body);
+    let body_md = if is_report {
+        format!("**{}**\n\n{}", alt.title, alt.body)
+    } else {
+        alt.body
+    };
     let body = Container::new(markdown::render_linked(&body_md, state))
         .style(|s| s.width_full().padding_left(24.0).min_width(0.0));
 

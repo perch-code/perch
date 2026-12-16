@@ -17,9 +17,9 @@ use perch_git::{
 };
 
 pub use perch_engine::review::model::{
-    is_outside_path, AgentChoice, AlternateReview, Call, Direction, Highlights, LoadedFile,
-    Located, Origin, Outline, Picked, ReviewFindingSummary, ReviewGroupSummary, ReviewLaunchChoice,
-    ReviewLaunchRequest, ReviewPreferenceChoice, Symbol,
+    is_outside_path, AgentChoice, AlternateReview, AlternateReviewKind, Call, Direction,
+    Highlights, LoadedFile, Located, Origin, Outline, Picked, ReviewFindingSummary,
+    ReviewGroupSummary, ReviewLaunchChoice, ReviewLaunchRequest, ReviewPreferenceChoice, Symbol,
 };
 
 use crate::review::code_refs::{Found, NameAsk, Named};

@@ -656,9 +656,25 @@ impl ReviewGroupSummary {
     }
 }
 
-/// Another reviewer's report of the same finding (from either a sibling
-/// reviewer in the same review group or a repeat review), shown collapsed
-/// beneath the winning comment.
+/// Whether an alternate review row came from an independent finding report or
+/// from a verification pass checking an earlier finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlternateReviewKind {
+    /// Independent report from a sibling reviewer or repeat review.
+    #[default]
+    Report,
+    /// Verification pass confirming the finding is present.
+    VerifiedPresent,
+    /// Verification pass confirming the finding is fixed.
+    VerifiedFixed,
+    /// Verification pass that could not verify whether the finding is present or fixed.
+    NotVerified,
+}
+
+/// Another reviewer's report or verification note on the same finding (from
+/// either a sibling reviewer in the same review group or a repeat review),
+/// shown collapsed beneath the winning comment.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AlternateReview {
     /// The finding record this observation belongs to (either the canonical
@@ -669,6 +685,8 @@ pub struct AlternateReview {
     pub model: String,
     pub effort: String,
     pub review_number: Option<u64>,
+    #[serde(default)]
+    pub kind: AlternateReviewKind,
     pub severity: perch_core::FindingSeverity,
     pub title: String,
     pub body: String,
