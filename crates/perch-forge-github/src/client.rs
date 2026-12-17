@@ -3188,7 +3188,7 @@ impl GitHub {
             let (known, forgets) = {
                 let mut responses = self.responses.lock().unwrap();
                 let known = (!self.history_request)
-                    .then(|| responses.get(path))
+                    .then(|| responses.get_lazy(path))
                     .flatten()
                     .filter(|entry| entry.credentials == credentials);
                 (known, responses.forgets())
@@ -3205,12 +3205,8 @@ impl GitHub {
             let forgotten = responses.forgotten_since(path, forgets);
             let keep = !self.history_request && !forgotten;
             if fetched.status == StatusCode::NOT_MODIFIED {
-                if keep
-                    && responses.get(path).is_some_and(|entry| {
-                        entry.credentials == credentials && Some(entry.etag.as_str()) == tag
-                    })
-                {
-                    responses.confirm(path);
+                if keep {
+                    responses.confirm_if(path, credentials, tag);
                 }
                 if previous.is_some() {
                     if forgotten {
@@ -3218,10 +3214,14 @@ impl GitHub {
                     }
                     return Ok(Conditional::Unchanged);
                 }
-                return match known {
-                    Some(known) => Ok(Conditional::Changed {
-                        value: (known.body.to_string(), link.or(known.link)),
-                        validator: (!forgotten).then_some(known.etag),
+                return match known.and_then(|known| {
+                    known
+                        .body_string()
+                        .map(|body| (body, known.link, known.etag))
+                }) {
+                    Some((body, cached_link, etag)) => Ok(Conditional::Changed {
+                        value: (body, link.or(cached_link)),
+                        validator: (!forgotten).then_some(etag),
                     }),
                     None => Err(Error::Status {
                         status: StatusCode::NOT_MODIFIED.as_u16(),

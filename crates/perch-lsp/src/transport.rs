@@ -53,7 +53,11 @@ pub enum Incoming {
 }
 
 pub fn decode(body: &str) -> Incoming {
-    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(body) else {
+    decode_bytes(body.as_bytes())
+}
+
+pub fn decode_bytes(body: &[u8]) -> Incoming {
+    let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(body) else {
         return Incoming::Other;
     };
 

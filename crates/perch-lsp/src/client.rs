@@ -1,6 +1,6 @@
 //! Driving a language server over stdio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -17,9 +17,8 @@ use lsp_types::{
     HoverClientCapabilities, HoverParams, InitializeParams, InitializeResult, InitializedParams,
     Location, MarkupKind, OneOf, Position, PositionEncodingKind, PublishDiagnosticsParams,
     ReferenceContext, ReferenceParams, SymbolKind, TextDocumentClientCapabilities,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri,
-    WindowClientCapabilities, WorkDoneProgressParams, WorkspaceSymbolParams,
-    WorkspaceSymbolResponse,
+    TextDocumentIdentifier, TextDocumentPositionParams, Uri, WindowClientCapabilities,
+    WorkDoneProgressParams, WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -27,7 +26,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::server::{ServerKind, ServerSpec, Status};
-use crate::transport::{decode, decode_result, frame, parse_header_block, Incoming};
+use crate::transport::{decode_bytes, decode_result, parse_header_block, Incoming};
 use crate::Error;
 
 /// How long a request that answers a glance waits: a hover, a definition,
@@ -156,7 +155,9 @@ pub struct Client {
     class_files: std::sync::Mutex<HashMap<String, String>>,
     /// Cached source texts for `jdt://` class files fetched via
     /// `class_file_contents`, used to convert UTF-16/UTF-32 columns.
-    class_file_texts: std::sync::Mutex<HashMap<String, Arc<str>>>,
+    /// Bounded to `CLASS_FILE_CACHE_LIMIT` entries (FIFO eviction).
+    #[allow(clippy::type_complexity)]
+    class_file_texts: std::sync::Mutex<(HashMap<String, Arc<str>>, VecDeque<(String, String)>)>,
     /// Position encoding negotiated during `initialize` (defaults to UTF-16).
     position_encoding: std::sync::OnceLock<PositionEncodingKind>,
     /// Why the server exited, from its error output, once it has.
@@ -463,10 +464,22 @@ impl Client {
         let text = decode_result::<String>(value).filter(|text| !text.is_empty());
         if let Some(ref content) = text {
             if let Ok(mut cache) = self.class_file_texts.lock() {
+                const CLASS_FILE_CACHE_LIMIT: usize = 64;
+                let (ref mut map, ref mut order) = *cache;
                 let arc: Arc<str> = Arc::from(content.as_str());
                 let key = full.split('?').next().unwrap_or(&full).to_string();
-                cache.insert(full, arc.clone());
-                cache.insert(key, arc);
+                let is_new = !map.contains_key(&full);
+                map.insert(full.clone(), arc.clone());
+                map.insert(key.clone(), arc);
+                if is_new {
+                    order.push_back((full, key));
+                    while order.len() > CLASS_FILE_CACHE_LIMIT {
+                        if let Some((old_full, old_key)) = order.pop_front() {
+                            map.remove(&old_full);
+                            map.remove(&old_key);
+                        }
+                    }
+                }
             }
         }
         text
@@ -532,57 +545,92 @@ impl Client {
     /// change: the server keeps the text it was given over the file on
     /// disk until the file is closed. The same text is not sent twice.
     pub async fn did_open(&self, path: &Path, text: &str) {
+        self.did_open_inner(path, text, None).await;
+    }
+
+    /// Same as [`Self::did_open`], reusing an already-allocated `Arc<str>` so
+    /// the document cache does not duplicate the file's text.
+    pub async fn did_open_shared(&self, path: &Path, text: Arc<str>) {
+        let s = text.clone();
+        self.did_open_inner(path, &s, Some(text)).await;
+    }
+
+    async fn did_open_inner(&self, path: &Path, text: &str, shared: Option<Arc<str>>) {
         let Some(uri) = self.uri_for(path) else {
             return;
         };
+        let uri_str = uri.to_string();
         let changed = {
             let Ok(mut documents) = self.documents.lock() else {
                 return;
             };
-            match documents.get_mut(&uri.to_string()) {
+            match documents.get_mut(&uri_str) {
                 Some((_, given)) if **given == *text => return,
                 Some((version, given)) => {
                     *version += 1;
-                    *given = Arc::from(text);
+                    *given = shared.unwrap_or_else(|| Arc::from(text));
                     Some(*version)
                 }
                 None => {
-                    documents.insert(uri.to_string(), (1, Arc::from(text)));
+                    documents.insert(uri_str, (1, shared.unwrap_or_else(|| Arc::from(text))));
                     None
                 }
             }
         };
         if let Some(version) = changed {
-            let params = lsp_types::DidChangeTextDocumentParams {
-                text_document: lsp_types::VersionedTextDocumentIdentifier { uri, version },
-                content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
-                    range: None,
-                    range_length: None,
-                    text: text.to_string(),
-                }],
-            };
-            self.notify(
+            #[derive(serde::Serialize)]
+            struct DidChangeTextDoc<'a> {
+                uri: &'a Uri,
+                version: i32,
+            }
+            #[derive(serde::Serialize)]
+            struct ContentChange<'a> {
+                text: &'a str,
+            }
+            #[derive(serde::Serialize)]
+            struct DidChangeParams<'a> {
+                #[serde(rename = "textDocument")]
+                text_document: DidChangeTextDoc<'a>,
+                #[serde(rename = "contentChanges")]
+                content_changes: [ContentChange<'a>; 1],
+            }
+            self.notify_typed(
                 "textDocument/didChange",
-                serde_json::to_value(params).unwrap_or(Value::Null),
+                &DidChangeParams {
+                    text_document: DidChangeTextDoc { uri: &uri, version },
+                    content_changes: [ContentChange { text }],
+                },
             )
             .await;
             return;
         }
-        let params = lsp_types::DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri,
-                language_id: path
-                    .to_str()
-                    .and_then(crate::server::language_id)
-                    .map_or("plaintext", |(_, id)| id)
-                    .to_string(),
-                version: 1,
-                text: text.to_string(),
-            },
-        };
-        self.notify(
+        #[derive(serde::Serialize)]
+        struct TextDocItem<'a> {
+            uri: &'a Uri,
+            #[serde(rename = "languageId")]
+            language_id: &'a str,
+            version: i32,
+            text: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct DidOpenParams<'a> {
+            #[serde(rename = "textDocument")]
+            text_document: TextDocItem<'a>,
+        }
+        let language_id = path
+            .to_str()
+            .and_then(crate::server::language_id)
+            .map_or("plaintext", |(_, id)| id);
+        self.notify_typed(
             "textDocument/didOpen",
-            serde_json::to_value(params).unwrap_or(Value::Null),
+            &DidOpenParams {
+                text_document: TextDocItem {
+                    uri: &uri,
+                    language_id,
+                    version: 1,
+                    text,
+                },
+            },
         )
         .await;
     }
@@ -621,6 +669,10 @@ impl Client {
             .lock()
             .map(|mut documents| documents.drain().map(|(uri, _)| uri).collect())
             .unwrap_or_default();
+        if let Ok(mut cache) = self.class_file_texts.lock() {
+            cache.0.clear();
+            cache.1.clear();
+        }
         for uri in given {
             if let Ok(uri) = uri.parse::<Uri>() {
                 self.close_uri(uri).await;
@@ -1190,22 +1242,21 @@ impl Client {
         cache: &'a mut HashMap<String, Option<IndexedText>>,
     ) -> Option<&'a IndexedText> {
         if !cache.contains_key(uri) {
-            let text = self
-                .documents
-                .lock()
-                .ok()
-                .and_then(|docs| docs.get(uri).map(|(_, text)| text.clone()))
-                .or_else(|| {
-                    let key = uri.split('?').next().unwrap_or(uri);
-                    self.class_file_texts
-                        .lock()
-                        .ok()
-                        .and_then(|files| files.get(uri).or_else(|| files.get(key)).cloned())
-                })
-                .or_else(|| {
-                    let path = uri_to_path(uri)?;
-                    std::fs::read_to_string(path).ok().map(Arc::from)
-                });
+            let text =
+                self.documents
+                    .lock()
+                    .ok()
+                    .and_then(|docs| docs.get(uri).map(|(_, text)| text.clone()))
+                    .or_else(|| {
+                        let key = uri.split('?').next().unwrap_or(uri);
+                        self.class_file_texts.lock().ok().and_then(|cache| {
+                            cache.0.get(uri).or_else(|| cache.0.get(key)).cloned()
+                        })
+                    })
+                    .or_else(|| {
+                        let path = uri_to_path(uri)?;
+                        std::fs::read_to_string(path).ok().map(Arc::from)
+                    });
             cache.insert(uri.to_string(), text.map(IndexedText::new));
         }
         cache.get(uri).and_then(Option::as_ref)
@@ -1353,8 +1404,23 @@ impl Client {
     }
 
     async fn notify(&self, method: &str, params: Value) {
-        let body = json!({"jsonrpc":"2.0","method":method,"params":params}).to_string();
-        let _ = self.write(&body).await;
+        self.notify_typed(method, &params).await;
+    }
+
+    async fn notify_typed<T: serde::Serialize>(&self, method: &str, params: &T) {
+        #[derive(serde::Serialize)]
+        struct Notification<'a, T> {
+            jsonrpc: &'static str,
+            method: &'a str,
+            params: &'a T,
+        }
+        if let Ok(body) = serde_json::to_vec(&Notification {
+            jsonrpc: "2.0",
+            method,
+            params,
+        }) {
+            let _ = self.write_bytes(&body).await;
+        }
     }
 
     /// Answer a request the server made of us.
@@ -1364,8 +1430,14 @@ impl Client {
     }
 
     async fn write(&self, body: &str) -> std::io::Result<()> {
+        self.write_bytes(body.as_bytes()).await
+    }
+
+    async fn write_bytes(&self, body: &[u8]) -> std::io::Result<()> {
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
         let mut stdin = self.stdin.lock().await;
-        stdin.write_all(&frame(body)).await?;
+        stdin.write_all(header.as_bytes()).await?;
+        stdin.write_all(body).await?;
         stdin.flush().await
     }
 
@@ -1625,9 +1697,8 @@ async fn read_loop(
         if reader.read_exact(&mut body).await.is_err() {
             return None;
         }
-        let body = String::from_utf8_lossy(&body).into_owned();
 
-        match decode(&body) {
+        match decode_bytes(&body) {
             Incoming::Response { id, result } => {
                 if let Some(tx) = pending.lock().await.remove(&id) {
                     let _ = tx.send(result);

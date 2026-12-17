@@ -1004,13 +1004,16 @@ impl GeminiParser {
         let key = (parent, index);
         match str_of(s, "step_type").as_str() {
             "agent_response" => {
+                if parent.is_some() {
+                    return Vec::new();
+                }
                 let text = self.texts.entry(key).or_default();
                 text.push_str(&str_of(s, "text_delta"));
                 if !done {
                     return Vec::new();
                 }
                 let text = self.texts.remove(&key).unwrap_or_default();
-                if text.trim().is_empty() || parent.is_some() {
+                if text.trim().is_empty() {
                     Vec::new()
                 } else {
                     vec![RunEvent::Text(text.trim_end().to_string())]

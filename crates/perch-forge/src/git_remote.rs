@@ -27,7 +27,7 @@ pub fn decode_url_path(path: &str) -> Option<String> {
         .map(|parts| parts.join("/"))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRemoteUrls {
     host: String,
     hostname: String,

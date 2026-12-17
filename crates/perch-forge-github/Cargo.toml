@@ -16,6 +16,7 @@ tracing.workspace = true
 percent-encoding = "2"
 http = "1"
 base64 = "0.22"
+flate2 = "1"
 jiff.workspace = true
 tokio.workspace = true
 url = "2"

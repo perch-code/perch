@@ -69,6 +69,8 @@ pub(crate) async fn build(
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(connect_timeout)
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Some(std::time::Duration::from_secs(60)))
         .user_agent(concat!("perch/", env!("CARGO_PKG_VERSION")));
     if !use_identity {
         // The resolver supplies the exact socket addresses used to connect.

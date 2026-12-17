@@ -3497,6 +3497,7 @@ version = "0.15.0"
 dependencies = [
  "anyhow",
  "base64",
+ "flate2",
  "http",
  "jiff",
  "percent-encoding",

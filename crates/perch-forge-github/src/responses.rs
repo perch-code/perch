@@ -6,12 +6,19 @@
 //! the bound is passed, the paths read least recently go first.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How many bytes of bodies are kept. A large pull request's review
-/// comments run to a few megabytes, so this holds several open at once.
-pub(crate) const BUDGET_BYTES: usize = 32 * 1024 * 1024;
+use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
+
+/// How many bytes of stored bodies are kept. Bodies >= 2 KiB are fast-deflate
+/// compressed, so 8 MiB compressed holds ~40–60 MiB of logical JSON responses
+/// in a fraction of the RAM.
+pub(crate) const BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
+/// Minimum body size before fast-deflate compression is attempted.
+const COMPRESS_MIN_BYTES: usize = 2048;
 
 /// How many forgotten paths are remembered for the reads still out when
 /// they were forgotten. Past it the oldest goes, and every read asked
@@ -29,8 +36,117 @@ pub(crate) struct Known {
     pub link: Option<String>,
 }
 
+enum StoredBody {
+    Plain(Arc<str>),
+    Deflated {
+        bytes: Vec<u8>,
+        uncompressed_len: usize,
+    },
+}
+
+impl StoredBody {
+    fn from_arc(body: Arc<str>) -> Self {
+        if body.len() >= COMPRESS_MIN_BYTES {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            if enc.write_all(body.as_bytes()).is_ok() {
+                if let Ok(compressed) = enc.finish() {
+                    if compressed.len() < body.len() {
+                        return Self::Deflated {
+                            bytes: compressed,
+                            uncompressed_len: body.len(),
+                        };
+                    }
+                }
+            }
+        }
+        Self::Plain(body)
+    }
+
+    fn stored_len(&self) -> usize {
+        match self {
+            Self::Plain(s) => s.len(),
+            Self::Deflated { bytes, .. } => bytes.len(),
+        }
+    }
+
+    fn to_string(&self) -> Option<String> {
+        match self {
+            Self::Plain(s) => Some(s.to_string()),
+            Self::Deflated {
+                bytes,
+                uncompressed_len,
+            } => {
+                let mut out = String::with_capacity(*uncompressed_len);
+                DeflateDecoder::new(bytes.as_slice())
+                    .read_to_string(&mut out)
+                    .ok()?;
+                Some(out)
+            }
+        }
+    }
+
+    fn to_arc(&self) -> Option<Arc<str>> {
+        match self {
+            Self::Plain(s) => Some(s.clone()),
+            Self::Deflated { .. } => self.to_string().map(Arc::from),
+        }
+    }
+}
+
+/// Metadata + lazily-decompressed body handle returned by [`Responses::get_lazy`],
+/// avoiding decompression on 200 OK responses or metadata-only checks.
+#[derive(Clone)]
+pub(crate) struct LazyKnown {
+    pub credentials: Option<perch_http::CredentialVersion>,
+    pub etag: String,
+    body: Arc<StoredBody>,
+    pub link: Option<String>,
+}
+
+impl LazyKnown {
+    pub(crate) fn body_string(&self) -> Option<String> {
+        self.body.to_string()
+    }
+}
+
+struct StoredKnown {
+    credentials: Option<perch_http::CredentialVersion>,
+    etag: String,
+    body: Arc<StoredBody>,
+    link: Option<String>,
+}
+
+impl StoredKnown {
+    fn from_known(known: Known) -> Self {
+        Self {
+            credentials: known.credentials,
+            etag: known.etag,
+            body: Arc::new(StoredBody::from_arc(known.body)),
+            link: known.link,
+        }
+    }
+
+    fn to_lazy(&self) -> LazyKnown {
+        LazyKnown {
+            credentials: self.credentials,
+            etag: self.etag.clone(),
+            body: Arc::clone(&self.body),
+            link: self.link.clone(),
+        }
+    }
+
+    fn to_known(&self) -> Option<Known> {
+        Some(Known {
+            credentials: self.credentials,
+            etag: self.etag.clone(),
+            body: self.body.to_arc()?,
+            link: self.link.clone(),
+        })
+    }
+}
+
 struct Entry {
-    known: Known,
+    known: StoredKnown,
     used: u64,
     /// When GitHub last said this body was current: it was read, or a
     /// conditional read of it came back 304.
@@ -71,7 +187,16 @@ impl Responses {
         self.clock += 1;
         let entry = self.entries.get_mut(path)?;
         entry.used = self.clock;
-        Some(entry.known.clone())
+        entry.known.to_known()
+    }
+
+    /// What was last read at `path`, marked as just used, without decompressing
+    /// its body until the caller actually needs it (e.g. on a 304 response).
+    pub fn get_lazy(&mut self, path: &str) -> Option<LazyKnown> {
+        self.clock += 1;
+        let entry = self.entries.get_mut(path)?;
+        entry.used = self.clock;
+        Some(entry.known.to_lazy())
     }
 
     /// What was last read at `path`, if GitHub said it was current no
@@ -84,9 +209,27 @@ impl Responses {
     }
 
     /// GitHub said what is kept at `path` is still current.
+    #[cfg(test)]
     pub fn confirm(&mut self, path: &str) {
         if let Some(entry) = self.entries.get_mut(path) {
             entry.checked = Instant::now();
+        }
+    }
+
+    /// Confirm `path` without decompressing its stored body when its
+    /// credentials and tag still match the 304 response.
+    pub fn confirm_if(
+        &mut self,
+        path: &str,
+        credentials: Option<perch_http::CredentialVersion>,
+        etag: Option<&str>,
+    ) {
+        self.clock += 1;
+        if let Some(entry) = self.entries.get_mut(path) {
+            if entry.known.credentials == credentials && Some(entry.known.etag.as_str()) == etag {
+                entry.used = self.clock;
+                entry.checked = Instant::now();
+            }
         }
     }
 
@@ -95,7 +238,8 @@ impl Responses {
     /// before.
     pub fn put(&mut self, path: &str, known: Known) {
         self.remove(path);
-        let size = cost(path, &known);
+        let stored = StoredKnown::from_known(known);
+        let size = cost(path, &stored);
         if size > self.budget {
             return;
         }
@@ -104,7 +248,7 @@ impl Responses {
         self.entries.insert(
             path.to_string(),
             Entry {
-                known,
+                known: stored,
                 used: self.clock,
                 checked: Instant::now(),
             },
@@ -178,8 +322,8 @@ impl Responses {
     }
 }
 
-fn cost(path: &str, known: &Known) -> usize {
-    path.len() + known.body.len() + known.link.as_ref().map_or(0, String::len)
+fn cost(path: &str, known: &StoredKnown) -> usize {
+    path.len() + known.body.stored_len() + known.link.as_ref().map_or(0, String::len)
 }
 
 #[cfg(test)]

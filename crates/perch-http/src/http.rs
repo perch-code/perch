@@ -755,12 +755,19 @@ impl HttpClient {
                 }
             }
             let client = if trusted {
-                &self.trusted_client
+                self.trusted_client
+                    .get_or_try_init(|| tls::build(self.tls.as_ref(), true, self.connect_timeout))
+                    .await?
+            } else if self.tls.is_none() && self.connect_timeout == CONNECT_TIMEOUT {
+                static SHARED_PUBLIC_CLIENT: OnceCell<reqwest::Client> = OnceCell::const_new();
+                SHARED_PUBLIC_CLIENT
+                    .get_or_try_init(|| tls::build(None, false, CONNECT_TIMEOUT))
+                    .await?
             } else {
-                &self.public_client
-            }
-            .get_or_try_init(|| tls::build(self.tls.as_ref(), trusted, self.connect_timeout))
-            .await?;
+                self.public_client
+                    .get_or_try_init(|| tls::build(self.tls.as_ref(), false, self.connect_timeout))
+                    .await?
+            };
             let mut headers = req.headers.clone();
             if !req.media {
                 headers
