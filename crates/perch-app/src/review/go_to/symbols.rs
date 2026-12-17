@@ -273,8 +273,18 @@ fn matches<'a>(
             None => place,
         }
     };
+    struct SymbolHit<'a> {
+        kind: &'static str,
+        name_rank: MatchRank,
+        detail_rank: MatchRank,
+        path: &'a str,
+        symbol: &'a SymbolInfo,
+        description: Option<String>,
+        name_matches: Vec<std::ops::Range<usize>>,
+        directory_matches: Vec<std::ops::Range<usize>>,
+    }
     let mut matcher = Matcher::default();
-    let mut hits: Vec<_> = symbols
+    let mut hits: Vec<SymbolHit<'a>> = symbols
         .filter_map(|(path, symbol)| {
             let mut name_score = if name.is_empty() {
                 Score::default()
@@ -319,60 +329,48 @@ fn matches<'a>(
                 Some(desc) => match_rank(detail_exact, &detail_score, char_len(desc)),
                 None => match_rank(false, &detail_score, 0),
             };
-            Some((
-                kind(symbol.kind, path),
+            Some(SymbolHit {
+                kind: kind(symbol.kind, path),
                 name_rank,
                 detail_rank,
                 path,
                 symbol,
                 description,
-                name_score.name,
-                detail_score.name,
-            ))
+                name_matches: name_score.name,
+                directory_matches: detail_score.name,
+            })
         })
         .collect();
     let unfiltered = name.is_empty() && context_words.is_empty();
-    let cmp_hit = |a: &(
-        &'static str,
-        MatchRank,
-        MatchRank,
-        &str,
-        &SymbolInfo,
-        Option<String>,
-        Vec<std::ops::Range<usize>>,
-        Vec<std::ops::Range<usize>>,
-    ),
-                   b: &(
-        &'static str,
-        MatchRank,
-        MatchRank,
-        &str,
-        &SymbolInfo,
-        Option<String>,
-        Vec<std::ops::Range<usize>>,
-        Vec<std::ops::Range<usize>>,
-    )| {
-        if grouped && a.0 != b.0 {
-            return a.0.cmp(b.0);
+    let cmp_hit = |a: &SymbolHit<'a>, b: &SymbolHit<'a>| {
+        if grouped && a.kind != b.kind {
+            return a.kind.cmp(b.kind);
         }
         if unfiltered {
             return match section {
-                Section::Workspace => {
-                    a.4.name
-                        .cmp(&b.4.name)
-                        .then_with(|| a.3.cmp(b.3))
-                        .then_with(|| a.4.start.cmp(&b.4.start))
-                }
-                _ => a.4.start.cmp(&b.4.start),
+                Section::Workspace => a
+                    .symbol
+                    .name
+                    .cmp(&b.symbol.name)
+                    .then_with(|| a.path.cmp(b.path))
+                    .then_with(|| a.symbol.start.cmp(&b.symbol.start)),
+                _ => a.symbol.start.cmp(&b.symbol.start),
             };
         }
-        a.1.cmp(&b.1)
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| char_len(a.3).cmp(&char_len(b.3)))
-            .then_with(|| a.4.name.chars().map(lower).cmp(b.4.name.chars().map(lower)))
-            .then_with(|| a.4.name.cmp(&b.4.name))
-            .then_with(|| a.3.cmp(b.3))
-            .then_with(|| a.4.start.cmp(&b.4.start))
+        a.name_rank
+            .cmp(&b.name_rank)
+            .then_with(|| a.detail_rank.cmp(&b.detail_rank))
+            .then_with(|| char_len(a.path).cmp(&char_len(b.path)))
+            .then_with(|| {
+                a.symbol
+                    .name
+                    .chars()
+                    .map(lower)
+                    .cmp(b.symbol.name.chars().map(lower))
+            })
+            .then_with(|| a.symbol.name.cmp(&b.symbol.name))
+            .then_with(|| a.path.cmp(b.path))
+            .then_with(|| a.symbol.start.cmp(&b.symbol.start))
     };
     // An unfiltered document reads from top to bottom. A workspace can
     // receive replies in any order, so ties there also use path and position.
@@ -390,30 +388,30 @@ fn matches<'a>(
     }
     let picks = hits
         .into_iter()
-        .map(
-            |(kind, _, _, path, symbol, description, name_matches, directory_matches)| {
-                let description = description.unwrap_or_else(|| format_description(path, symbol));
-                Pick::Symbol {
-                    hit: Hit {
-                        path: path.into(),
-                        name: symbol.name.clone(),
-                        directory: description,
-                        name_matches,
-                        directory_matches,
-                        section: if grouped {
-                            Section::Kind(kind)
-                        } else {
-                            section
-                        },
-                        status: None,
+        .map(|hit| {
+            let description = hit
+                .description
+                .unwrap_or_else(|| format_description(hit.path, hit.symbol));
+            Pick::Symbol {
+                hit: Hit {
+                    path: hit.path.into(),
+                    name: hit.symbol.name.clone(),
+                    directory: description,
+                    name_matches: hit.name_matches,
+                    directory_matches: hit.directory_matches,
+                    section: if grouped {
+                        Section::Kind(hit.kind)
+                    } else {
+                        section
                     },
-                    kind,
-                    line: symbol.start.line as usize,
-                    column: symbol.start.character as usize,
-                    base,
-                }
-            },
-        )
+                    status: None,
+                },
+                kind: hit.kind,
+                line: hit.symbol.start.line as usize,
+                column: hit.symbol.start.character as usize,
+                base,
+            }
+        })
         .collect();
     Results {
         picks,

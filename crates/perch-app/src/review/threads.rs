@@ -1120,148 +1120,154 @@ fn composer_footer(
             FooterMode::Ready
         }
     });
-    dyn_container(move || mode.get(), move |mode| match mode {
-        FooterMode::Ready => Stack::horizontal((
-            agent_picker(app, state),
-            access_picker(app, state, backend.clone()),
-            Empty::new().style(|s| s.flex_grow(1.0_f32)),
-            crate::review::close_menu::split_button(app, state),
-            send_button(move || send_label(state), send.clone()).debug_name("composer-send"),
-        ))
-        // In a narrow column the buttons that close go under the pickers,
-        // at the right, rather than past the card's edge.
-        .style(|s| {
-            s.items_center()
-                .width_full()
-                .gap(6.0)
-                .flex_wrap(floem::taffy::FlexWrap::Wrap)
-                .justify_end()
-                .margin_top(theme::COMPOSER_GAP)
-        })
-        .into_any(),
-        FooterMode::Confirming => Stack::horizontal((
-            Label::derived(move || {
-                let target = state
-                    .pull_request
-                    .with(|pull| {
-                        pull.as_ref()
-                            .map(|p| (p.repo.clone(), perch_core::ItemKind::PullRequest, p.number))
-                    })
-                    .or_else(|| {
-                        state.issue.with(|issue| {
-                            issue
-                                .as_ref()
-                                .map(|i| (i.repo.clone(), perch_core::ItemKind::Issue, i.number))
-                        })
-                    })
-                    .map(|(repo, kind, number)| {
-                        app.subject_web_url(&repo, kind, number)
-                            .and_then(|s| s.split_once("://").map(|(_, target)| target.to_owned()))
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "{}{}",
-                                    repo.display_name(),
-                                    kind.reference(app.forge_kind_for_repo(&repo), number)
-                                )
+    dyn_container(
+        move || mode.get(),
+        move |mode| match mode {
+            FooterMode::Ready => Stack::horizontal((
+                agent_picker(app, state),
+                access_picker(app, state, backend.clone()),
+                Empty::new().style(|s| s.flex_grow(1.0_f32)),
+                crate::review::close_menu::split_button(app, state),
+                send_button(move || send_label(state), send.clone()).debug_name("composer-send"),
+            ))
+            // In a narrow column the buttons that close go under the pickers,
+            // at the right, rather than past the card's edge.
+            .style(|s| {
+                s.items_center()
+                    .width_full()
+                    .gap(6.0)
+                    .flex_wrap(floem::taffy::FlexWrap::Wrap)
+                    .justify_end()
+                    .margin_top(theme::COMPOSER_GAP)
+            })
+            .into_any(),
+            FooterMode::Confirming => Stack::horizontal((
+                Label::derived(move || {
+                    let target = state
+                        .pull_request
+                        .with(|pull| {
+                            pull.as_ref().map(|p| {
+                                (p.repo.clone(), perch_core::ItemKind::PullRequest, p.number)
                             })
-                    })
-                    .unwrap_or_else(|| state.forge_name().to_owned());
-                // An issue says why it closes, but for completed, the
-                // close GitHub takes a plain one for.
-                let why = if state.issue.with(Option::is_some) {
-                    match state.composer_close_reason.get() {
-                        IssueCloseReason::Completed => String::new(),
-                        IssueCloseReason::NotPlanned => " as not planned".to_string(),
-                        IssueCloseReason::Duplicate(n) => format!(" as a duplicate of #{n}"),
-                    }
-                } else {
-                    String::new()
-                };
-                let decline = declining(state);
-                if !state.composer_closing.get() {
-                    format!("Post to {target}?")
-                } else if state.composer_draft.with(|d| d.trim().is_empty()) {
-                    format!(
-                        "{} {target}{why}?",
-                        if decline { "Decline" } else { "Close" }
-                    )
-                } else {
-                    format!(
-                        "Comment on and {} {target}{why}?",
-                        if decline { "decline" } else { "close" }
-                    )
-                }
-            })
-            .style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .font_weight(theme::weight_emphasis())
-                    .color(theme::fg())
-                    .text_ellipsis()
-                    .min_width(0.0)
-                    .selectable(false)
-            })
-            .debug_name("composer-confirm"),
-            Empty::new().style(|s| s.flex_grow(1.0_f32)),
-            text_button(
-                || "Cancel".to_string(),
-                SidebarIcon::Close,
-                move || state.composer_confirming.set(false),
-            )
-            .debug_name("composer-cancel-post"),
-            send_button(
-                move || {
-                    if state.composer_closing.get() {
-                        if declining(state) { "Decline" } else { "Close" }.to_string()
+                        })
+                        .or_else(|| {
+                            state.issue.with(|issue| {
+                                issue.as_ref().map(|i| {
+                                    (i.repo.clone(), perch_core::ItemKind::Issue, i.number)
+                                })
+                            })
+                        })
+                        .map(|(repo, kind, number)| {
+                            app.subject_web_url(&repo, kind, number)
+                                .and_then(|s| {
+                                    s.split_once("://").map(|(_, target)| target.to_owned())
+                                })
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "{}{}",
+                                        repo.display_name(),
+                                        kind.reference(app.forge_kind_for_repo(&repo), number)
+                                    )
+                                })
+                        })
+                        .unwrap_or_else(|| state.forge_name().to_owned());
+                    // An issue says why it closes, but for completed, the
+                    // close GitHub takes a plain one for.
+                    let why = if state.issue.with(Option::is_some) {
+                        match state.composer_close_reason.get() {
+                            IssueCloseReason::Completed => String::new(),
+                            IssueCloseReason::NotPlanned => " as not planned".to_string(),
+                            IssueCloseReason::Duplicate(n) => format!(" as a duplicate of #{n}"),
+                        }
                     } else {
-                        "Post".to_string()
-                    }
-                },
-                send.clone(),
-            )
-            .debug_name("composer-post"),
-        ))
-        .style(|s| {
-            s.items_center()
-                .width_full()
-                .gap(6.0)
-                .margin_top(theme::COMPOSER_GAP)
-        })
-        .into_any(),
-        FooterMode::Posting => Stack::horizontal((
-            Label::derived(move || {
-                let (closing, applying) = state.posting.with(|p| {
-                    p.as_ref()
-                        .map_or((false, false), |p| (p.closing, p.applying))
-                });
-                if closing {
-                    if declining(state) {
-                        "Declining…"
+                        String::new()
+                    };
+                    let decline = declining(state);
+                    if !state.composer_closing.get() {
+                        format!("Post to {target}?")
+                    } else if state.composer_draft.with(|d| d.trim().is_empty()) {
+                        format!(
+                            "{} {target}{why}?",
+                            if decline { "Decline" } else { "Close" }
+                        )
                     } else {
-                        "Closing…"
+                        format!(
+                            "Comment on and {} {target}{why}?",
+                            if decline { "decline" } else { "close" }
+                        )
                     }
-                    .to_string()
-                } else if applying {
-                    "Applying\u{2026}".to_string()
-                } else {
-                    "Posting\u{2026}".to_string()
-                }
-            })
+                })
+                .style(|s| {
+                    s.font_size(theme::TEXT_META)
+                        .font_weight(theme::weight_emphasis())
+                        .color(theme::fg())
+                        .text_ellipsis()
+                        .min_width(0.0)
+                        .selectable(false)
+                })
+                .debug_name("composer-confirm"),
+                Empty::new().style(|s| s.flex_grow(1.0_f32)),
+                text_button(
+                    || "Cancel".to_string(),
+                    SidebarIcon::Close,
+                    move || state.composer_confirming.set(false),
+                )
+                .debug_name("composer-cancel-post"),
+                send_button(
+                    move || {
+                        if state.composer_closing.get() {
+                            if declining(state) { "Decline" } else { "Close" }.to_string()
+                        } else {
+                            "Post".to_string()
+                        }
+                    },
+                    send.clone(),
+                )
+                .debug_name("composer-post"),
+            ))
             .style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .color(theme::fg_muted())
-                    .selectable(false)
+                s.items_center()
+                    .width_full()
+                    .gap(6.0)
+                    .margin_top(theme::COMPOSER_GAP)
             })
-            .debug_name("composer-posting"),
-            Empty::new().style(|s| s.flex_grow(1.0_f32)),
-        ))
-        .style(|s| {
-            s.items_center()
-                .width_full()
-                .height(30.0)
-                .margin_top(theme::COMPOSER_GAP)
-        })
-        .into_any(),
-    })
+            .into_any(),
+            FooterMode::Posting => Stack::horizontal((
+                Label::derived(move || {
+                    let (closing, applying) = state.posting.with(|p| {
+                        p.as_ref()
+                            .map_or((false, false), |p| (p.closing, p.applying))
+                    });
+                    if closing {
+                        if declining(state) {
+                            "Declining…"
+                        } else {
+                            "Closing…"
+                        }
+                        .to_string()
+                    } else if applying {
+                        "Applying\u{2026}".to_string()
+                    } else {
+                        "Posting\u{2026}".to_string()
+                    }
+                })
+                .style(|s| {
+                    s.font_size(theme::TEXT_META)
+                        .color(theme::fg_muted())
+                        .selectable(false)
+                })
+                .debug_name("composer-posting"),
+                Empty::new().style(|s| s.flex_grow(1.0_f32)),
+            ))
+            .style(|s| {
+                s.items_center()
+                    .width_full()
+                    .height(30.0)
+                    .margin_top(theme::COMPOSER_GAP)
+            })
+            .into_any(),
+        },
+    )
     .into_any()
 }
 

@@ -4040,8 +4040,7 @@ fn chip(
 ) -> impl IntoView {
     let clicks = on_click.is_some();
     Container::new(
-        Label::new(text)
-            .style(move |s| badge_text(s, ink()).text_ellipsis().max_width(200.0)),
+        Label::new(text).style(move |s| badge_text(s, ink()).text_ellipsis().max_width(200.0)),
     )
     .on_event_stop(el::Click, move |_, _| {
         if let Some(on_click) = &on_click {

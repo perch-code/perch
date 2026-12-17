@@ -589,11 +589,9 @@ fn location_row(
 /// colour. Clip rich text to one row so only the first line shows.
 pub(crate) fn line_text(text: String, symbol: String, muted: bool) -> impl IntoView {
     // Laid out again when the appearance changes: the colours are in it.
-    rich_text(
-        String::new(),
-        AttrsList::new(Attrs::new()),
-        move || layout(&text, &symbol, muted),
-    )
+    rich_text(String::new(), AttrsList::new(Attrs::new()), move || {
+        layout(&text, &symbol, muted)
+    })
     .style(|s| s.width_full())
     .clip()
     .style(|s| {

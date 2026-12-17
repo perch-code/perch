@@ -810,76 +810,76 @@ impl AppState {
             to.set(from.get_untracked());
         }
         Effect::batch(|| {
-        copy(self.avatars, data.avatars);
-        copy(self.avatar_generation, data.avatar_generation);
-        copy(self.repos, data.repos);
-        copy(self.repos_known, data.repos_known);
-        copy(self.trusted_servers, data.trusted_servers);
-        copy(self.github_hosts, data.github_hosts);
-        copy(self.forges_known, data.forges_known);
-        copy(self.forge_routes, data.forge_routes);
-        copy(self.forges, data.forges);
-        copy(self.settings_file, data.settings_file);
-        copy(self.link, data.link);
-        copy(self.host_checks, data.host_checks);
-        copy(self.browse, data.browse);
-        copy(self.browse_revision, data.browse_revision);
-        copy(self.items, data.items);
-        copy(self.notifications, data.notifications);
-        copy(self.done_notifications, data.done_notifications);
-        copy(self.snoozed_notifications, data.snoozed_notifications);
-        copy(self.participants, data.participants);
-        copy(self.item_activity, data.item_activity);
-        copy(self.notifications_polled, data.notifications_polled);
-        copy(self.agent, data.agent);
-        copy(self.work_approvals, data.work_approvals);
-        copy(self.usage, data.usage);
-        copy(self.update, data.update);
-        copy(self.viewer, data.viewer);
-        copy(self.agent_runs, data.agent_runs);
-        copy(self.agent_run_events, data.agent_run_events);
-        // A page on its way was asked for by the other window.
-        self.agent_run_events_pages
-            .set(data.agent_run_events_pages.with_untracked(|pages| {
-                pages
-                    .iter()
-                    .map(|(id, page)| {
-                        (
-                            id.clone(),
-                            HistoryPage {
-                                loading: false,
-                                ..*page
-                            },
-                        )
-                    })
-                    .collect()
-            }));
-        copy(self.item_runs, data.item_runs);
-        copy(self.review_capabilities, data.review_capabilities);
-        copy(self.review_preferences, data.review_preferences);
-        copy(self.review_base_refs, data.review_base_refs);
-        copy(self.review_groups, data.review_groups);
-        copy(self.review_findings, data.review_findings);
-        copy(self.status, data.status);
-        copy(self.now, data.now);
-        copy(self.new_work.prefix, data.new_work.prefix);
-        copy(self.item_filters, settings.item_filters);
-        copy(self.drawer_view, settings.drawer_view);
-        copy(self.drawer_open, settings.drawer_open);
-        copy(self.drawer_width, settings.drawer_width);
-        copy(self.agent_monitor_height, settings.agent_monitor_height);
-        copy(self.sidebar_open, settings.sidebar_open);
-        copy(self.sidebar_width, settings.sidebar_width);
-        if let (Some(to), Some(data), Some(settings)) = (
-            self.review.get_untracked(),
-            data.review.get_untracked(),
-            settings.review.get_untracked(),
-        ) {
-            copy(to.approvals, data.approvals);
-            copy(to.grants, data.grants);
-            copy(to.run_changes, data.run_changes);
-            copy(to.layout, settings.layout);
-        }
+            copy(self.avatars, data.avatars);
+            copy(self.avatar_generation, data.avatar_generation);
+            copy(self.repos, data.repos);
+            copy(self.repos_known, data.repos_known);
+            copy(self.trusted_servers, data.trusted_servers);
+            copy(self.github_hosts, data.github_hosts);
+            copy(self.forges_known, data.forges_known);
+            copy(self.forge_routes, data.forge_routes);
+            copy(self.forges, data.forges);
+            copy(self.settings_file, data.settings_file);
+            copy(self.link, data.link);
+            copy(self.host_checks, data.host_checks);
+            copy(self.browse, data.browse);
+            copy(self.browse_revision, data.browse_revision);
+            copy(self.items, data.items);
+            copy(self.notifications, data.notifications);
+            copy(self.done_notifications, data.done_notifications);
+            copy(self.snoozed_notifications, data.snoozed_notifications);
+            copy(self.participants, data.participants);
+            copy(self.item_activity, data.item_activity);
+            copy(self.notifications_polled, data.notifications_polled);
+            copy(self.agent, data.agent);
+            copy(self.work_approvals, data.work_approvals);
+            copy(self.usage, data.usage);
+            copy(self.update, data.update);
+            copy(self.viewer, data.viewer);
+            copy(self.agent_runs, data.agent_runs);
+            copy(self.agent_run_events, data.agent_run_events);
+            // A page on its way was asked for by the other window.
+            self.agent_run_events_pages
+                .set(data.agent_run_events_pages.with_untracked(|pages| {
+                    pages
+                        .iter()
+                        .map(|(id, page)| {
+                            (
+                                id.clone(),
+                                HistoryPage {
+                                    loading: false,
+                                    ..*page
+                                },
+                            )
+                        })
+                        .collect()
+                }));
+            copy(self.item_runs, data.item_runs);
+            copy(self.review_capabilities, data.review_capabilities);
+            copy(self.review_preferences, data.review_preferences);
+            copy(self.review_base_refs, data.review_base_refs);
+            copy(self.review_groups, data.review_groups);
+            copy(self.review_findings, data.review_findings);
+            copy(self.status, data.status);
+            copy(self.now, data.now);
+            copy(self.new_work.prefix, data.new_work.prefix);
+            copy(self.item_filters, settings.item_filters);
+            copy(self.drawer_view, settings.drawer_view);
+            copy(self.drawer_open, settings.drawer_open);
+            copy(self.drawer_width, settings.drawer_width);
+            copy(self.agent_monitor_height, settings.agent_monitor_height);
+            copy(self.sidebar_open, settings.sidebar_open);
+            copy(self.sidebar_width, settings.sidebar_width);
+            if let (Some(to), Some(data), Some(settings)) = (
+                self.review.get_untracked(),
+                data.review.get_untracked(),
+                settings.review.get_untracked(),
+            ) {
+                copy(to.approvals, data.approvals);
+                copy(to.grants, data.grants);
+                copy(to.run_changes, data.run_changes);
+                copy(to.layout, settings.layout);
+            }
         });
     }
 
@@ -4537,8 +4537,11 @@ impl AppState {
         kind: perch_core::ItemKind,
         number: u64,
     ) -> bool {
-        self.unread_subjects
-            .with(|unread| unread.get(repo).is_some_and(|set| set.contains(&(kind, number))))
+        self.unread_subjects.with(|unread| {
+            unread
+                .get(repo)
+                .is_some_and(|set| set.contains(&(kind, number)))
+        })
     }
 
     /// The unread notification about the given pull request or issue,
@@ -5446,10 +5449,9 @@ impl AppState {
         let parsed_repo = repo.and_then(|r| r.parse::<perch_core::RepoKey>().ok());
         // Fast path: check repo-scoped key first so a cache hit avoids reading
         // `repos`/`forges` signals and formatting an account fallback key.
-        let key = match parsed_repo.as_ref() {
-            Some(repo) => Some(format!("{}\0{url}", repo.canonical())),
-            None => None,
-        };
+        let key = parsed_repo
+            .as_ref()
+            .map(|repo| format!("{}\0{url}", repo.canonical()));
         if let Some(hit) = self
             .avatars
             .with(|m| m.get(key.as_deref().unwrap_or(url)).cloned())

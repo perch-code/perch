@@ -1,9 +1,9 @@
 use floem::peniko::Color;
 use perch_core::config::Theme;
 
-use super::{current_palette, rgb, Appearance};
 #[cfg(test)]
 use super::dark_check;
+use super::{current_palette, rgb, Appearance};
 
 // Keep the six versions of each role together. The same table supplies both
 // the live style functions and the explicit palette used by Settings previews.

@@ -35,12 +35,15 @@ use crate::ui::widgets::icon_button;
 
 const DIAGRAM_CACHE_LIMIT: usize = 64;
 
+type DiagramCacheKey = (u64, usize, u64);
+type DiagramRenderResult = Result<(Drawing, String), String>;
+
 thread_local! {
-    static DIAGRAM_CACHE: RefCell<HashMap<(u64, usize, u64), Result<(Drawing, String), String>>> =
+    static DIAGRAM_CACHE: RefCell<HashMap<DiagramCacheKey, DiagramRenderResult>> =
         RefCell::new(HashMap::new());
 }
 
-fn diagram_cache_key(source: &str, palette_id: u64) -> (u64, usize, u64) {
+fn diagram_cache_key(source: &str, palette_id: u64) -> DiagramCacheKey {
     let mut h = DefaultHasher::new();
     source.hash(&mut h);
     (h.finish(), source.len(), palette_id)
@@ -49,7 +52,7 @@ fn diagram_cache_key(source: &str, palette_id: u64) -> (u64, usize, u64) {
 /// `source` laid out and parsed as a `Drawing` + SVG in the current palette's
 /// colours, caching across remounts and theme toggles and avoiding a redundant
 /// second SVG parse when `fit` does not alter the `viewBox`.
-fn render_cached(source: &str, palette_id: u64) -> Result<(Drawing, String), String> {
+fn render_cached(source: &str, palette_id: u64) -> DiagramRenderResult {
     let key = diagram_cache_key(source, palette_id);
     if let Some(hit) = DIAGRAM_CACHE.with_borrow(|cache| cache.get(&key).cloned()) {
         return hit;

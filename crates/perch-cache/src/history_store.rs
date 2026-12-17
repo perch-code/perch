@@ -258,7 +258,9 @@ impl Cache {
     }
 
     pub fn load_history_ids(&self) -> Result<Vec<String>, CacheError> {
-        let mut stmt = self.conn.prepare_cached("SELECT id FROM history_subjects")?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id FROM history_subjects")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

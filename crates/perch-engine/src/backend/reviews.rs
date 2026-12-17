@@ -607,8 +607,9 @@ fn summary_of(
     let original_review_number = match finding.created_group_id.as_deref() {
         Some(group_id) => match group_numbers.get(group_id).copied() {
             Some(number) => number,
-            None => cache(ctx, |cache| cache.load_review_group(group_id))?
-                .map(|group| group.number),
+            None => {
+                cache(ctx, |cache| cache.load_review_group(group_id))?.map(|group| group.number)
+            }
         },
         None => None,
     };

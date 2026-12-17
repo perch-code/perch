@@ -444,14 +444,14 @@ impl Matcher {
         query: &Prepared,
         gaps: bool,
     ) -> Option<Score> {
-        // A match of one run is a list of one range.
-        #[allow(clippy::single_range_in_vec_init)]
         let exact_path = if query.path.is_ascii() && path.is_ascii() {
             query.path.eq_ignore_ascii_case(path)
         } else {
             query.path.len() == path.len() && query.path.to_lowercase() == path.to_lowercase()
         };
         if exact_path {
+            // A match of one run is a list of one range.
+            #[allow(clippy::single_range_in_vec_init)]
             let whole = |text: &str| match text.chars().count() {
                 0 => Vec::new(),
                 n => vec![0..n],

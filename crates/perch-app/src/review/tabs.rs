@@ -365,43 +365,46 @@ fn change_nav(state: ReviewState) -> impl IntoView {
         state.active_file().map(|f| f.change_count()).unwrap_or(0)
     });
 
-    dyn_container(move || count.get(), move |n| {
-        if n == 0 {
-            Empty::new().into_any()
-        } else {
-            let at = move || change_position(state);
-            let number = |s: Style| s.font_size(theme::TEXT_BADGE).selectable(false);
-            Stack::horizontal((
-                nav_button(state, false),
-                tip_with(
-                    Stack::horizontal((
-                        Label::derived(move || at().to_string())
-                            .style(move |s| {
-                                number(s)
-                                    .color(theme::fg())
-                                    .margin_right(4.0)
-                                    .apply_if(at() == 0, |s| s.hide())
+    dyn_container(
+        move || count.get(),
+        move |n| {
+            if n == 0 {
+                Empty::new().into_any()
+            } else {
+                let at = move || change_position(state);
+                let number = |s: Style| s.font_size(theme::TEXT_BADGE).selectable(false);
+                Stack::horizontal((
+                    nav_button(state, false),
+                    tip_with(
+                        Stack::horizontal((
+                            Label::derived(move || at().to_string())
+                                .style(move |s| {
+                                    number(s)
+                                        .color(theme::fg())
+                                        .margin_right(4.0)
+                                        .apply_if(at() == 0, |s| s.hide())
+                                })
+                                .debug_name("change position"),
+                            Label::derived(move || {
+                                if at() == 0 {
+                                    n.to_string()
+                                } else {
+                                    format!("/ {n}")
+                                }
                             })
-                            .debug_name("change position"),
-                        Label::derived(move || {
-                            if at() == 0 {
-                                n.to_string()
-                            } else {
-                                format!("/ {n}")
-                            }
-                        })
-                        .style(move |s| number(s).color(theme::fg_muted()))
-                        .debug_name("change total"),
-                    ))
-                    .style(|s| s.items_center().margin_horiz(4.0)),
-                    move || format!("{} in this file", count_of(n, "change", "changes")),
-                ),
-                nav_button(state, true),
-            ))
-            .style(|s| s.items_center().padding_horiz(10.0).flex_shrink(0.0_f32))
-            .into_any()
-        }
-    })
+                            .style(move |s| number(s).color(theme::fg_muted()))
+                            .debug_name("change total"),
+                        ))
+                        .style(|s| s.items_center().margin_horiz(4.0)),
+                        move || format!("{} in this file", count_of(n, "change", "changes")),
+                    ),
+                    nav_button(state, true),
+                ))
+                .style(|s| s.items_center().padding_horiz(10.0).flex_shrink(0.0_f32))
+                .into_any()
+            }
+        },
+    )
     .style(|s| {
         s.flex_shrink(0.0_f32)
             .height_full()

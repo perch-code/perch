@@ -7,7 +7,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use floem::event::EventPropagation;
-use floem::peniko::{Blob, Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality};
+use floem::peniko::{
+    Blob, Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality,
+};
 use floem::prelude::*;
 use floem::reactive::Effect;
 use floem::style::Style;
@@ -1166,14 +1168,14 @@ pub fn icon_button(
 ) -> impl IntoView {
     Container::new(dynamic_sidebar_glyph(glyph, color))
         .on_event_stop(floem::event::listener::Click, move |_, _| on_click())
-    .style(|s| {
-        clickable(s)
-            .size(26.0, 26.0)
-            .items_center()
-            .justify_center()
-            .border_radius(13.0)
-            .hover(|s| s.background(theme::badge_bg()))
-    })
+        .style(|s| {
+            clickable(s)
+                .size(26.0, 26.0)
+                .items_center()
+                .justify_center()
+                .border_radius(13.0)
+                .hover(|s| s.background(theme::badge_bg()))
+        })
 }
 
 /// How far a disabled form button fades.
@@ -1407,16 +1409,14 @@ pub(crate) fn error_line(message: Option<String>, debug: &'static str) -> floem:
     Stack::horizontal((
         sidebar_glyph(SidebarIcon::Warning, theme::closed)
             .style(|s| s.size(14.0, 14.0).margin_right(7.0).flex_shrink(0.0_f32)),
-        Label::new(message)
-            .debug_name(debug)
-            .style(|s| {
-                s.min_width(0.0)
-                    .flex_grow(1.0_f32)
-                    .flex_basis(0.0)
-                    .text_wrap()
-                    .font_size(theme::TEXT_META)
-                    .color(theme::closed())
-            }),
+        Label::new(message).debug_name(debug).style(|s| {
+            s.min_width(0.0)
+                .flex_grow(1.0_f32)
+                .flex_basis(0.0)
+                .text_wrap()
+                .font_size(theme::TEXT_META)
+                .color(theme::closed())
+        }),
     ))
     .style(|s| s.width_full().items_start())
     .into_any()
@@ -1463,14 +1463,17 @@ struct DecodedAvatar {
 
 const AVATAR_DECODE_CACHE_LIMIT: usize = 512;
 
+type AvatarPtrEntry = (Weak<Vec<u8>>, Arc<DecodedAvatar>);
+type AvatarContentKey = (u64, u64, usize);
+
 thread_local! {
-    static AVATAR_PTR_CACHE: RefCell<HashMap<usize, (Weak<Vec<u8>>, Arc<DecodedAvatar>)>> =
+    static AVATAR_PTR_CACHE: RefCell<HashMap<usize, AvatarPtrEntry>> =
         RefCell::new(HashMap::new());
-    static AVATAR_CONTENT_CACHE: RefCell<HashMap<(u64, u64, usize), Arc<DecodedAvatar>>> =
+    static AVATAR_CONTENT_CACHE: RefCell<HashMap<AvatarContentKey, Arc<DecodedAvatar>>> =
         RefCell::new(HashMap::new());
 }
 
-fn avatar_content_key(bytes: &[u8]) -> (u64, u64, usize) {
+fn avatar_content_key(bytes: &[u8]) -> AvatarContentKey {
     let mut h1 = DefaultHasher::new();
     bytes.hash(&mut h1);
     let mut h2 = DefaultHasher::new();
@@ -1485,14 +1488,11 @@ fn avatar_content_key(bytes: &[u8]) -> (u64, u64, usize) {
 fn decode_cached_avatar(bytes: &Arc<Vec<u8>>) -> Arc<DecodedAvatar> {
     let ptr = Arc::as_ptr(bytes) as usize;
     if let Some(hit) = AVATAR_PTR_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .get(&ptr)
-            .and_then(|(weak, decoded)| {
-                weak.upgrade()
-                    .is_some_and(|w| Arc::ptr_eq(&w, bytes))
-                    .then(|| Arc::clone(decoded))
-            })
+        cache.borrow().get(&ptr).and_then(|(weak, decoded)| {
+            weak.upgrade()
+                .is_some_and(|w| Arc::ptr_eq(&w, bytes))
+                .then(|| Arc::clone(decoded))
+        })
     }) {
         return hit;
     }

@@ -5167,9 +5167,11 @@ async fn run(
         events.clone(),
     );
     let _ = hub.runs.set(run_manager.clone());
-    let avatar_dir = cache
-        .as_ref()
-        .and_then(|c| c.lock().ok().and_then(|g| g.avatar_dir().map(Path::to_path_buf)));
+    let avatar_dir = cache.as_ref().and_then(|c| {
+        c.lock()
+            .ok()
+            .and_then(|g| g.avatar_dir().map(Path::to_path_buf))
+    });
     let ctx = Ctx {
         rewrites: Arc::new(std::sync::Mutex::new(
             description_rewrite::RewriteState::default(),
@@ -25776,14 +25778,16 @@ async fn open_file(
     let head_fut = async {
         match &entry {
             Some(f) if f.status == perch_git::ChangeStatus::Deleted => Ok(String::new()),
-            Some(_) => match perch_git::read_side(git, &checkout.worktree, &head_rev, &path).await {
-                Ok(Some(text)) if text.len() > MAX_FILE_BYTES => {
-                    Err("file is too large to display".to_string())
+            Some(_) => {
+                match perch_git::read_side(git, &checkout.worktree, &head_rev, &path).await {
+                    Ok(Some(text)) if text.len() > MAX_FILE_BYTES => {
+                        Err("file is too large to display".to_string())
+                    }
+                    Ok(Some(text)) => Ok(text),
+                    Ok(None) => Err("file is not there".to_string()),
+                    Err(e) => Err(e.to_string()),
                 }
-                Ok(Some(text)) => Ok(text),
-                Ok(None) => Err("file is not there".to_string()),
-                Err(e) => Err(e.to_string()),
-            },
+            }
             None => {
                 let full = checkout.worktree.join(&path);
                 if let Ok(meta) = tokio::fs::metadata(&full).await {
@@ -25795,8 +25799,9 @@ async fn open_file(
                     Ok(bytes) if bytes.len() > MAX_FILE_BYTES => {
                         Err("file is too large to display".to_string())
                     }
-                    Ok(bytes) => String::from_utf8(bytes)
-                        .map_err(|_| "file is not text".to_string()),
+                    Ok(bytes) => {
+                        String::from_utf8(bytes).map_err(|_| "file is not text".to_string())
+                    }
                     Err(e) => Err(e.to_string()),
                 }
             }
@@ -27283,7 +27288,8 @@ pub fn build_loaded_file(
                     (Some(h), None) => (h, compute_and_cache_spans(lang, &base, base_key)),
                     (None, Some(b)) => (compute_and_cache_spans(lang, &head, head_key), b),
                     (None, None) => std::thread::scope(|s| {
-                        let base_handle = s.spawn(|| LineSpans::new(&base, &highlight(lang, &base)));
+                        let base_handle =
+                            s.spawn(|| LineSpans::new(&base, &highlight(lang, &base)));
                         let h = LineSpans::new(&head, &highlight(lang, &head));
                         let b = base_handle
                             .join()
@@ -27333,7 +27339,9 @@ const SPAN_CACHE_CAPACITY: usize = 64;
 static LINE_SPAN_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::VecDeque<(SpanCacheKey, perch_syntax::LineSpans)>>,
 > = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(std::collections::VecDeque::with_capacity(SPAN_CACHE_CAPACITY))
+    std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+        SPAN_CACHE_CAPACITY,
+    ))
 });
 
 fn span_cache_key(lang: perch_syntax::Language, text: &str) -> SpanCacheKey {
@@ -28009,9 +28017,11 @@ mod tests {
             drivers,
             test_public_github: Arc::new(std::sync::RwLock::new(Some(test_override))),
             preparer: Arc::new(Preparer::new(Store::new(dir.join("store")), None)),
-            avatar_dir: cache
-                .as_ref()
-                .and_then(|c| c.lock().ok().and_then(|g| g.avatar_dir().map(Path::to_path_buf))),
+            avatar_dir: cache.as_ref().and_then(|c| {
+                c.lock()
+                    .ok()
+                    .and_then(|g| g.avatar_dir().map(Path::to_path_buf))
+            }),
             cache,
             config: config_lock,
             settings: Default::default(),

@@ -62,9 +62,7 @@ use floem::prelude::*;
 use floem::reactive::Memo;
 use floem::taffy::prelude::auto;
 use floem::taffy::GridTemplateComponent;
-use floem::text::{
-    Attrs, AttrsList, FontStyle, FontWeight, InlineBox, LineHeightValue,
-};
+use floem::text::{Attrs, AttrsList, FontStyle, FontWeight, InlineBox, LineHeightValue};
 use floem::views::{Container, Decorators, Empty, Label, Stack};
 use floem::AnyView;
 use pulldown_cmark::{

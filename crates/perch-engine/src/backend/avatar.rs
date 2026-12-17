@@ -28,16 +28,21 @@ use image::{imageops, ImageFormat};
 /// milliseconds a face in a debug build.
 static CUT: LazyLock<Mutex<HashMap<u64, Vec<u8>>>> = LazyLock::new(Default::default);
 
+type DiskCutCache = HashMap<(PathBuf, bool), Vec<u8>>;
+
 /// Faces already read from disk and cut, keyed by `(disk_path, is_app_avatar)`,
 /// so repeated item broadcasts avoid re-reading avatar files from disk or
 /// contending on the SQLite cache mutex.
-static DISK_CUT: LazyLock<Mutex<HashMap<(PathBuf, bool), Vec<u8>>>> =
-    LazyLock::new(Default::default);
+static DISK_CUT: LazyLock<Mutex<DiskCutCache>> = LazyLock::new(Default::default);
 
 pub(crate) fn load_drawn_in(dir: &Path, key: &str, is_app_avatar: bool) -> Option<Vec<u8>> {
     let path = perch_cache::avatar_path_in(dir, key);
     let cache_key = (path.clone(), is_app_avatar);
-    if let Some(hit) = DISK_CUT.lock().ok().and_then(|m| m.get(&cache_key).cloned()) {
+    if let Some(hit) = DISK_CUT
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&cache_key).cloned())
+    {
         return Some(hit);
     }
     let raw = std::fs::read(&path).ok()?;

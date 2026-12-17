@@ -79,8 +79,7 @@ pub(crate) fn cached_sidebar_svg(name: SidebarIcon) -> Arc<CachedSvg> {
         let markup = sidebar_icon(name, Color::BLACK);
         let mut h = DefaultHasher::new();
         name.hash(&mut h);
-        let svg = CachedSvg::parse(&markup, 1, h.finish())
-            .expect("sidebar icon SVG must parse");
+        let svg = CachedSvg::parse(&markup, 1, h.finish()).expect("sidebar icon SVG must parse");
         cache.borrow_mut().insert(name, Arc::clone(&svg));
         svg
     })
@@ -95,8 +94,7 @@ pub(crate) fn cached_state_svg(state: SubjectState) -> Arc<CachedSvg> {
             return Arc::clone(svg);
         }
         let markup = state_icon_with_hex(state, "#000000");
-        let svg = CachedSvg::parse(&markup, 2, idx as u64)
-            .expect("state icon SVG must parse");
+        let svg = CachedSvg::parse(&markup, 2, idx as u64).expect("state icon SVG must parse");
         cache.borrow_mut()[idx] = Some(Arc::clone(&svg));
         svg
     })

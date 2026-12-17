@@ -69,8 +69,7 @@ use floem::peniko::Color;
 use floem::reactive::{Effect, RwSignal, SignalGet, SignalTrack, SignalUpdate};
 use floem::style::{CursorStyle, NoWrapOverflow, Selectable, TextOverflow};
 use floem::text::{
-    Attrs, AttrsList, Cursor, OverflowWrap, Selection, TextLayout, TextSelection,
-    TextWrapMode,
+    Attrs, AttrsList, Cursor, OverflowWrap, Selection, TextLayout, TextSelection, TextWrapMode,
 };
 use floem::ui_events::keyboard::{Code, KeyState, KeyboardEvent};
 use floem::ui_events::pointer::{PointerButton, PointerButtonEvent, PointerEvent, PointerId};
@@ -1827,9 +1826,12 @@ impl View for LinkedText {
                             theme::find_match_bg()
                         };
                         let selection = layout.selection_from_byte_range(range.start, range.end);
-                        layout.selection_geometry_with_line_metrics(&selection, |x0, y0, x1, y1| {
-                            rects.push((Rect::new(x0, y0, x1, y1) + origin.to_vec2(), color));
-                        });
+                        layout.selection_geometry_with_line_metrics(
+                            &selection,
+                            |x0, y0, x1, y1| {
+                                rects.push((Rect::new(x0, y0, x1, y1) + origin.to_vec2(), color));
+                            },
+                        );
                     }
                     rects
                 })
@@ -2123,8 +2125,9 @@ fn draw_citation_pill(cx: &mut PaintCx, rect: Rect, number: usize, font_size: f3
         theme::fg_muted()
     };
     cx.fill(&rect.to_rounded_rect(rect.height() / 2.0), bg, 0.0);
+    type PillLayoutKey = (usize, u32, [u8; 4]);
     thread_local! {
-        static PILL_LAYOUTS: RefCell<HashMap<(usize, u32, [u8; 4]), TextLayout>> =
+        static PILL_LAYOUTS: RefCell<HashMap<PillLayoutKey, TextLayout>> =
             RefCell::new(HashMap::new());
     }
     let key = (number, font_size.to_bits(), fg.to_rgba8().to_u8_array());

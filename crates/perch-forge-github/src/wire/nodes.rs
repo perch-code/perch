@@ -43,7 +43,12 @@ pub fn apply_all<T>(
     if by_id.is_empty() {
         return;
     }
-    if let Some(id) = discussion.handle.as_ref().map(|h| h.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(id) = discussion
+        .handle
+        .as_ref()
+        .map(|h| h.as_str())
+        .filter(|s| !s.is_empty())
+    {
         if let Some(node) = by_id.get(id) {
             apply(
                 node,
@@ -54,7 +59,12 @@ pub fn apply_all<T>(
         }
     }
     for c in &mut discussion.comments {
-        if let Some(id) = c.handle.as_ref().map(|h| h.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(id) = c
+            .handle
+            .as_ref()
+            .map(|h| h.as_str())
+            .filter(|s| !s.is_empty())
+        {
             if let Some(node) = by_id.get(id) {
                 apply(
                     node,
@@ -66,14 +76,24 @@ pub fn apply_all<T>(
         }
     }
     for r in &mut discussion.reviews {
-        if let Some(id) = r.handle.as_ref().map(|h| h.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(id) = r
+            .handle
+            .as_ref()
+            .map(|h| h.as_str())
+            .filter(|s| !s.is_empty())
+        {
             if let Some(node) = by_id.get(id) {
                 apply(node, &mut r.reactions, &mut r.viewer_can_update, None);
             }
         }
     }
     for c in &mut discussion.review_comments {
-        if let Some(id) = c.handle.as_ref().map(|h| h.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(id) = c
+            .handle
+            .as_ref()
+            .map(|h| h.as_str())
+            .filter(|s| !s.is_empty())
+        {
             if let Some(node) = by_id.get(id) {
                 apply(
                     node,

@@ -299,9 +299,11 @@ fn state_glyph(state: ReviewState) -> impl IntoView {
     dyn_container(
         move || subject.get(),
         move |s| match s {
-            Some(state) => crate::ui::widgets::state_glyph(state, move || icons::state_color(state))
-                .style(|s| s.size(16.0, 16.0))
-                .into_any(),
+            Some(state) => {
+                crate::ui::widgets::state_glyph(state, move || icons::state_color(state))
+                    .style(|s| s.size(16.0, 16.0))
+                    .into_any()
+            }
             None => sidebar_glyph(SidebarIcon::Branch, theme::fg_muted)
                 .style(|s| s.size(16.0, 16.0))
                 .into_any(),

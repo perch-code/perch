@@ -834,7 +834,8 @@ pub fn build(buffer: &DisplayBuffer, folds: &[Run], cards: &[Card], columns: Opt
         }
         Some(map)
     };
-    let mut out = Builder::with_capacity(buffer.len() + reserved, buffer.text.len() + reserved, folds);
+    let mut out =
+        Builder::with_capacity(buffer.len() + reserved, buffer.text.len() + reserved, folds);
     let mut next_fold = 0;
 
     let mut display = 0;
@@ -922,8 +923,11 @@ pub fn build_split(
         Some(map)
     };
     let mut left = Builder::with_capacity(alignment.len() + reserved, base.len() + reserved, folds);
-    let mut right =
-        Builder::with_capacity(alignment.len() + reserved, buffer.text.len() + reserved, folds);
+    let mut right = Builder::with_capacity(
+        alignment.len() + reserved,
+        buffer.text.len() + reserved,
+        folds,
+    );
     let mut next_fold = 0;
     // The last display line of the fold being skipped, while one is.
     let mut skip_to: Option<usize> = None;

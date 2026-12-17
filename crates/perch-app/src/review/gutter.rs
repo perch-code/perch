@@ -727,9 +727,7 @@ fn anchor_slot(
     // never touches `comment_threads` or clones thread data.
     let thread = Memo::new(move |_| marks.with(|m| m.get(&mark_line).cloned()));
     let hovered = Memo::new(move |_| {
-        offers_plus
-            && state.hovered_line.get() == Some(key)
-            && state.hovered_base.get() == base_row
+        offers_plus && state.hovered_line.get() == Some(key) && state.hovered_base.get() == base_row
     });
 
     dyn_container(

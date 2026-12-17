@@ -458,7 +458,10 @@ pub fn working_sparkles() -> impl IntoView {
     sparkles(None, theme::running)
 }
 
-fn sparkles(glyph: Option<std::sync::Arc<icons::CachedSvg>>, ink: impl theme::Ink) -> impl IntoView {
+fn sparkles(
+    glyph: Option<std::sync::Arc<icons::CachedSvg>>,
+    ink: impl theme::Ink,
+) -> impl IntoView {
     static STAR: LazyLock<BezPath> = LazyLock::new(|| {
         Affine::translate((-7.0, -9.2))
             * BezPath::from_svg(icons::AGENT_SPARKLE).expect("Agents sparkle")

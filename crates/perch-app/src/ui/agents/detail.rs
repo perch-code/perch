@@ -827,24 +827,22 @@ fn result_content(
         ))
         .style(|s| s.flex_col().width_full().gap(12.0))
         .into_any(),
-        (Some(error), true) => {
-            Container::new(Label::new(error).style(move |s| {
-                s.font_size(theme::TEXT_BODY)
-                    .color(outcome_color())
-                    .line_height(theme::PROSE_LINE_HEIGHT)
-                    .text_wrap()
-                    .width_full()
-            }))
-            .style(move |s| {
-                s.width_full()
-                    .padding(11.0)
-                    .background(outcome_color().with_alpha(0.07))
-                    .border(1.0)
-                    .border_color(outcome_color().with_alpha(0.30))
-                    .border_radius(theme::RADIUS)
-            })
-            .into_any()
-        }
+        (Some(error), true) => Container::new(Label::new(error).style(move |s| {
+            s.font_size(theme::TEXT_BODY)
+                .color(outcome_color())
+                .line_height(theme::PROSE_LINE_HEIGHT)
+                .text_wrap()
+                .width_full()
+        }))
+        .style(move |s| {
+            s.width_full()
+                .padding(11.0)
+                .background(outcome_color().with_alpha(0.07))
+                .border(1.0)
+                .border_color(outcome_color().with_alpha(0.30))
+                .border_radius(theme::RADIUS)
+        })
+        .into_any(),
         (None, true) => Empty::new().into_any(),
         (None, false) => {
             crate::review::markdown::render_in(&result, &repository, app.forge_routing()).into_any()
@@ -890,10 +888,7 @@ fn result_content(
 
 fn usage_section(state: AppState, id: Arc<String>, initial: Arc<AgentRunSummary>) -> impl IntoView {
     let usage = Memo::new(move |_| usage_label(&current_run(state, &id, &initial)));
-    dyn_container(
-        move || usage.get(),
-        |usage| usage_content(usage).into_any(),
-    )
+    dyn_container(move || usage.get(), |usage| usage_content(usage).into_any())
 }
 
 fn usage_content(usage: String) -> impl IntoView {

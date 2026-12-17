@@ -148,7 +148,11 @@ pub fn nearest(matches: &[Match], from: (usize, usize), forward: bool) -> Option
     }
     let idx = matches.partition_point(|m| (m.display, m.start) < from);
     Some(if forward {
-        if idx < matches.len() { idx } else { 0 }
+        if idx < matches.len() {
+            idx
+        } else {
+            0
+        }
     } else if idx > 0 {
         idx - 1
     } else {
@@ -1006,10 +1010,12 @@ pub(crate) fn layout_ticks(positions: &TickPositions, height: f64) -> TickLayout
         .filter(|f| f.is_finite())
         .map(|f| span(f, theme::FIND_TICK_HEIGHT))
         .collect();
-    if !raw
-        .windows(2)
-        .all(|w| w[0].0.total_cmp(&w[1].0).then_with(|| w[0].1.total_cmp(&w[1].1)).is_le())
-    {
+    if !raw.windows(2).all(|w| {
+        w[0].0
+            .total_cmp(&w[1].0)
+            .then_with(|| w[0].1.total_cmp(&w[1].1))
+            .is_le()
+    }) {
         raw.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     }
     let mut others: Vec<(f64, f64)> = Vec::with_capacity(raw.len());

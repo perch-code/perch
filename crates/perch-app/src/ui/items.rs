@@ -69,20 +69,17 @@ pub fn item_row(
         let id = item.id.clone();
         Memo::new(move |_| state.renaming.with(|r| r.as_deref() == Some(id.as_str())))
     };
-    let title = dyn_container(
-        move || is_renaming.get(),
-        {
-            let unread = unread.clone();
-            move |renaming| {
-                if renaming {
-                    rename_box(state, backend.clone(), title_item.clone()).into_any()
-                } else {
-                    nav_row::title_label(title_item.title().to_string(), archived, unread.clone())
-                        .into_any()
-                }
+    let title = dyn_container(move || is_renaming.get(), {
+        let unread = unread.clone();
+        move |renaming| {
+            if renaming {
+                rename_box(state, backend.clone(), title_item.clone()).into_any()
+            } else {
+                nav_row::title_label(title_item.title().to_string(), archived, unread.clone())
+                    .into_any()
             }
-        },
-    )
+        }
+    })
     .style(|s| s.width_full().min_width(0.0));
     let active = agents.item(&item.id);
     let body = nav_row::row_body(

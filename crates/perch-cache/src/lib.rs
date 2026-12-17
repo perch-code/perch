@@ -5084,13 +5084,16 @@ impl Cache {
             match filter.item_id.as_deref() {
                 None => {
                     let mut stmt = self.conn.prepare_cached(&SQL_ALL)?;
-                    let mapped = stmt.query_map(params![(limit + 1) as i64], read_run_summary_db_row)?;
+                    let mapped =
+                        stmt.query_map(params![(limit + 1) as i64], read_run_summary_db_row)?;
                     mapped.collect::<Result<Vec<_>, _>>()?
                 }
                 Some(item_id) => {
                     let mut stmt = self.conn.prepare_cached(&SQL_ITEM)?;
-                    let mapped =
-                        stmt.query_map(params![item_id, (limit + 1) as i64], read_run_summary_db_row)?;
+                    let mapped = stmt.query_map(
+                        params![item_id, (limit + 1) as i64],
+                        read_run_summary_db_row,
+                    )?;
                     mapped.collect::<Result<Vec<_>, _>>()?
                 }
             }

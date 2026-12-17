@@ -2201,11 +2201,18 @@ impl Preparer {
         if references.len() == 1 {
             let _ = self
                 .git
-                .run(Some(repo), ["update-ref", "-d", &references[0]], QUERY_TIMEOUT)
+                .run(
+                    Some(repo),
+                    ["update-ref", "-d", &references[0]],
+                    QUERY_TIMEOUT,
+                )
                 .await;
             return;
         }
-        let mut args = vec!["for-each-ref".to_string(), "--format=delete %(refname)".to_string()];
+        let mut args = vec![
+            "for-each-ref".to_string(),
+            "--format=delete %(refname)".to_string(),
+        ];
         args.extend(references.iter().cloned());
         if let Ok(cmds) = self.git.run(Some(repo), args, QUERY_TIMEOUT).await {
             if cmds.trim().is_empty() {

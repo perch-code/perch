@@ -2286,182 +2286,182 @@ impl ReviewState {
     /// for the next time it opens.
     fn reset_checkout(&self) {
         floem::reactive::Effect::batch(|| {
-        self.remember_here();
-        self.remember_pane();
-        self.keep_page();
-        self.refreshing.set(false);
-        self.files_pending.set(None);
-        self.files_reload.set(Vec::new());
-        self.pull_request.set(None);
-        self.upstream_changed.set(false);
-        self.head_moved.set(None);
-        self.ready.set(false);
-        self.issue.set(None);
-        self.issue_comments.set(Arc::new(Vec::new()));
-        self.issue_events.set(Arc::new(Vec::new()));
-        self.issue_closable.set(None);
-        self.issue_reopenable.set(None);
-        self.home.set(None);
-        self.home_refreshing.set(false);
-        self.fetched_at.set(None);
-        self.item_refreshing.set(false);
-        self.composer_close_reason.set(Default::default());
-        self.close_menu.set(None);
-        self.stale_head.set(None);
-        self.offline.set(false);
-        self.review_open.set(false);
-        self.review_opener.set(None);
-        self.review_tab.set(ReviewPopoverTab::YourReview);
-        self.review_agents_expanded.set(None);
-        self.review_expanded.set(None);
-        self.review_older_shown.set(false);
-        self.agent_output.set(None);
-        self.details_open.set(false);
-        self.details_opener.set(None);
-        self.details_anchor.set(None);
-        self.review_launcher_draft.set(None);
-        self.review_launcher_instructions.set(String::new());
-        self.review_launcher_uncommitted.set(None);
-        self.submit_review_summary_posted.set(false);
-        self.submit_review_draft.set(String::new());
-        self.submit_review_event.set(PullReviewEvent::Comment);
-        self.submit_review_focused.set(false);
-        self.submit_review_pending.set(None);
-        self.submit_review_error.set(None);
-        self.submit_review_outcome.set(None);
-        self.submit_review_confirm_discard.set(false);
-        self.submitted_reviews.set(Arc::new(Vec::new()));
-        self.clear_historical_review();
-        self.tab.set(ItemTab::Conversation);
-        self.scope.set(Scope::Branch);
-        self.scope_gen.set(None);
-        self.checkout_navigation.set(None);
-        self.commits.set(Arc::new(Vec::new()));
-        self.dirty.set(Dirt::default());
-        self.since_head.set(None);
-        self.last_run.set(crate::backend::LastRun::None);
-        self.discussion.set(None);
-        self.reactions.set(HashMap::new());
-        self.reacting.set(HashSet::new());
-        self.resolving.set(HashMap::new());
-        self.suggestion_commits.set(HashMap::new());
-        self.checks.set(None);
-        self.pull_request_overview.set(None);
-        self.pull_request_overview_loading.set(false);
-        self.pull_request_overview_error.set(None);
-        self.pull_request_status_generation.set(0);
-        self.merge_pending.set(false);
-        self.merge_error.set(None);
-        self.merge_open.set(false);
-        self.merge_attempt_id.set(None);
-        self.pull_readiness.set(None);
-        self.pull_bases.set(None);
-        self.pull_step.set(None);
-        self.pull_error.set(None);
-        self.pull_reveal.set(false);
-        self.draft_pending.set(None);
-        self.state_pending.set(None);
-        self.push_pending.set(false);
-        self.push_error.set(None);
-        self.update_pending.set(false);
-        self.update_error.set(None);
-        self.rebase_pending.set(false);
-        self.resolving_conflicts.set(false);
-        self.describing.set(false);
-        self.description_error.set(None);
-        self.description_offer.set(None);
-        self.issue_closing.set(false);
-        self.issue_error.set(None);
-        self.issue_drafting.set(false);
-        self.issue_draft_error.set(None);
-        self.issue_draft_offer.set(None);
-        self.viewed.set(Arc::new(std::collections::HashSet::new()));
-        // Only written when they change: the open editor rebuilds its
-        // document on either, and it is about to go.
-        if !self.whole.with_untracked(HashSet::is_empty) {
-            self.whole.set(HashSet::new());
-        }
-        if !self.reveals.with_untracked(HashMap::is_empty) {
-            self.reveals.set(HashMap::new());
-        }
-        self.conversation_scroll.set(0.0);
-        self.file_places.set(HashMap::new());
-        self.pending_reveals.set(Vec::new());
-        self.references.set(None);
-        self.goto.set(None);
-        self.hierarchy.set(None);
-        self.hierarchy_ask.set(None);
-        self.pending_calls.set(Vec::new());
-        self.pending_jump.set(None);
-        self.pending_jump_base.set(false);
-        self.jump_base.set(false);
-        self.changed_files.set(Arc::new(Vec::new()));
-        self.tree.set(Arc::new(Vec::new()));
-        self.tabs.set(Vec::new());
-        self.active.set(None);
-        self.files.set(HashMap::new());
-        self.loading.set(HashSet::new());
-        self.changed_only.set(true);
-        self.lsp_status.set(ServerStatuses::default());
-        self.comment_threads.set(Arc::new(Vec::new()));
-        self.test_threads
-            .set(Arc::new(std::collections::BTreeSet::new()));
-        self.comment_filter.set(CommentFilter::All);
-        self.settled_findings.set(HashSet::new());
-        self.duplicate_findings.set(HashSet::new());
-        self.composer.set(None);
-        self.sent_composer.set(None);
-        self.selection.set(None);
-        self.selection_base.set(None);
-        self.focus_card.set(None);
-        self.pending_focus_card.set(None);
-        self.pending_focus_message.set(None);
-        self.notified.set(None);
-        self.confirm_thread.set(None);
-        self.confirm_comment.set(None);
-        // The rows are the next item's cards' to fill; whether a card is
-        // open is the reader's and stays, as `collapsed_cards` says.
-        self.card_rows.set(HashMap::new());
-        self.hovered_line.set(None);
-        self.hovered_base.set(false);
-        self.hovered_by.set(None);
-        self.composer_focused.set(false);
-        self.composer_draft.set(String::new());
-        self.composer_confirming.set(false);
-        self.posting.set(None);
-        self.composer_error.set(None);
-        self.expanded.set(std::collections::HashSet::new());
-        self.scroll_to_row.set(None);
-        self.editor_epoch.update(|e| *e += 1);
-        self.docs.set(None);
-        self.pointer_symbol.set(None);
-        self.hover.set(None);
-        self.clear_highlights();
-        self.symbols.set(HashMap::new());
-        self.last_position.set(None);
-        self.last_position_base.set(false);
-        // The names were looked up in this checkout's worktree.
-        self.names.set(HashMap::new());
-        self.pending_names.set(Vec::new());
-        self.pending_open.set(None);
-        self.pending_scope.set(None);
-        // The bar goes with the files it was over; what it was looking
-        // for stays, for the next item.
-        self.find_open.set(false);
-        self.find_focused.set(false);
-        self.find_focus.set(false);
-        self.find_current.set(None);
-        self.find_error.set(None);
-        if !self.find_matches.with_untracked(|m| m.is_empty()) {
-            self.find_matches.set(Arc::new(Vec::new()));
-        }
-        self.conversation_find_open.set(false);
-        // Cmd-P's palette goes too; what each item had open stays.
-        self.go_to.reset();
-        self.search.reset();
-        // And an `@`'s list, with the people GitHub found in the item's
-        // repository.
-        self.mentions.reset();
+            self.remember_here();
+            self.remember_pane();
+            self.keep_page();
+            self.refreshing.set(false);
+            self.files_pending.set(None);
+            self.files_reload.set(Vec::new());
+            self.pull_request.set(None);
+            self.upstream_changed.set(false);
+            self.head_moved.set(None);
+            self.ready.set(false);
+            self.issue.set(None);
+            self.issue_comments.set(Arc::new(Vec::new()));
+            self.issue_events.set(Arc::new(Vec::new()));
+            self.issue_closable.set(None);
+            self.issue_reopenable.set(None);
+            self.home.set(None);
+            self.home_refreshing.set(false);
+            self.fetched_at.set(None);
+            self.item_refreshing.set(false);
+            self.composer_close_reason.set(Default::default());
+            self.close_menu.set(None);
+            self.stale_head.set(None);
+            self.offline.set(false);
+            self.review_open.set(false);
+            self.review_opener.set(None);
+            self.review_tab.set(ReviewPopoverTab::YourReview);
+            self.review_agents_expanded.set(None);
+            self.review_expanded.set(None);
+            self.review_older_shown.set(false);
+            self.agent_output.set(None);
+            self.details_open.set(false);
+            self.details_opener.set(None);
+            self.details_anchor.set(None);
+            self.review_launcher_draft.set(None);
+            self.review_launcher_instructions.set(String::new());
+            self.review_launcher_uncommitted.set(None);
+            self.submit_review_summary_posted.set(false);
+            self.submit_review_draft.set(String::new());
+            self.submit_review_event.set(PullReviewEvent::Comment);
+            self.submit_review_focused.set(false);
+            self.submit_review_pending.set(None);
+            self.submit_review_error.set(None);
+            self.submit_review_outcome.set(None);
+            self.submit_review_confirm_discard.set(false);
+            self.submitted_reviews.set(Arc::new(Vec::new()));
+            self.clear_historical_review();
+            self.tab.set(ItemTab::Conversation);
+            self.scope.set(Scope::Branch);
+            self.scope_gen.set(None);
+            self.checkout_navigation.set(None);
+            self.commits.set(Arc::new(Vec::new()));
+            self.dirty.set(Dirt::default());
+            self.since_head.set(None);
+            self.last_run.set(crate::backend::LastRun::None);
+            self.discussion.set(None);
+            self.reactions.set(HashMap::new());
+            self.reacting.set(HashSet::new());
+            self.resolving.set(HashMap::new());
+            self.suggestion_commits.set(HashMap::new());
+            self.checks.set(None);
+            self.pull_request_overview.set(None);
+            self.pull_request_overview_loading.set(false);
+            self.pull_request_overview_error.set(None);
+            self.pull_request_status_generation.set(0);
+            self.merge_pending.set(false);
+            self.merge_error.set(None);
+            self.merge_open.set(false);
+            self.merge_attempt_id.set(None);
+            self.pull_readiness.set(None);
+            self.pull_bases.set(None);
+            self.pull_step.set(None);
+            self.pull_error.set(None);
+            self.pull_reveal.set(false);
+            self.draft_pending.set(None);
+            self.state_pending.set(None);
+            self.push_pending.set(false);
+            self.push_error.set(None);
+            self.update_pending.set(false);
+            self.update_error.set(None);
+            self.rebase_pending.set(false);
+            self.resolving_conflicts.set(false);
+            self.describing.set(false);
+            self.description_error.set(None);
+            self.description_offer.set(None);
+            self.issue_closing.set(false);
+            self.issue_error.set(None);
+            self.issue_drafting.set(false);
+            self.issue_draft_error.set(None);
+            self.issue_draft_offer.set(None);
+            self.viewed.set(Arc::new(std::collections::HashSet::new()));
+            // Only written when they change: the open editor rebuilds its
+            // document on either, and it is about to go.
+            if !self.whole.with_untracked(HashSet::is_empty) {
+                self.whole.set(HashSet::new());
+            }
+            if !self.reveals.with_untracked(HashMap::is_empty) {
+                self.reveals.set(HashMap::new());
+            }
+            self.conversation_scroll.set(0.0);
+            self.file_places.set(HashMap::new());
+            self.pending_reveals.set(Vec::new());
+            self.references.set(None);
+            self.goto.set(None);
+            self.hierarchy.set(None);
+            self.hierarchy_ask.set(None);
+            self.pending_calls.set(Vec::new());
+            self.pending_jump.set(None);
+            self.pending_jump_base.set(false);
+            self.jump_base.set(false);
+            self.changed_files.set(Arc::new(Vec::new()));
+            self.tree.set(Arc::new(Vec::new()));
+            self.tabs.set(Vec::new());
+            self.active.set(None);
+            self.files.set(HashMap::new());
+            self.loading.set(HashSet::new());
+            self.changed_only.set(true);
+            self.lsp_status.set(ServerStatuses::default());
+            self.comment_threads.set(Arc::new(Vec::new()));
+            self.test_threads
+                .set(Arc::new(std::collections::BTreeSet::new()));
+            self.comment_filter.set(CommentFilter::All);
+            self.settled_findings.set(HashSet::new());
+            self.duplicate_findings.set(HashSet::new());
+            self.composer.set(None);
+            self.sent_composer.set(None);
+            self.selection.set(None);
+            self.selection_base.set(None);
+            self.focus_card.set(None);
+            self.pending_focus_card.set(None);
+            self.pending_focus_message.set(None);
+            self.notified.set(None);
+            self.confirm_thread.set(None);
+            self.confirm_comment.set(None);
+            // The rows are the next item's cards' to fill; whether a card is
+            // open is the reader's and stays, as `collapsed_cards` says.
+            self.card_rows.set(HashMap::new());
+            self.hovered_line.set(None);
+            self.hovered_base.set(false);
+            self.hovered_by.set(None);
+            self.composer_focused.set(false);
+            self.composer_draft.set(String::new());
+            self.composer_confirming.set(false);
+            self.posting.set(None);
+            self.composer_error.set(None);
+            self.expanded.set(std::collections::HashSet::new());
+            self.scroll_to_row.set(None);
+            self.editor_epoch.update(|e| *e += 1);
+            self.docs.set(None);
+            self.pointer_symbol.set(None);
+            self.hover.set(None);
+            self.clear_highlights();
+            self.symbols.set(HashMap::new());
+            self.last_position.set(None);
+            self.last_position_base.set(false);
+            // The names were looked up in this checkout's worktree.
+            self.names.set(HashMap::new());
+            self.pending_names.set(Vec::new());
+            self.pending_open.set(None);
+            self.pending_scope.set(None);
+            // The bar goes with the files it was over; what it was looking
+            // for stays, for the next item.
+            self.find_open.set(false);
+            self.find_focused.set(false);
+            self.find_focus.set(false);
+            self.find_current.set(None);
+            self.find_error.set(None);
+            if !self.find_matches.with_untracked(|m| m.is_empty()) {
+                self.find_matches.set(Arc::new(Vec::new()));
+            }
+            self.conversation_find_open.set(false);
+            // Cmd-P's palette goes too; what each item had open stays.
+            self.go_to.reset();
+            self.search.reset();
+            // And an `@`'s list, with the people GitHub found in the item's
+            // repository.
+            self.mentions.reset();
         });
     }
 
@@ -6148,9 +6148,11 @@ impl ReviewState {
                 if anchor.path != file.path || thread.outdated || !self.thread_visible(thread) {
                     continue;
                 }
-                if let Some(display_line) =
-                    display_line_of_anchor_line(file, anchor.side, anchor.start_line.max(anchor.line))
-                {
+                if let Some(display_line) = display_line_of_anchor_line(
+                    file,
+                    anchor.side,
+                    anchor.start_line.max(anchor.line),
+                ) {
                     out.entry(display_line).or_insert_with(|| {
                         let draft = thread.messages.iter().any(|m| m.is_draft());
                         (thread.id.clone(), thread.origin, thread.outdated, draft)

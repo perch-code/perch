@@ -29,9 +29,7 @@ use floem::style::{
     BorderBottomLeftRadius, BorderBottomRightRadius, BorderTopLeftRadius, BorderTopRightRadius,
     TextOverflow,
 };
-use floem::text::{
-    Attrs, AttrsList, LineHeightValue, OverflowWrap, WordBreakStrength,
-};
+use floem::text::{Attrs, AttrsList, LineHeightValue, OverflowWrap, WordBreakStrength};
 use floem::views::{dyn_container, rich_text, ClipExt, Container, Decorators, Empty, Label, Stack};
 use floem::{AnyView, ViewId};
 use perch_core::{ItemSubject, Label as GhLabel, SubjectState};
@@ -811,10 +809,8 @@ fn code_preview_from_loaded(
             .rows
             .iter()
             .zip(file.buffer.text.split('\n'))
-            .filter_map(|(row, text)| {
-                matches!(row, perch_git::Row::Head { .. })
-                    .then(|| text.strip_suffix('\r').unwrap_or(text))
-            })
+            .filter(|(row, _)| matches!(row, perch_git::Row::Head { .. }))
+            .map(|(_, text)| text.strip_suffix('\r').unwrap_or(text))
             .collect();
         perch_forge::preview::slice_line_refs(
             &head_lines,
@@ -2611,11 +2607,9 @@ fn highlighted_code_text(text: String, spans: Vec<perch_syntax::Span>) -> AnyVie
             })
             .into_any();
     }
-    rich_text(
-        String::new(),
-        AttrsList::new(Attrs::new()),
-        move || snippet_layout(&text, &spans),
-    )
+    rich_text(String::new(), AttrsList::new(Attrs::new()), move || {
+        snippet_layout(&text, &spans)
+    })
     .style(|s| s.width_full().selectable(false))
     .clip()
     .style(|s| s.height(CODE_LINE_HEIGHT).flex_grow(1.0_f32).min_width(0.0))

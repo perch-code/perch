@@ -59,8 +59,8 @@ use crate::theme;
 use crate::timefmt;
 use crate::ui::profile_card::with_profile_card_for;
 use crate::ui::widgets::{
-    action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard,
-    open_in_browser, sidebar_glyph, underlined_link, Name,
+    action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard, open_in_browser,
+    sidebar_glyph, underlined_link, Name,
 };
 
 /// What a card's row in the column is keyed by. A row with the same key is
@@ -2540,8 +2540,7 @@ fn base_line(
 
 /// The lines, one row each, in the code font, without a bottom border.
 fn code_rows(lines: Vec<CodeLine>) -> impl IntoView {
-    Stack::vertical_from_iter(lines.into_iter().map(code_row))
-        .style(|s| s.flex_col().width_full())
+    Stack::vertical_from_iter(lines.into_iter().map(code_row)).style(|s| s.flex_col().width_full())
 }
 
 /// The lines, one row each, in the code font. Nothing when there are none.

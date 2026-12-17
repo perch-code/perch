@@ -120,7 +120,9 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     }
     let page = Memo::new(move |_| {
         let query = query.get()?;
-        state.browse.with(|all| all.get(&query).cloned().map(Arc::new))
+        state
+            .browse
+            .with(|all| all.get(&query).cloned().map(Arc::new))
     });
     let visible = Memo::new(move |_| {
         page.with(|page| {

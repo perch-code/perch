@@ -137,10 +137,14 @@ fn tint(views: &[ViewId], hits: &[Hit], current: Option<usize>) {
             linked_text::mark_found(*view, Vec::new(), None);
         }
     });
-    let mut by_view: std::collections::HashMap<ViewId, (Vec<std::ops::Range<usize>>, Option<usize>)> =
-        std::collections::HashMap::new();
+    let mut by_view: std::collections::HashMap<
+        ViewId,
+        (Vec<std::ops::Range<usize>>, Option<usize>),
+    > = std::collections::HashMap::new();
     for (i, hit) in hits.iter().enumerate() {
-        let entry = by_view.entry(hit.view).or_insert_with(|| (Vec::new(), None));
+        let entry = by_view
+            .entry(hit.view)
+            .or_insert_with(|| (Vec::new(), None));
         if Some(i) == current {
             entry.1 = Some(entry.0.len());
         }

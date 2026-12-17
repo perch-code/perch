@@ -303,8 +303,9 @@ const SWITCH_PADDING: f64 = 4.0;
 /// so the three are one button, and its menu moves the window to another
 /// environment. While an update waits, only the face is left of it.
 fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) -> impl IntoView {
-    let login =
-        floem::reactive::Memo::new(move |_| state.current_viewer().map(|v| v.0).unwrap_or_default());
+    let login = floem::reactive::Memo::new(move |_| {
+        state.current_viewer().map(|v| v.0).unwrap_or_default()
+    });
     let viewer_face = floem::reactive::Memo::new(move |_| {
         let entry = state
             .current_viewer()
