@@ -247,6 +247,16 @@ incremental = true
 # `WindowConfig::app_id` and forwards it to `WindowAttributesWayland::with_name`
 # on Wayland and `WindowAttributesX11::with_name` on X11, so native Wayland
 # windows receive an `app_id` matching `perch.desktop`'s `StartupWMClass=perch`.
+# Then a seven-commit performance and headless-GPU pass: `FxHash` and
+# zero-retention static `UpdaterEffect`s in `floem_reactive`; eliminating
+# O(D*N) restyle cascades, adding a 128-bit `Style::key_bloom` filter and boxed
+# transition state in the style engine; caching box-tree sync and batching
+# `remove_view` to linear time; caching shaped single-span text and deferring
+# initial `Label` layout (fixing right-aligned labels losing alignment across
+# theme toggles); skipping no-op `post_paint` passes and pruning clipped
+# off-viewport subtrees in logical coordinates; deduplicating Vger solid paints
+# and scissors with clipped-draw culling; and adding headless Vulkan Vger
+# offscreen rendering plus `FrameTimings` for pixel and latency regression tests.
 # Drop a patch from the branch once upstream merges it; `cargo update -p floem`
 # takes the branch's new head. `floem_renderer` is patched too so that
 # perch-app's own dependency on it resolves to the checkout floem's does,
