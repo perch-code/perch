@@ -258,8 +258,9 @@ fn footer(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         None => Empty::new().style(|s| s.hide()).into_any(),
     };
     // An update waiting for a restart takes the login's place.
-    let updating =
-        floem::reactive::Memo::new(move |_| state.update.with(|u| *u != UpdateStatus::Current));
+    let updating = Memo::new(move |_| state.update.with(|u| *u != UpdateStatus::Current));
+    let connecting =
+        Memo::new(move |_| super::link::placement(state) == Some(super::link::Placement::Footer));
     let update = dyn_container(
         move || updating.get(),
         move |updating| {
@@ -277,7 +278,21 @@ fn footer(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             .apply_if(!updating.get(), |s| s.hide())
     });
     Stack::horizontal((
-        environment_switch(state, updating),
+        environment_switch(state, updating, connecting),
+        dyn_container(
+            move || connecting.get(),
+            move |show| {
+                if show {
+                    super::link::button(state, updating).into_any()
+                } else {
+                    Empty::new().into_any()
+                }
+            },
+        )
+        .style(move |s| {
+            s.flex_shrink(0.0_f32)
+                .apply_if(!connecting.get(), |s| s.hide())
+        }),
         update,
         Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(8.0)),
         Stack::horizontal((controls, settings_button(state)))
@@ -304,7 +319,11 @@ const SWITCH_PADDING: f64 = 4.0;
 /// host tag beside the login: the face and login are the environment's,
 /// so the three are one button, and its menu moves the window to another
 /// environment. While an update waits, only the face is left of it.
-fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) -> impl IntoView {
+fn environment_switch(
+    state: AppState,
+    updating: Memo<bool>,
+    connecting: Memo<bool>,
+) -> impl IntoView {
     let login = floem::reactive::Memo::new(move |_| {
         state.current_viewer().map(|v| v.0).unwrap_or_default()
     });
@@ -344,8 +363,10 @@ fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) ->
                     .text_ellipsis()
                     .min_width(0.0)
                     .max_width_full()
-                    // Nobody signed in yet: the environment has the line.
-                    .apply_if(login.with(String::is_empty), |s| s.hide())
+                    // Leave room beside the host for connection progress.
+                    .apply_if(login.with(String::is_empty) || connecting.get(), |s| {
+                        s.hide()
+                    })
             }),
         Label::derived(environment)
             .debug_name("window-environment-name")
@@ -1841,7 +1862,7 @@ mod tests {
             participants: None,
             at: looked.updated_at,
         });
-        state.notifications.set(vec![
+        state.apply(crate::backend::Event::Notifications(vec![
             notification(
                 "12",
                 "org/one",
@@ -1857,7 +1878,7 @@ mod tests {
                 SubjectKind::Issue,
                 true,
             ),
-        ]);
+        ]));
         state.item_filters.update(|f| {
             f.repository = Some("org/one".parse().unwrap());
             f.tab = SidebarTab::Worktrees;

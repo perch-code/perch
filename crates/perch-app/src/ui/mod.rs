@@ -247,12 +247,20 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         });
     }
 
+    let connection = floem::reactive::Memo::new(move |_| link::placement(state));
+    let retry_at = link::retry_at(state);
     let main_pane = floem::reactive::Memo::new(move |_| {
         (
             review.is_showing(),
             state.status.with(|s| matches!(s, Status::NoToken { .. })),
             state.new_work.open.get(),
             state.repos_known.get() && state.repos.with(Vec::is_empty),
+            connection.get().filter(|p| {
+                matches!(
+                    p,
+                    link::Placement::PaneProgress | link::Placement::PaneWarning
+                )
+            }),
         )
     });
     // A repository Add repository put in the config is chosen for new
@@ -280,7 +288,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     let empty_backend = backend.clone();
     let pane = dyn_container(
         move || main_pane.get(),
-        move |(open, no_token, new_work, no_repos)| {
+        move |(open, no_token, new_work, no_repos, centered)| {
             if new_work {
                 pane_with_bar(
                     state,
@@ -293,6 +301,13 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 .into_any()
             } else if open {
                 crate::review::review_view(state, review, review_backend.clone()).into_any()
+            } else if let Some(placement) = centered {
+                let message = if placement == link::Placement::PaneProgress {
+                    link::progress(state).into_any()
+                } else {
+                    link::warning(state, empty_backend.clone(), retry_at, true).into_any()
+                };
+                empty_pane(state, review, empty_backend.clone(), message).into_any()
             } else if no_token {
                 empty_pane(state, review, empty_backend.clone(), token_help(state)).into_any()
             } else {
@@ -321,6 +336,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     let go_to_file = crate::review::open_file(review, backend.clone());
 
     let sidebar_present = floem::reactive::Memo::new(move |_| state.sidebar_present());
+    let banner_backend = backend.clone();
     let root = Stack::vertical((
         Stack::horizontal((
             dyn_container(
@@ -379,8 +395,18 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 .width_full()
                 .position(floem::style::Position::Relative)
         }),
-        // While the engine on a host can't be reached, along the foot.
-        link::banner(state, backend.clone()),
+        // A problem with the host must stay visible with the drawer shut.
+        dyn_container(
+            move || connection.get() == Some(link::Placement::Banner),
+            move |show| {
+                if show {
+                    link::warning(state, banner_backend.clone(), retry_at, false).into_any()
+                } else {
+                    Empty::new().into_any()
+                }
+            },
+        )
+        .style(|s| s.width_full().flex_shrink(0.0_f32)),
         toast::toast(state, review, capture_backend.clone()),
         // An `@`'s list, over the composer it is typed in.
         crate::review::mention::popup(state, review),
@@ -561,7 +587,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     }
                     return EventPropagation::Stop;
                 }
-                dismiss_popovers(review, cx.hit_path.as_deref());
+                dismiss_popovers(state, review, cx.hit_path.as_deref());
                 EventPropagation::Continue
             },
         )
@@ -601,6 +627,14 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 // reach what is under it.
                 if state.settings.open.get() {
                     return settings::key(state, cx, key, in_box);
+                }
+                if key.code == Code::Escape
+                    && key.modifiers.is_empty()
+                    && state.link_details.get_untracked().is_some()
+                    && !menu::is_open()
+                {
+                    link::close_details(state, true);
+                    return EventPropagation::Stop;
                 }
                 if key.code == Code::Escape
                     && key.modifiers.is_empty()
@@ -1334,9 +1368,9 @@ fn close_item_or_window(
     }
 }
 
-/// Shut the bar's popovers (Agents, usage, feedback, Review, Merge) when a
+/// Shut the title bar and sidebar popovers when a
 /// press with `hit_path` lands outside the button each hangs from.
-fn dismiss_popovers(review: ReviewState, hit_path: Option<&[floem::ElementId]>) {
+fn dismiss_popovers(state: AppState, review: ReviewState, hit_path: Option<&[floem::ElementId]>) {
     // A menu opened from a popover is not under it in the tree: a press
     // on one of its rows, or the press that puts it away, leaves the
     // popover up.
@@ -1349,6 +1383,11 @@ fn dismiss_popovers(review: ReviewState, hit_path: Option<&[floem::ElementId]>) 
         };
         std::iter::successors(Some(leaf.owning_id()), floem::ViewId::parent).any(|id| id == anchor)
     };
+    if let Some(details) = state.link_details.get_untracked() {
+        if !inside(Some(details.anchor)) {
+            link::close_details(state, false);
+        }
+    }
     if review.details_open.get_untracked() && !inside(review.details_anchor.get_untracked()) {
         crate::review::header::close_details(review, false);
     }
@@ -2178,7 +2217,7 @@ pub(crate) mod tests {
     }
 
     /// A key as the window receives it.
-    fn key(code: Code, key: Key, modifiers: Modifiers) -> floem::event::Event {
+    pub(super) fn key(code: Code, key: Key, modifiers: Modifiers) -> floem::event::Event {
         floem::event::Event::Key(KeyboardEvent {
             state: KeyState::Down,
             key,

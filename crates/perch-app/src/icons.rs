@@ -315,6 +315,10 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
             r#"<circle cx="7" cy="7" r="4.4" fill="none" stroke="{c}" stroke-width="1.2"/>
                <path d="M10.4 10.4 L14 14" stroke="{c}" stroke-width="1.2" stroke-linecap="round"/>"#
         ),
+        SidebarIcon::Upload => format!(
+            r#"<path d="M8 10 V2 M4.5 5.5 L8 2 L11.5 5.5 M2 9.5 V12.5 Q2 14 3.5 14 H12.5 Q14 14 14 12.5 V9.5"
+                     fill="none" stroke="{c}" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
+        ),
         SidebarIcon::Refresh => {
             let [arc, head] = REFRESH_PATHS;
             format!(
@@ -880,6 +884,7 @@ pub enum SidebarIcon {
     ChevronUp,
     Close,
     Search,
+    Upload,
     Refresh,
     Warning,
     /// A branch forking off a line: the worktrees section.
@@ -1057,7 +1062,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 93] = [
+    pub const ALL: [SidebarIcon; 94] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -1149,6 +1154,7 @@ impl SidebarIcon {
         SidebarIcon::ChevronUp,
         SidebarIcon::Close,
         SidebarIcon::Search,
+        SidebarIcon::Upload,
         SidebarIcon::Refresh,
         SidebarIcon::Warning,
     ];

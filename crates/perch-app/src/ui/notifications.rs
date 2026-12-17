@@ -74,7 +74,7 @@ pub fn notification_list(
     let empty_note = Memo::new(move |_| {
         if let Some(message) = local_inbox_note(state, show()) {
             Some(message)
-        } else if rows.with(|r| r.is_empty()) {
+        } else if state.notifications_known.get() && rows.with(|r| r.is_empty()) {
             Some(match show() {
                 InboxView::Done => "No notifications marked Done",
                 InboxView::Snoozed => "No snoozed notifications",

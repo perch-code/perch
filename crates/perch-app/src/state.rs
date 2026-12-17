@@ -389,6 +389,8 @@ pub struct AppState {
     /// How the connection to an engine on another machine stands, as the
     /// client last said. `None` with the engine in process.
     pub link: RwSignal<Option<crate::backend::EngineLink>>,
+    /// The footer control and anchor while its connection details are open in this window.
+    pub link_details: RwSignal<Option<crate::ui::link::LinkDetails>>,
     /// What the host's engine says the host lacks, as last heard. Empty
     /// with the engine in process, which never looks.
     pub host_checks: RwSignal<Vec<perch_engine::host::HostCheck>>,
@@ -410,6 +412,9 @@ pub struct AppState {
     /// Perch's visible notification list, in GitHub response order after local
     /// Done watermarks have been applied.
     pub notifications: RwSignal<Vec<Thread>>,
+    /// The engine has sent an inbox, even if only the cached one. Before
+    /// then the initial empty vector says nothing about the reader's inbox.
+    pub notifications_known: RwSignal<bool>,
     /// Derived unread subject index for O(1) `subject_unread` lookups without
     /// scanning every notification or notifying unrelated rows when unread
     /// status is unchanged.
@@ -724,6 +729,7 @@ impl AppState {
             forges_known: RwSignal::new(false),
             settings_file: env.map_or_else(|| RwSignal::new(None), |e| e.settings_file),
             link: RwSignal::new(None),
+            link_details: RwSignal::new(None),
             place: env.map_or_else(|| RwSignal::new(Default::default()), |e| e.place),
             open_box: crate::ui::open_box::OpenBox::new(),
             settings: crate::ui::settings::SettingsState::new(),
@@ -733,6 +739,7 @@ impl AppState {
             polls: RwSignal::new(0),
             items: RwSignal::new(Vec::new()),
             notifications,
+            notifications_known: RwSignal::new(false),
             unread_subjects,
             done_notifications: RwSignal::new(Vec::new()),
             snoozed_notifications: RwSignal::new(Vec::new()),
@@ -870,6 +877,7 @@ impl AppState {
             copy(self.browse_revision, data.browse_revision);
             copy(self.items, data.items);
             copy(self.notifications, data.notifications);
+            copy(self.notifications_known, data.notifications_known);
             copy(self.done_notifications, data.done_notifications);
             copy(self.snoozed_notifications, data.snoozed_notifications);
             copy(self.participants, data.participants);
@@ -4216,6 +4224,7 @@ impl AppState {
             Event::Notifications(notifications) => {
                 self.reconcile_browse_with_threads(&notifications);
                 self.notifications.set(notifications);
+                self.notifications_known.set(true);
                 self.pending_notifications.set(None);
                 if let Some(activity) = self.pending_item_activity.get_untracked() {
                     self.set_item_activity(activity);
@@ -10675,6 +10684,7 @@ mod tests {
     fn a_new_window_is_seeded_with_marked_notifications_and_participants() {
         let data = AppState::new();
         data.apply(Event::Repos(Vec::new()));
+        data.apply(Event::Notifications(Vec::new()));
         data.done_notifications
             .set(vec![notification("done", false)]);
         data.snoozed_notifications
@@ -10694,6 +10704,7 @@ mod tests {
         let window = AppState::new();
         window.seed_from(&data, &data);
         assert!(window.repos_known.get());
+        assert!(window.notifications_known.get());
         assert_eq!(window.done_notifications.get()[0].id, "done");
         assert_eq!(window.snoozed_notifications.get()[0].id, "snoozed");
         assert_eq!(window.participants.get().len(), 1);
