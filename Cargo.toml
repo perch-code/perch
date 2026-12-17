@@ -257,6 +257,11 @@ incremental = true
 # off-viewport subtrees in logical coordinates; deduplicating Vger solid paints
 # and scissors with clipped-draw culling; and adding headless Vulkan Vger
 # offscreen rendering plus `FrameTimings` for pixel and latency regression tests.
+# Then a three-commit memory-reduction pass: inline `IdSet`, single-`Rc` local
+# signals and scope-registered `create_signal` in `floem_reactive`; shared
+# per-device `Vger`, `MemoryHints::MemoryUsage`, COW `Arc` text layouts, and
+# bounded glyph/SVG caches; and shrunk `ViewState`/`StyleStack`/`StyleReason`,
+# disposal leak fixes, and a 512-line editor `TextLayoutCache` cap.
 # Drop a patch from the branch once upstream merges it; `cargo update -p floem`
 # takes the branch's new head. `floem_renderer` is patched too so that
 # perch-app's own dependency on it resolves to the checkout floem's does,
@@ -271,7 +276,10 @@ floem_renderer = { git = "https://github.com/perch-code/floem", branch = "perch"
 # it like colour, so every translucent paint lowered the frame's alpha.
 # A Metal layer is opaque, and macOS showed those pixels lighter than
 # their colour: the 56 faded layers over a cut description drew a pale
-# band in dark mode. `cargo update -p floem-vger` takes the branch's new
-# head.
+# band in dark mode. It also shrinks `Prim` (96 -> 72 B), drops unused
+# `fontdue`, packs tinted SVGs into the R8 `mask_atlas` with lazy `1x1`
+# `color_atlas` and shrink hysteresis, uses GPU-only buffers with
+# `MAX_LAYERS = 1`, and adds `Vger::new_with_scene_count`. `cargo update -p
+# floem-vger` takes the branch's new head.
 [patch."https://github.com/lapce/vger-rs"]
 floem-vger = { git = "https://github.com/perch-code/vger-rs", branch = "perch" }
