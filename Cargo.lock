@@ -3319,7 +3319,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "perch-agent"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bitflags 2.13.2",
  "futures-util",
@@ -3338,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "perch-app"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "block2 0.6.2",
  "emojis",
@@ -3381,7 +3381,7 @@ dependencies = [
 
 [[package]]
 name = "perch-cache"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "jiff",
  "perch-core",
@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "perch-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "directories",
  "jiff",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "perch-engine"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64",
  "flate2",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "perch-forge"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bitflags 2.13.2",
  "futures-util",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "perch-forge-bitbucket"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "http",
  "jiff",
@@ -3484,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "perch-forge-conformance"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "perch-core",
  "perch-forge",
@@ -3493,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "perch-forge-github"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -3518,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "perch-forge-gitlab"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64",
  "futures-util",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "perch-forges"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "perch-core",
  "perch-forge",
@@ -3550,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "perch-git"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "ignore",
@@ -3573,7 +3573,7 @@ dependencies = [
 
 [[package]]
 name = "perch-http"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64",
  "bytes",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "perch-knowledge"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "jiff",
  "perch-core",
@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "perch-lsp"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "lsp-types",
  "serde",
@@ -3625,7 +3625,7 @@ dependencies = [
 
 [[package]]
 name = "perch-syntax"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde",
  "tracing",
@@ -3646,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "perchd"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "libc",
  "perch-agent",
