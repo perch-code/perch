@@ -105,20 +105,29 @@ pub fn navigable(
     let track_path = path.clone();
     let track_backend = backend.clone();
     let track_pointer = pointer_at.clone();
+    let hand_state = Rc::new(std::cell::Cell::new(false));
+    let hand_leave = hand_state.clone();
     let editor = editor
         .on_event_cont(el::PointerMove, move |cx, update| {
             let window_point = cx.world_transform.inverse() * update.current.logical_point();
             track_pointer.set(window_point);
             let symbol = symbol_under(&track_ed, &doc, &track_path, window_point);
             let hand = symbol.is_some() && command_held(&update.current.modifiers);
-            set_hand(cx, &track_ed, hand);
+            if hand_state.get() != hand {
+                hand_state.set(hand);
+                set_hand(cx, &track_ed, hand);
+            }
             track(state, &track_backend, symbol);
         })
         .on_event_cont(el::PointerLeave, {
             let ed = ed.clone();
             move |cx, _| {
-                set_hand(cx, &ed, false);
-                state.pointer_symbol.set(None);
+                if hand_leave.replace(false) {
+                    set_hand(cx, &ed, false);
+                }
+                if state.pointer_symbol.with_untracked(Option::is_some) {
+                    state.pointer_symbol.set(None);
+                }
             }
         });
 

@@ -3,14 +3,16 @@
 //! Top to bottom: the title strip with Inbox / Worktrees / Browse, search
 //! and filters, then the tab's list.
 
+use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{
-    dyn_container, dyn_stack, Button, Container, Decorators, Empty, Label, ScrollExt, Stack,
-    TextInput,
+    dyn_container, dyn_stack, virtual_stack, Button, Container, Decorators, Empty, Label,
+    ScrollExt, Stack, TextInput, VirtualVector,
 };
 
 use crate::backend::Backend;
@@ -1353,8 +1355,15 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
     let pinned = floem::reactive::Memo::new(move |_| {
         visible.with(|items| items.iter().filter(|i| i.is_pinned()).cloned().collect())
     });
-    let unpinned = floem::reactive::Memo::new(move |_| {
+    let unpinned: Memo<Vec<Item>> = floem::reactive::Memo::new(move |_| {
         visible.with(|items| items.iter().filter(|i| !i.is_pinned()).cloned().collect())
+    });
+    let unpinned_virtual =
+        Memo::new(move |_| unpinned.with(|items| UnpinnedItems(Arc::new(items.clone()))));
+    let virtualize_unpinned = Memo::new(move |_| {
+        unpinned.with(|items| items.len() > 24)
+            && state.confirm_delete.with(Option::is_none)
+            && state.confirm_loss.with(Option::is_none)
     });
     let empty_message = floem::reactive::Memo::new(move |_| {
         let view = state.item_filters.with(|f| f.worktrees.view);
@@ -1393,16 +1402,81 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
                     && items.last().is_some_and(|item| !item.is_pinned())
             })
         }),
-        item_rows(state, backend, on_open, unpinned, agents),
+        dyn_container(
+            move || virtualize_unpinned.get(),
+            move |use_virtual| {
+                if use_virtual {
+                    virtual_item_rows(
+                        state,
+                        backend.clone(),
+                        on_open.clone(),
+                        unpinned_virtual,
+                        agents,
+                    )
+                    .into_any()
+                } else {
+                    item_rows(state, backend.clone(), on_open.clone(), unpinned, agents).into_any()
+                }
+            },
+        )
+        .style(|s| s.width_full()),
     ))
-    .style(|s| {
+    .style(move |s| {
+        // When virtualized, each row carries its 1px trailing gap inside
+        // ROW_PITCH, so subtract that 1px from bottom padding to keep exact
+        // total scrollable height.
+        let bottom = if virtualize_unpinned.get() {
+            16.0 - (ITEM_ROW_PITCH - theme::ROW_HEIGHT)
+        } else {
+            16.0
+        };
         s.flex_col()
             .width_full()
             .padding_top(18.0)
-            .padding_bottom(16.0)
+            .padding_bottom(bottom)
     })
     .scroll()
     .style(|s| s.width_full().flex_grow(1.0_f32).min_height(0.0))
+}
+
+const ITEM_ROW_PITCH: f64 = theme::ROW_HEIGHT + 1.0;
+
+#[derive(Clone, PartialEq)]
+struct UnpinnedItems(Arc<Vec<Item>>);
+
+impl VirtualVector<Item> for UnpinnedItems {
+    fn total_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn slice(&self, range: Range<usize>) -> impl Iterator<Item = Item> {
+        let items = Arc::clone(&self.0);
+        range.map(move |i| items[i].clone())
+    }
+}
+
+fn virtual_item_rows(
+    state: AppState,
+    backend: Rc<Backend>,
+    on_open: OpenItem,
+    items: Memo<UnpinnedItems>,
+    agents: AgentActivity,
+) -> impl IntoView {
+    virtual_stack(
+        move || items.get(),
+        |item: &Item| item.clone(),
+        move |item| {
+            let row = item_row(state, backend.clone(), item, on_open.clone(), agents);
+            Container::new(row).style(|s| {
+                s.width_full()
+                    .height(ITEM_ROW_PITCH)
+                    .padding_bottom(ITEM_ROW_PITCH - theme::ROW_HEIGHT)
+                    .flex_shrink(0.0_f32)
+            })
+        },
+    )
+    .item_size_fixed(|| ITEM_ROW_PITCH)
+    .style(|s| s.flex_col().width_full())
 }
 
 /// One group of Worktrees' rows, keyed on the whole item.
@@ -3742,5 +3816,52 @@ mod tests {
             .unwrap()
             .outline()
             .contains(&"✓ All repositories".into()));
+    }
+
+    #[test]
+    fn large_unpinned_worktree_list_virtualizes_and_falls_back_on_confirm() {
+        let (mut harness, state) = harness();
+        let items: Vec<Item> = (0..40)
+            .map(|i| {
+                let mut item = pull_request(&format!("wt-{i:02}"), "org/one", "alice");
+                item.checkout = Some(perch_core::ItemCheckout {
+                    branch: format!("feat-{i:02}"),
+                    base_ref: "main".into(),
+                    head_sha: format!("sha{i:02}"),
+                    path: std::path::PathBuf::from(format!("/tmp/wt-{i:02}")),
+                    owned: true,
+                    on_disk: true,
+                    churn: None,
+                    last_seen_head: None,
+                    divergence: None,
+                    source: None,
+                });
+                item
+            })
+            .collect();
+        state.items.set(items);
+        set_filters(state, |f| f.tab = SidebarTab::Worktrees);
+        repaint(&mut harness);
+
+        fn count_rows(id: floem::ViewId) -> usize {
+            let self_hit = usize::from(id.debug_name().starts_with("item row:"));
+            self_hit + id.children().into_iter().map(count_rows).sum::<usize>()
+        }
+
+        let mounted = count_rows(harness.root_id());
+        assert!(
+            mounted > 0 && mounted < 40,
+            "expected virtual_stack to mount a bounded visible window (< 40 rows), got {mounted}"
+        );
+
+        // Requesting delete confirmation switches to the non-virtualized list so
+        // variable-height inline confirmation rows render cleanly.
+        state.confirm_delete.set(Some("wt-00".into()));
+        repaint(&mut harness);
+        assert_eq!(
+            count_rows(harness.root_id()),
+            40,
+            "confirm_delete should fall back to mounting all rows"
+        );
     }
 }

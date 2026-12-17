@@ -893,8 +893,9 @@ pub(crate) fn reactions_under(
     let Some(target) = react.clone() else {
         return Empty::new().into_any();
     };
+    let supported = Memo::new(move |_| state.supports(perch_forge::ForgeCapabilities::REACTIONS));
     dyn_container(
-        move || state.supports(perch_forge::ForgeCapabilities::REACTIONS),
+        move || supported.get(),
         move |supported| {
             if supported {
                 reactions_row(app, state, backend.clone(), target.clone()).into_any()
@@ -1533,6 +1534,9 @@ pub(crate) fn fixed(url: String) -> Box<dyn Fn() -> String> {
 /// the state before the discussion that carries the reviewer's picture.
 pub(crate) fn avatar_url_of(state: ReviewState, login: String) -> Box<dyn Fn() -> String> {
     let url = Memo::new(move |_| {
+        if let Some(map_memo) = state.avatar_url_map.get_untracked() {
+            return map_memo.with(|map| map.get(&login).cloned().unwrap_or_default());
+        }
         state.pull_request.track();
         state.issue.track();
         state.discussion.track();
@@ -2057,40 +2061,62 @@ const CUT_FADE_OVERRUN: f32 = 2.0;
 /// a row by half each and the last row by half alone, and the text
 /// showed through to the cut. Clicks and selection go through it to the
 /// text.
+struct CutFadeView {
+    id: floem::ViewId,
+    alphas: [f32; CUT_FADE],
+    color: Rc<Cell<Color>>,
+}
+
+impl CutFadeView {
+    fn new(color: Rc<Cell<Color>>) -> Self {
+        let mut clear = 1.0_f32;
+        let mut alphas = [0.0_f32; CUT_FADE];
+        for (i, slot) in alphas.iter_mut().enumerate() {
+            let t = (i + 1) as f32 / CUT_FADE as f32;
+            let left = 1.0 - t * t * (3.0 - 2.0 * t);
+            *slot = (1.0 - left / clear).clamp(0.0, 1.0);
+            clear = left;
+        }
+        Self {
+            id: floem::ViewId::new(),
+            alphas,
+            color,
+        }
+    }
+}
+
+impl floem::View for CutFadeView {
+    fn id(&self) -> floem::ViewId {
+        self.id
+    }
+
+    fn debug_name(&self) -> std::borrow::Cow<'static, str> {
+        "description-fade".into()
+    }
+
+    fn paint(&mut self, cx: &mut floem::context::PaintCx) {
+        let size = cx.layout_rect_local.size();
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let base = self.color.get();
+        let bottom = size.height + CUT_FADE_OVERRUN as f64;
+        for (i, &alpha) in self.alphas.iter().enumerate() {
+            let rect = Rect::new(0.0, i as f64, size.width, bottom);
+            cx.fill(&rect, base.with_alpha(alpha), 0.0);
+        }
+    }
+}
+
 fn cut_fade(cut: Memo<bool>) -> impl IntoView {
-    dyn_container(
-        move || cut.get(),
-        |is_cut| {
-            if !is_cut {
-                return Empty::new().into_any();
-            }
-            let mut clear = 1.0_f32;
-            let layers = (0..CUT_FADE)
-                .map(|i| {
-                    // Eased, so the fade starts gently and the last line is gone.
-                    let t = (i + 1) as f32 / CUT_FADE as f32;
-                    let left = 1.0 - t * t * (3.0 - 2.0 * t);
-                    // What this layer must hide of what the ones above let through.
-                    let alpha = (1.0 - left / clear).clamp(0.0, 1.0);
-                    clear = left;
-                    Empty::new().style(move |s| {
-                        s.absolute()
-                            .inset_left(0.0)
-                            .inset_right(0.0)
-                            .inset_top(i as f32)
-                            // Past the foot, so no feathered edge lies on the cut.
-                            .inset_bottom(-CUT_FADE_OVERRUN)
-                            .background(theme::canvas().with_alpha(alpha))
-                    })
-                })
-                .collect::<Vec<_>>();
-            Stack::vertical_from_iter(layers)
-                .debug_name("description-fade")
-                .style(|s| s.width_full().height_full().pointer_events_none())
-                .into_any()
-        },
-    )
-    .style(move |s| {
+    let color = Rc::new(Cell::new(floem::reactive::Effect::untrack(theme::canvas)));
+    let view = CutFadeView::new(color.clone());
+    let fade_id = view.id;
+    view.style(move |s| {
+        let next = theme::canvas();
+        if color.replace(next) != next {
+            fade_id.request_paint();
+        }
         s.absolute()
             .inset_left(0.0)
             .inset_right(0.0)
@@ -3868,7 +3894,7 @@ pub(super) fn file_threads_card(
                         .iter()
                         .map(|c| c.threads.iter().map(|t| !state.is_folded(&t.id)).collect())
                         .collect();
-                    let file = state.file(&path);
+                    let file = state.files.with_untracked(|m| m.get(&path).cloned());
                     plan_snippets(&clusters, &open_flags, file.as_deref(), head)
                 })
             };
@@ -6815,5 +6841,90 @@ mod tests {
             })
         );
         assert_eq!(second.lines.len(), 2);
+    }
+
+    #[test]
+    fn avatar_url_map_resolves_all_sources_and_updates_reactively() {
+        let now: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
+        let state = ReviewState::new();
+        assert_eq!(avatar_url_for(state, "alice"), "");
+
+        state
+            .discussion
+            .set(Some(std::sync::Arc::new(perch_core::Discussion {
+                reviews: vec![perch_core::Review {
+                    id: 1,
+                    remote_id: None,
+                    handle: None,
+                    user: "bob".into(),
+                    user_avatar_url: "https://avatars/bob".into(),
+                    body: String::new(),
+                    state: "APPROVED".into(),
+                    submitted_at: None,
+                    html_url: String::new(),
+                    reactions: Default::default(),
+                    viewer_can_update: false,
+                }],
+                comments: vec![IssueComment {
+                    id: 2,
+                    remote_id: None,
+                    handle: None,
+                    user: "carol".into(),
+                    user_avatar_url: "https://avatars/carol".into(),
+                    body: "note".into(),
+                    created_at: now,
+                    updated_at: Some(now),
+                    html_url: String::new(),
+                    reactions: Default::default(),
+                    viewer_can_update: false,
+                    viewer_can_delete: false,
+                }],
+                ..Default::default()
+            })));
+        assert_eq!(avatar_url_for(state, "bob"), "https://avatars/bob");
+        assert_eq!(avatar_url_for(state, "carol"), "https://avatars/carol");
+        assert_eq!(avatar_url_for(state, "dave"), "");
+
+        // Updating discussion invalidates the memoized map.
+        state
+            .discussion
+            .set(Some(std::sync::Arc::new(perch_core::Discussion {
+                comments: vec![IssueComment {
+                    id: 3,
+                    remote_id: None,
+                    handle: None,
+                    user: "dave".into(),
+                    user_avatar_url: "https://avatars/dave".into(),
+                    body: "hi".into(),
+                    created_at: now,
+                    updated_at: Some(now),
+                    html_url: String::new(),
+                    reactions: Default::default(),
+                    viewer_can_update: false,
+                    viewer_can_delete: false,
+                }],
+                ..Default::default()
+            })));
+        assert_eq!(avatar_url_for(state, "dave"), "https://avatars/dave");
+        assert_eq!(avatar_url_for(state, "bob"), "");
+    }
+
+    #[test]
+    fn cut_fade_is_a_single_leaf_view() {
+        let root = TestRoot::new();
+        let cut = Memo::new(|_| true);
+        let fade = cut_fade(cut).into_view();
+        let fade_id = fade.id();
+        let mut harness = HeadlessHarness::new_with_size(root, fade, 200.0, 80.0);
+        harness.rebuild();
+        harness.paint();
+        assert!(
+            fade_id.children().is_empty(),
+            "cut_fade should be a single custom leaf view instead of stacked Empty children"
+        );
+        assert!(
+            (fade_id.get_visual_rect_no_clip().height() - CUT_FADE as f64).abs() < 0.5,
+            "cut_fade should preserve its exact CUT_FADE height"
+        );
     }
 }

@@ -31,6 +31,8 @@ use floem::reactive::{SignalUpdate, SignalWith};
 use floem::Application;
 
 mod dump;
+#[cfg(all(test, feature = "gpu-bench"))]
+mod perf_harness;
 mod scan_cli;
 mod scope_cli;
 mod timeline_cli;

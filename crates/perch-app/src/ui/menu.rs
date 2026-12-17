@@ -1727,18 +1727,18 @@ fn panel_rows(host: Rc<Host>, level: Level) -> (floem::AnyView, floem::AnyView) 
 /// The line at `index`, gone with every row on one side of it.
 fn separator(level: &Level, index: usize) -> impl IntoView {
     let level = level.clone();
+    let alone = floem::reactive::Memo::new(move |_| !level.line_shown(index, &level.typed()));
     Container::new(Empty::new().style(|s| {
         s.height(1.0)
             .width_full()
             .background(theme::menu_separator())
     }))
     .style(move |s| {
-        let alone = !level.line_shown(index, &level.typed());
         s.height(SEPARATOR_HEIGHT)
             .flex_shrink(0.0_f32)
             .items_center()
             .padding_horiz(ROW_PADDING)
-            .apply_if(alone, |s| s.hide())
+            .apply_if(alone.get(), |s| s.hide())
     })
 }
 
@@ -2010,6 +2010,13 @@ fn row(
     let up_host = host.clone();
     let enter_live = live.clone();
     let style_level = level.clone();
+    let height = menu.entries[index].height();
+    let lit =
+        floem::reactive::Memo::new(move |_| menu.live(index) && highlight.get() == Some(index));
+    let hidden = floem::reactive::Memo::new(move |_| {
+        let typed = style_level.typed();
+        !style_level.shown(index, &typed)
+    });
     row.on_event_cont(el::PointerEnter, move |_, _| {
         if !enter_live() {
             if highlight.get_untracked().is_some() {
@@ -2047,15 +2054,13 @@ fn row(
     })
     .debug_name(format!("menu-row:{}", entry.label()))
     .style(move |s| {
-        let typed = style_level.typed();
-        let lit = menu.live(index) && highlight.get() == Some(index);
-        s.height(menu.entries[index].height())
+        s.height(height)
             .flex_shrink(0.0_f32)
             .items_center()
             .padding_horiz(ROW_PADDING)
             .border_radius(ROW_RADIUS)
-            .apply_if(lit, |s| s.background(theme::menu_hover()))
-            .apply_if(!style_level.shown(index, &typed), |s| s.hide())
+            .apply_if(lit.get(), |s| s.background(theme::menu_hover()))
+            .apply_if(hidden.get(), |s| s.hide())
     })
 }
 

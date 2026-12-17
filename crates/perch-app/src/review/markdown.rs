@@ -3765,10 +3765,11 @@ fn references_view(references: Vec<Reference>, ctx: Ctx) -> AnyView {
                 reference_meta_for(&reference.url, &reference.title, ctx.refs, ctx.routing);
             let row_hovered = RwSignal::new(false);
             let number = reference.number;
-            let is_on = move || {
+            let is_on_memo = Memo::new(move |_| {
                 row_hovered.get()
                     || number.is_some_and(|n| shared.is_some_and(|s| s.get() == Some(n)))
-            };
+            });
+            let is_on = move || is_on_memo.get();
 
             let mut parts: Vec<AnyView> = Vec::new();
             if any_numbered {

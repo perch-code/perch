@@ -1688,6 +1688,9 @@ impl LinkedText {
                         }
                         // The tip or preview card appears once the pointer
                         // has rested on the link; every move resets the wait.
+                        if let Some((_, _, old_token)) = self.pending_tip.take() {
+                            old_token.cancel();
+                        }
                         let id = self.id;
                         let token = exec_after(TIP_DELAY, move |token| {
                             id.update_state(TipTimer::Open(token));

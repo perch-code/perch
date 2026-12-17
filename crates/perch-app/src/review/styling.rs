@@ -115,11 +115,11 @@ impl PerchStyling {
             } else {
                 return;
             };
-            // `finish_highlights` keeps ranges sorted by line, so we jump
-            // straight to `target` in O(log H); if unsorted (e.g. direct test
-            // construction), fall back to a scan.
-            let is_sorted = ranges.windows(2).all(|w| w[0].0 <= w[1].0);
-            if is_sorted {
+            // `finish_highlights` keeps ranges sorted by line, so for larger
+            // lists we jump straight to `target` in O(log H); for small lists
+            // (or unsorted test inputs), scan linearly.
+            let use_binary = ranges.len() > 8 && ranges.windows(2).all(|w| w[0].0 <= w[1].0);
+            if use_binary {
                 let first = ranges.partition_point(|(line, _, _)| *line < target);
                 for &(line, start, end) in &ranges[first..] {
                     if line != target {

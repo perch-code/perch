@@ -970,10 +970,14 @@ fn tint_layer(doc: RwSignal<Arc<Doc>>, viewport: RwSignal<Rect>) -> impl IntoVie
         },
     )
     .style(move |s| {
-        // Slid by the sub-line remainder of the scroll, read live here
-        // as the gutter reads it.
+        // Slid by the sub-line remainder of the scroll via transform so
+        // scrolling skips Taffy layout.
         let offset = column_offset(vert.with(|(y0, _)| *y0), line_height);
-        s.absolute().inset_top(offset).width_full().flex_col()
+        s.absolute()
+            .inset_top(0.0)
+            .translate_y(offset)
+            .width_full()
+            .flex_col()
     });
 
     Container::new(column)
@@ -1079,21 +1083,13 @@ fn divider_layer(
     let stack = dyn_stack(
         move || visible.get(),
         |(span, run)| (span.clone(), *run),
-        move |(span, _)| {
-            divider_bar(
-                state,
-                file,
-                doc,
-                labels,
-                span,
-                viewport,
-                vert,
-                scroll_delta,
-                bars,
-            )
-        },
+        move |(span, _)| divider_bar(state, file, doc, labels, span, viewport, scroll_delta, bars),
     )
-    .style(|s| s.size_full());
+    .style(move |s| {
+        // Slide the entire divider layer via transform so individual divider
+        // bars keep static `inset_top` and skip style/layout on every scroll.
+        s.size_full().translate_y(-vert.with(|(y0, _)| *y0))
+    });
 
     // A click on a bar gives the keyboard to the layer, which stays as
     // the bars scroll, so `]` works after it as after a click in the
@@ -1124,7 +1120,6 @@ fn divider_bar(
     labels: Memo<Vec<Option<String>>>,
     span: std::ops::Range<usize>,
     viewport: RwSignal<Rect>,
-    vert: Memo<(f64, f64)>,
     scroll_delta: RwSignal<Vec2>,
     bars: Bars,
 ) -> impl IntoView {
@@ -1171,10 +1166,8 @@ fn divider_bar(
             Stack::horizontal((base, records_hover(state, start, rest))).into_any()
         }
     };
+    let top = start as f64 * line_height;
     bar.style(move |s| {
-        // Read live, as the gutter reads its offset: the bar outlives a
-        // scroll, and a position captured when it was built would not.
-        let top = start as f64 * line_height - vert.with(|(y0, _)| *y0);
         s.absolute()
             .inset_top(top)
             .inset_left(0.0)
@@ -1456,7 +1449,6 @@ fn card_layer(
                 backend.clone(),
                 doc,
                 viewport,
-                scroll_y,
                 scroll_delta,
                 across,
                 scroll_to,
@@ -1466,7 +1458,12 @@ fn card_layer(
             )
         },
     )
-    .style(|s| s.size_full());
+    .style(move |s| {
+        // Translate the whole card layer instead of mutating each card's
+        // `inset_top` on every scroll tick, avoiding per-card restyle,
+        // Taffy layout, and LayoutChanged storms during scrolling.
+        s.size_full().translate_y(-scroll_y.get())
+    });
 
     Container::new(stack)
         .style(|s| s.size_full().position(Position::Relative))
@@ -1503,7 +1500,6 @@ fn inline_card(
     backend: Rc<Backend>,
     doc: RwSignal<Arc<Doc>>,
     viewport: RwSignal<Rect>,
-    scroll_y: Memo<f64>,
     scroll_delta: RwSignal<Vec2>,
     across: Option<RwSignal<Vec2>>,
     scroll_to: RwSignal<Option<Vec2>>,
@@ -1557,16 +1553,15 @@ fn inline_card(
     let collapsed_id = card_id.clone();
     let collapsed = Memo::new(move |_| state.is_collapsed(&collapsed_id));
     passes_wheel(view, viewport, scroll_delta, across).style(move |s| {
-        // Read live, as the gutter reads its offset: the card outlives
-        // a scroll and an edit above it, and a position captured when
-        // it was built would not.
+        // Positioned in document coordinates; the parent `card_layer` stack
+        // slides by `-scroll_y` via transform.
         let row = doc.with(|d| d.first_spacer_row(&card_id)).unwrap_or(0);
         let inset = if collapsed.get() {
             theme::COLLAPSED_CARD_INSET
         } else {
             theme::CARD_INSET
         };
-        let top = row as f64 * line_height - scroll_y.get() + inset;
+        let top = row as f64 * line_height + inset;
         s.absolute()
             .inset_top(top)
             .inset_left(left)
@@ -7372,6 +7367,69 @@ mod window {
         assert!(
             !state.composer_focused.get(),
             "rebuilt inline composer must not steal focus while Settings is open"
+        );
+    }
+
+    #[test]
+    fn scrolled_inline_card_moves_with_translate_y_and_stays_clickable() {
+        let head = (1..=120)
+            .map(|i| format!("let line_{i} = {i};\n"))
+            .collect::<String>();
+        let mut base = head.clone();
+        base = base.replace("let line_30 = 30;", "let line_30 = 0;");
+        let (mut harness, state) = harness_on(head, base, crate::backend::Backend::detached());
+        state.whole.update(|w| {
+            w.insert("src/x.rs".into());
+        });
+        state.open_composer(
+            None,
+            Some(perch_core::Anchor {
+                path: "src/x.rs".into(),
+                line: 20,
+                start_line: 20,
+                side: perch_core::Side::Right,
+                commit_sha: String::new(),
+            }),
+            String::new(),
+            (
+                perch_agent::Backend::ClaudeCode,
+                "sonnet".to_string(),
+                perch_agent::Effort::Medium,
+            ),
+        );
+        for _ in 0..3 {
+            rebuilt(&mut harness);
+        }
+
+        let card = crate::review::header::tests::named(harness.root_id(), "composer-box")
+            .expect("inline composer mounted");
+        let y_before = card.get_visual_rect_no_clip().y0;
+        let editor_rect = crate::review::header::tests::named(harness.root_id(), "tinted editor")
+            .unwrap()
+            .get_visual_rect_no_clip();
+
+        // Scroll the editor down; the card_layer slides via translate_y(-scroll_y).
+        harness.scroll_down(editor_rect.center().x, editor_rect.center().y, 120.0);
+        for _ in 0..2 {
+            rebuilt(&mut harness);
+        }
+        let y_after = card.get_visual_rect_no_clip().y0;
+        assert!(
+            y_after < y_before - 20.0,
+            "scrolling down should move the inline card upward via translate_y: before={y_before}, after={y_after}"
+        );
+
+        // Clicking close inside the scrolled card must still hit accurately.
+        let close = crate::review::header::tests::named(card, "composer-close")
+            .expect("composer-close button inside inline composer");
+        let c_rect = close.get_visual_rect_no_clip();
+        harness.click(c_rect.center().x, c_rect.center().y);
+        for _ in 0..2 {
+            rebuilt(&mut harness);
+        }
+        assert!(
+            crate::review::header::tests::named(harness.root_id(), "composer-box").is_none(),
+            "clicking composer-close inside the translate_y-scrolled card should dismiss it"
         );
     }
 }

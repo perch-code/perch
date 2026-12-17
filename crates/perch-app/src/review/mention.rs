@@ -975,10 +975,19 @@ pub fn attach(
             Some((start, end)) if start == end && cursor.get_selection_count() == 1 => Some(end),
             _ => None,
         };
-        let text = ed.doc().text().to_string();
-        let mention = caret
-            .filter(|_| focused && !ed.read_only.get())
-            .and_then(|caret| token(&text, caret, state.forge_kind()))
+        let read_only = ed.read_only.get();
+        let active_caret = caret.filter(|_| focused && !read_only);
+        let needs_text = active_caret.is_some()
+            || dismissed
+                .get_untracked()
+                .is_some_and(|at| caret.is_some_and(|c| c > at));
+        let text = if needs_text {
+            Some(ed.doc().text().to_string())
+        } else {
+            None
+        };
+        let mention = active_caret
+            .and_then(|caret| token(text.as_deref().unwrap_or(""), caret, state.forge_kind()))
             .filter(|(at, _, _)| dismissed.get() != Some(*at));
         let Some((at, trigger, query)) = mention else {
             if last.with_untracked(Option::is_some) {
@@ -987,7 +996,8 @@ pub fn attach(
             if dismissed.get_untracked().is_some_and(|at| {
                 caret.is_none_or(|c| c <= at)
                     || !text
-                        .get(at..)
+                        .as_deref()
+                        .and_then(|t| t.get(at..))
                         .is_some_and(|s| s.starts_with(['@', '#', '!', ':']))
             }) {
                 dismissed.set(None);

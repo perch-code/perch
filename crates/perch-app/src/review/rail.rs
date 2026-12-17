@@ -374,31 +374,26 @@ fn tree_row(
     let chevron_row = row.clone();
     let chevron_click_row = row.clone();
     let is_expanded = move || state.expanded.with(|e| tree::is_expanded(&chevron_row, e));
-    // One closure per use: each captures a String, so none of them is Copy.
-    let (name_path, row_path, file_path, viewed_path, scroll_path) = (
-        row.path.clone(),
+    let (active_path, file_path, viewed_path, scroll_path) = (
         row.path.clone(),
         row.path.clone(),
         row.path.clone(),
         row.path,
     );
 
-    let active_name = move || {
+    let is_active = Memo::new(move |_| {
         state
             .active
-            .with(|a| a.as_deref() == Some(name_path.as_str()))
-    };
-    let active_row = move || {
-        state
-            .active
-            .with(|a| a.as_deref() == Some(row_path.as_str()))
-    };
+            .with(|a| a.as_deref() == Some(active_path.as_str()))
+    });
     // A file the pull request touched carries its status, churn and Viewed
     // check, so the changes are marked while browsing the whole tree.
     let file = Memo::new(move |_| changed.with(|c| c.get(&file_path).cloned()));
     // A viewed file drops to the subtle colour, name and counts alike, so
     // what is left to read stands out from what is done.
-    let viewed = move || changed.with(|c| c.get(&viewed_path).is_some_and(|f| state.is_viewed(f)));
+    let is_viewed = Memo::new(move |_| {
+        changed.with(|c| c.get(&viewed_path).is_some_and(|f| state.is_viewed(f)))
+    });
     let dir_open = Memo::new(move |_| is_dir.then(&is_expanded));
 
     let row = Stack::horizontal((
@@ -436,14 +431,14 @@ fn tree_row(
         }),
         Label::new(label).style(move |s| {
             s.font_size(theme::TEXT_META)
-                .color(if viewed() {
+                .color(if is_viewed.get() {
                     theme::fg_subtle()
                 } else if is_dir {
                     theme::fg_muted()
                 } else {
                     theme::fg()
                 })
-                .font_weight(if active_name() {
+                .font_weight(if is_active.get() {
                     theme::weight_emphasis()
                 } else {
                     theme::weight_body()
@@ -480,7 +475,7 @@ fn tree_row(
             .padding_left(10.0)
             .padding_right(4.0);
         let base = base.hover(|s| s.background(theme::canvas_hover()));
-        if active_row() {
+        if is_active.get() {
             base.background(theme::accent_subtle())
         } else {
             base

@@ -312,10 +312,13 @@ fn column<V: IntoView + 'static>(
     )
     .style(move |s| {
         // The whole column slides by the sub-line remainder of the
-        // scroll. Reading the vertical viewport here keeps it live while
-        // ignoring horizontal scroll.
+        // scroll via transform so sub-line scrolling skips Taffy layout.
         let offset = column_offset(vert.with(|(y0, _)| *y0), line_height);
-        s.absolute().inset_top(offset).width_full().flex_col()
+        s.absolute()
+            .inset_top(0.0)
+            .translate_y(offset)
+            .width_full()
+            .flex_col()
     });
 
     Container::new(column)

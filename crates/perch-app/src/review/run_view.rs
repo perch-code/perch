@@ -325,17 +325,34 @@ fn cycle(period: f64) -> f64 {
     (seconds / period).fract()
 }
 
-/// Asks for a mark's next frame from its paint, once a frame
-/// however often it is painted.
+/// Asks for a mark's next frame from its paint, coalesced onto one shared
+/// 66ms ticker so multiple simultaneous spinners/sparkles trigger a single
+/// repaint pass per tick instead of N staggered timers.
 fn next_frame(id: ViewId, armed: &Rc<Cell<bool>>) {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TICK_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+        static PENDING_MARKS: RefCell<Vec<(ViewId, Rc<Cell<bool>>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
     if !armed.replace(true) {
         let armed = armed.clone();
-        floem::action::exec_after(FRAME, move |_| {
-            armed.set(false);
-            if id.is_valid() {
-                id.request_paint();
-            }
-        });
+        PENDING_MARKS.with(|pending| pending.borrow_mut().push((id, armed)));
+        if !TICK_SCHEDULED.replace(true) {
+            floem::action::exec_after(FRAME, |_| {
+                TICK_SCHEDULED.set(false);
+                let batch =
+                    PENDING_MARKS.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+                for (view_id, flag) in batch {
+                    flag.set(false);
+                    if view_id.is_valid() {
+                        view_id.request_paint();
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -726,15 +743,69 @@ pub fn timeline(
             })
             .collect::<Vec<_>>()
     });
+    #[derive(Clone)]
+    struct KeyedSegment {
+        index: usize,
+        segment: Segment,
+        place: Place,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum SegmentKey {
+        LiveTools(usize),
+        Other(usize, Segment, Place),
+    }
+
+    impl KeyedSegment {
+        fn key(&self) -> SegmentKey {
+            match (&self.segment, self.place) {
+                (Segment::Tools(_), Place::Live) => SegmentKey::LiveTools(self.index),
+                _ => SegmentKey::Other(self.index, self.segment.clone(), self.place),
+            }
+        }
+    }
+
+    impl PartialEq for KeyedSegment {
+        fn eq(&self, other: &Self) -> bool {
+            self.key() == other.key()
+        }
+    }
+
+    let keyed_items = Memo::new(move |_| {
+        items.with(|items| {
+            items
+                .iter()
+                .map(|(i, segment, place)| KeyedSegment {
+                    index: *i,
+                    segment: segment.clone(),
+                    place: *place,
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+
     dyn_stack(
-        move || items.get(),
-        |item| item.clone(),
-        move |(i, segment, place)| match segment {
+        move || keyed_items.get(),
+        KeyedSegment::key,
+        move |entry| match entry.segment {
             Segment::Note(text) => note_view(state, &text),
-            Segment::Steer(text, unread) => steer_view(state, &text, unread, place),
-            Segment::Tools(calls) => match place {
-                Place::Live => live_box(state, calls, whole),
-                Place::Past => folded_box(state, i, calls, opened),
+            Segment::Steer(text, unread) => steer_view(state, &text, unread, entry.place),
+            Segment::Tools(calls) => match entry.place {
+                Place::Live => {
+                    let seg_index = entry.index;
+                    let live_calls = Memo::new(move |_| {
+                        items.with(|all| {
+                            all.get(seg_index)
+                                .and_then(|(_, seg, _)| match seg {
+                                    Segment::Tools(c) => Some(c.clone()),
+                                    _ => None,
+                                })
+                                .unwrap_or_default()
+                        })
+                    });
+                    live_box_reactive(state, live_calls, whole)
+                }
+                Place::Past => folded_box(state, entry.index, calls, opened),
                 Place::Done => tools_box(rows(state, &calls, false)),
             },
         },
@@ -814,18 +885,24 @@ fn rows(state: ReviewState, calls: &[RunStep], live: bool) -> impl IntoView {
 }
 
 /// The latest run of calls: its last `TAIL` rows, and a line for the
-/// ones before that shows them all.
-fn live_box(state: ReviewState, calls: Vec<RunStep>, whole: RwSignal<bool>) -> floem::AnyView {
-    let calls = Rc::new(calls);
-    tools_box(dyn_container(
-        move || whole.get(),
-        move |all| {
-            let hidden = if all {
-                0
-            } else {
-                calls.len().saturating_sub(TAIL)
-            };
-            let earlier = if hidden == 0 {
+/// ones before that shows them all. Updates incrementally as new calls
+/// stream in without rebuilding unchanged visible rows or the outer box.
+fn live_box_reactive(
+    state: ReviewState,
+    calls: Memo<Vec<RunStep>>,
+    whole: RwSignal<bool>,
+) -> floem::AnyView {
+    let hidden_count = Memo::new(move |_| {
+        if whole.get() {
+            0
+        } else {
+            calls.with(|c| c.len().saturating_sub(TAIL))
+        }
+    });
+    let earlier = dyn_container(
+        move || hidden_count.get(),
+        move |hidden| {
+            if hidden == 0 {
                 Empty::new().into_any()
             } else {
                 fold_row(
@@ -834,12 +911,27 @@ fn live_box(state: ReviewState, calls: Vec<RunStep>, whole: RwSignal<bool>) -> f
                     move || whole.set(true),
                 )
                 .into_any()
-            };
-            Stack::vertical((earlier, rows(state, &calls[hidden..], true)))
-                .style(|s| s.flex_col().width_full())
-                .into_any()
+            }
         },
-    ))
+    )
+    .style(|s| s.width_full());
+    let visible_calls = Memo::new(move |_| {
+        let hidden = hidden_count.get();
+        calls.with(|c| {
+            c.iter()
+                .enumerate()
+                .skip(hidden)
+                .map(|(idx, step)| (idx, step.clone()))
+                .collect::<Vec<_>>()
+        })
+    });
+    let step_rows = dyn_stack(
+        move || visible_calls.get(),
+        |(idx, step)| (*idx, step.clone()),
+        move |(_, step)| step_row(state, step, true),
+    )
+    .style(|s| s.flex_col().width_full().min_width(0.0));
+    tools_box(Stack::vertical((earlier, step_rows)).style(|s| s.flex_col().width_full()))
 }
 
 /// A run of calls the agent has talked past, folded to what it did until
@@ -1578,5 +1670,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streaming_tool_steps_update_live_box_without_rebuilding_it() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        let steps = RwSignal::new(vec![step("Read src/lib.rs", true)]);
+        let view = Container::new(timeline(state, move || steps.get(), || true))
+            .style(|s| s.width(400.0).height_full());
+        let mut harness = HeadlessHarness::new_with_size(root, view, 420.0, 300.0);
+        harness.rebuild();
+        harness.paint();
+
+        let steps_before =
+            crate::review::header::tests::named(harness.root_id(), "run-steps").unwrap();
+
+        steps.update(|s| {
+            s[0].pending = false;
+            s.push(step("Searched for fn main in src", true));
+        });
+        harness.rebuild();
+        harness.paint();
+
+        let steps_after =
+            crate::review::header::tests::named(harness.root_id(), "run-steps").unwrap();
+        assert_eq!(
+            steps_before, steps_after,
+            "streaming a new tool step into the live segment should update in place without rebuilding run-steps"
+        );
+
+        fn count_steps(id: floem::ViewId) -> usize {
+            let hit = usize::from(id.debug_name().split_whitespace().any(|p| p == "run-step"));
+            hit + id.children().into_iter().map(count_steps).sum::<usize>()
+        }
+        assert_eq!(count_steps(steps_after), 2);
     }
 }

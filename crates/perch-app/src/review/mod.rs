@@ -106,6 +106,12 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
     let body_backend = backend.clone();
     let tabs_backend = backend.clone();
 
+    let phase_kind = floem::reactive::Memo::new(move |_| match state.phase.get() {
+        Phase::Preparing => 0u8,
+        Phase::Failed => 1u8,
+        Phase::Issue | Phase::Ready => 2u8,
+    });
+
     Stack::vertical((
         header::header(app, state, backend.clone())
             // Keep header-owned popovers above the item surface. Floem does
@@ -134,9 +140,9 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
         Stack::horizontal((
             Stack::vertical((
                 dyn_container(
-                    move || state.phase.get(),
+                    move || phase_kind.get(),
                     move |phase| match phase {
-                        Phase::Preparing => header::preparing_card(
+                        0 => header::preparing_card(
                             move || match state.preparing.get() {
                                 Preparing::Working { message, .. } => message,
                                 _ => String::new(),
@@ -147,7 +153,7 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
                             },
                         )
                         .into_any(),
-                        Phase::Failed => centered_message(
+                        1 => centered_message(
                             SidebarIcon::Warning,
                             || "Could not open this item".to_string(),
                             move || match state.preparing.get() {
@@ -156,10 +162,8 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
                             },
                         )
                         .into_any(),
-                        Phase::Issue | Phase::Ready => {
-                            item_view(app, state, open_file.clone(), body_backend.clone())
-                                .into_any()
-                        }
+                        _ => item_view(app, state, open_file.clone(), body_backend.clone())
+                            .into_any(),
                     },
                 )
                 .debug_name("pane-body")
@@ -273,38 +277,44 @@ fn item_view(
             Some(_) => Some(false),
         })
     });
+    let pane = floem::reactive::Memo::new(move |_| {
+        if showing.get() {
+            Some(pending.get())
+        } else {
+            None
+        }
+    });
     let refresh_backend = backend.clone();
     Stack::vertical((
         dyn_container(
-            move || (showing.get(), pending.get()),
-            move |(code, pending)| {
-                if code && pending == Some(false) {
-                    header::preparing_card(
-                        move || match state.files_pending.get() {
-                            Some(Preparing::Working { message, .. }) => message,
-                            _ => String::new(),
-                        },
-                        move || match state.files_pending.get() {
-                            Some(Preparing::Working { percent, .. }) => percent,
-                            _ => None,
-                        },
-                    )
-                    .debug_name("files preparing")
-                    .into_any()
-                } else if code && pending == Some(true) {
-                    centered_message(
-                        SidebarIcon::Warning,
-                        || "Could not check out the files".to_string(),
-                        move || match state.files_pending.get() {
-                            Some(Preparing::Failed { message }) => message,
-                            _ => String::new(),
-                        },
-                    )
-                    .debug_name("files failed")
-                    .into_any()
-                } else if code {
+            move || pane.get(),
+            move |pane| match pane {
+                Some(None) => {
                     editor::editor_pane(app, state, backend.clone(), open_file.clone()).into_any()
-                } else {
+                }
+                Some(Some(false)) => header::preparing_card(
+                    move || match state.files_pending.get() {
+                        Some(Preparing::Working { message, .. }) => message,
+                        _ => String::new(),
+                    },
+                    move || match state.files_pending.get() {
+                        Some(Preparing::Working { percent, .. }) => percent,
+                        _ => None,
+                    },
+                )
+                .debug_name("files preparing")
+                .into_any(),
+                Some(Some(true)) => centered_message(
+                    SidebarIcon::Warning,
+                    || "Could not check out the files".to_string(),
+                    move || match state.files_pending.get() {
+                        Some(Preparing::Failed { message }) => message,
+                        _ => String::new(),
+                    },
+                )
+                .debug_name("files failed")
+                .into_any(),
+                None => {
                     conversation::view(app, state, backend.clone(), open_file.clone()).into_any()
                 }
             },

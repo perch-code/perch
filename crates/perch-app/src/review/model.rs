@@ -178,7 +178,7 @@ pub struct FilePlace {
 
 /// How Files draws a changed file: head with the removed lines spliced in,
 /// or base and head side by side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Layout {
     #[default]
     Stacked,
@@ -1154,6 +1154,10 @@ pub struct PendingFocusMessage {
     pub handled: bool,
 }
 
+/// Cached login-to-avatar-URL lookup table derived per pull request / issue /
+/// discussion update.
+pub type AvatarUrlMap = floem::reactive::Memo<Arc<HashMap<String, String>>>;
+
 /// Everything the review view renders from. All fields are signals, so the
 /// struct is `Copy` and can be handed to any view closure.
 #[derive(Clone, Copy)]
@@ -1547,6 +1551,10 @@ pub struct ReviewState {
     /// Bumped whenever the active file's content changes, to rebuild the
     /// editor view: another file is another editor.
     pub editor_epoch: RwSignal<u64>,
+    /// Cached login -> avatar URL map derived once per PR/issue/discussion
+    /// update so per-card avatar lookups stay O(1) instead of scanning every
+    /// comment and review.
+    pub avatar_url_map: RwSignal<Option<AvatarUrlMap>>,
     /// The `(path, epoch)` that already has an `ask_again_while_opening`
     /// timer running, so rebuilding the editor pane at the same epoch (for
     /// instance switching tabs or toggling layout) does not start a second
@@ -2119,6 +2127,7 @@ impl ReviewState {
             loading: RwSignal::new(HashSet::new()),
             cursor_line: RwSignal::new(0),
             editor_epoch: RwSignal::new(0),
+            avatar_url_map: RwSignal::new(None),
             opening_retry: RwSignal::new(None),
             docs: RwSignal::new(None),
             comment_threads: RwSignal::new(Arc::new(Vec::new())),
@@ -2228,6 +2237,64 @@ impl ReviewState {
         // effects from writing stale places before teardown, and skipping it
         // when no code editor is mounted avoids resetting preview/picture
         // views.
+        let avatar_url_map = floem::reactive::Memo::new(move |_| {
+            let mut map = HashMap::<String, String>::new();
+            state.pull_request.with(|p| {
+                if let Some(p) = p.as_ref() {
+                    if !p.author_avatar_url.is_empty() {
+                        map.entry(p.author_login.clone())
+                            .or_insert_with(|| p.author_avatar_url.clone());
+                    }
+                    for r in &p.requested_reviewers {
+                        if !r.avatar_url.is_empty() {
+                            map.entry(r.login.clone())
+                                .or_insert_with(|| r.avatar_url.clone());
+                        }
+                    }
+                }
+            });
+            state.issue.with(|i| {
+                if let Some(i) = i.as_ref() {
+                    if !i.author_avatar_url.is_empty() {
+                        map.entry(i.author_login.clone())
+                            .or_insert_with(|| i.author_avatar_url.clone());
+                    }
+                }
+            });
+            state.discussion.with(|d| {
+                if let Some(d) = d.as_ref() {
+                    for c in &d.comments {
+                        if !c.user_avatar_url.is_empty() {
+                            map.entry(c.user.clone())
+                                .or_insert_with(|| c.user_avatar_url.clone());
+                        }
+                    }
+                    for r in &d.reviews {
+                        if !r.user_avatar_url.is_empty() {
+                            map.entry(r.user.clone())
+                                .or_insert_with(|| r.user_avatar_url.clone());
+                        }
+                    }
+                    for c in &d.review_comments {
+                        if !c.user_avatar_url.is_empty() {
+                            map.entry(c.user.clone())
+                                .or_insert_with(|| c.user_avatar_url.clone());
+                        }
+                    }
+                }
+            });
+            state.issue_comments.with(|comments| {
+                for c in comments.iter() {
+                    if !c.user_avatar_url.is_empty() {
+                        map.entry(c.user.clone())
+                            .or_insert_with(|| c.user_avatar_url.clone());
+                    }
+                }
+            });
+            Arc::new(map)
+        });
+        state.avatar_url_map.set(Some(avatar_url_map));
+
         floem::reactive::Effect::new(move |before: Option<u32>| {
             let size = crate::theme::code_font_size().to_bits();
             if before.is_some_and(|prev| prev != size) {

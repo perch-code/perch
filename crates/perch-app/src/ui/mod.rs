@@ -1206,55 +1206,57 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
             }
             EventPropagation::Continue
         })
-        .style(move |s| {
-            scroller_style.track();
-            s.size_full()
-                .apply_if(
-                    state.shortcut_hints.get() != crate::state::ShortcutHints::Visible,
-                    |s| s.class(widgets::ShortcutHint, |s| s.hide()),
-                )
-                // The binding of an icon-only control takes its glyph's place.
-                .apply_if(
-                    state.shortcut_hints.get() == crate::state::ShortcutHints::Visible,
-                    |s| s.class(widgets::ShortcutIcon, |s| s.hide()),
-                )
-                // A press on anything that takes no keyboard of its own,
-                // a sidebar row or the page, gives the window the
-                // keyboard, so a key that types, `j` or `e`, reaches the
-                // window's keys rather than nothing: floem hands such a
-                // key only to whatever has the keyboard. Focusable only,
-                // so Tab never stops on the window.
-                .focusable()
-                .flex_col()
-                .position(floem::style::Position::Relative)
-                .font_family(theme::FONT_STACK.to_string())
-                .font_size(theme::TEXT_BODY)
-                .font_weight(theme::weight_body())
-                .color(theme::fg())
-                .background(theme::canvas())
-                // A selection over a label, a fenced block's or a title's,
-                // in the same blue as one over prose and in an editor.
-                .custom_style_class(|s: floem::views::LabelCustomStyle| {
-                    s.selection_color(theme::selection_bg())
-                })
-                // The caret in every field and editor. floem's own is 30%
-                // black, which a dark window hides.
-                .class(floem::views::TextInputClass, |s| {
-                    s.cursor_color(theme::fg())
-                })
-                .class(floem::views::editor::view::EditorViewClass, |s| {
-                    s.cursor_color(theme::fg())
-                })
-                // Every scroll's bars as macOS's own: a pill of a slider,
-                // which floem draws only on macOS and squares off
-                // elsewhere, and when macOS overlays them, there while the
-                // view scrolls and while the pointer is on one, and fading
-                // out once it stops.
-                .custom_style_class(|s: floem::views::scroll::ScrollCustomStyle| {
-                    s.handle_rounded(true)
-                        .show_bars_when_idle(!crate::scrollers::overlaid())
-                })
-                .class(crate::scrollers::ToEdge, crate::scrollers::to_edge)
+        .style({
+            let hints_visible = floem::reactive::Memo::new(move |_| {
+                state.shortcut_hints.get() == crate::state::ShortcutHints::Visible
+            });
+            move |s| {
+                scroller_style.track();
+                let show_hints = hints_visible.get();
+                s.size_full()
+                    .apply_if(!show_hints, |s| {
+                        s.class(widgets::ShortcutHint, |s| s.hide())
+                    })
+                    // The binding of an icon-only control takes its glyph's place.
+                    .apply_if(show_hints, |s| s.class(widgets::ShortcutIcon, |s| s.hide()))
+                    // A press on anything that takes no keyboard of its own,
+                    // a sidebar row or the page, gives the window the
+                    // keyboard, so a key that types, `j` or `e`, reaches the
+                    // window's keys rather than nothing: floem hands such a
+                    // key only to whatever has the keyboard. Focusable only,
+                    // so Tab never stops on the window.
+                    .focusable()
+                    .flex_col()
+                    .position(floem::style::Position::Relative)
+                    .font_family(theme::FONT_STACK.to_string())
+                    .font_size(theme::TEXT_BODY)
+                    .font_weight(theme::weight_body())
+                    .color(theme::fg())
+                    .background(theme::canvas())
+                    // A selection over a label, a fenced block's or a title's,
+                    // in the same blue as one over prose and in an editor.
+                    .custom_style_class(|s: floem::views::LabelCustomStyle| {
+                        s.selection_color(theme::selection_bg())
+                    })
+                    // The caret in every field and editor. floem's own is 30%
+                    // black, which a dark window hides.
+                    .class(floem::views::TextInputClass, |s| {
+                        s.cursor_color(theme::fg())
+                    })
+                    .class(floem::views::editor::view::EditorViewClass, |s| {
+                        s.cursor_color(theme::fg())
+                    })
+                    // Every scroll's bars as macOS's own: a pill of a slider,
+                    // which floem draws only on macOS and squares off
+                    // elsewhere, and when macOS overlays them, there while the
+                    // view scrolls and while the pointer is on one, and fading
+                    // out once it stops.
+                    .custom_style_class(|s: floem::views::scroll::ScrollCustomStyle| {
+                        s.handle_rounded(true)
+                            .show_bars_when_idle(!crate::scrollers::overlaid())
+                    })
+                    .class(crate::scrollers::ToEdge, crate::scrollers::to_edge)
+            }
         })
 }
 

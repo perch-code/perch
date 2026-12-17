@@ -207,6 +207,26 @@ pub fn wire(state: ReviewState) {
         // in the middle of this one, and a read after that would not be
         // tracked.
         let open = state.find_open.get();
+        if !open
+            && before.as_ref().is_none_or(|b| !b.made.open)
+            && state.find_matches.with_untracked(|m| m.is_empty())
+            && state.find_current.get_untracked().is_none()
+            && state.find_error.with_untracked(Option::is_none)
+        {
+            return Run {
+                made: Made {
+                    open: false,
+                    query: String::new(),
+                    options: Default::default(),
+                    layout: state.layout.get_untracked(),
+                    epoch: state.editor_epoch.get_untracked(),
+                    path: None,
+                    code: false,
+                    loaded: 0,
+                },
+                anchor: None,
+            };
+        }
         let query = state.find_query.get();
         let options = state.find_options.get();
         let layout = state.layout.get();
