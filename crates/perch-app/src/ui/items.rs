@@ -624,6 +624,7 @@ pub fn item_menu(state: AppState, backend: Rc<Backend>, item: Item) -> Menu {
                         if !on_disk {
                             let navigation_id = b.restore_item(&i);
                             if let Some(review) = state.review.get_untracked() {
+                                review.forget_page(&i);
                                 state.begin_item_review(
                                     review,
                                     "Checking out the files",

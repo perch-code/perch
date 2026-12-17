@@ -2838,12 +2838,17 @@ impl ReviewState {
     /// Drop an item's kept page: it is archived, say, and its checkout
     /// has to be made again before anything of it can show.
     pub fn forget_page(&self, item_id: &str) {
+        self.forget_pages_where(|kept| kept == item_id);
+    }
+
+    /// Drop any kept pages matching `predicate`.
+    pub fn forget_pages_where(&self, predicate: impl Fn(&str) -> bool) {
         if self
             .pages
-            .with_untracked(|pages| pages.iter().any(|(kept, _)| kept == item_id))
+            .with_untracked(|pages| pages.iter().any(|(kept, _)| predicate(kept)))
         {
             self.pages
-                .update(|pages| pages.retain(|(kept, _)| kept != item_id));
+                .update(|pages| pages.retain(|(kept, _)| !predicate(kept)));
         }
     }
 

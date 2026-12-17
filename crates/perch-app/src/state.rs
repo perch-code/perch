@@ -2403,6 +2403,13 @@ impl AppState {
                     review.scope.set(scope);
                     review.set_changed_files(files);
                     review.tree.set(tree);
+                    if let Some(checkout) = item.checkout.as_ref() {
+                        if review.head_moved.with_untracked(|head| {
+                            head.as_deref() == Some(checkout.head_sha.as_str())
+                        }) {
+                            review.head_moved.set(None);
+                        }
+                    }
                     review.item.set(Some(item));
                     review.stale_head.set(stale_head);
                     review.pull_request.set(pull_request);
@@ -2837,6 +2844,7 @@ impl AppState {
                 item_id,
                 cancelled_navigation_id,
             } => {
+                review.forget_page(&item_id);
                 let matches_item = review.is_item(&item_id)
                     || self
                         .open_item
@@ -2980,24 +2988,53 @@ impl AppState {
                         .as_deref()
                         .is_none_or(|item_id| retained_items.contains(item_id))
                 });
+                review.forget_pages_where(|kept| {
+                    items
+                        .iter()
+                        .find(|item| item.id == kept)
+                        .is_some_and(perch_core::Item::is_archived)
+                });
                 // The open review can be archived from the sidebar, or by
                 // the sweep, or deleted. Its files are gone, so the view
                 // goes with them. Otherwise the header follows the row, so
                 // a branch that gained a pull request fills in.
-                let open = review.item.with(|i| i.as_ref().map(|i| i.id.clone()));
-                if let Some(open) = open {
+                //
+                // A pull request shown before its checkout (`files_pending`)
+                // may still be archived in the database until the checkout
+                // finishes restoring it, or not yet written to the database
+                // at all if never opened before. An item-list update arriving
+                // in that window (such as the fresh PR snapshot fetched while
+                // the worktree is being prepared, or a background poll) must
+                // not close the conversation pane.
+                if let Some(current) = review.item.get_untracked() {
+                    let open = current.id.as_str();
+                    let files_pending = review.files_pending.with_untracked(Option::is_some);
+                    let was_listed = self
+                        .items
+                        .with_untracked(|all| all.iter().any(|item| item.id == open));
                     match items.iter().find(|i| i.id == open) {
                         Some(i)
                             if i.is_archived()
+                                && !(files_pending && current.is_archived())
                                 && self
                                     .agent_archived_owner
-                                    .with(|owner| owner.as_deref() != Some(open.as_str())) =>
+                                    .with_untracked(|owner| owner.as_deref() != Some(open)) =>
                         {
                             self.leave_review(review)
                         }
                         Some(i) => {
-                            if review.item.with_untracked(|c| c.as_deref() != Some(i)) {
-                                review.item.set(Some(Arc::new(i.clone())));
+                            // The row's checkout is not the view's until the
+                            // files it is waiting on arrive.
+                            let next = if files_pending {
+                                perch_core::Item {
+                                    checkout: None,
+                                    ..i.clone()
+                                }
+                            } else {
+                                i.clone()
+                            };
+                            if review.item.with_untracked(|c| c.as_deref() != Some(&next)) {
+                                review.item.set(Some(Arc::new(next)));
                             }
                             if !i.is_archived() {
                                 self.agent_archived_owner.set(None);
@@ -3005,11 +3042,10 @@ impl AppState {
                             // The snapshot, when it changed: a notification
                             // refetches it, and the header reads this.
                             if let Some(pr) = i.pull_request() {
-                                let at_checkout =
-                                    !review.files_pending.with_untracked(Option::is_some)
-                                        && i.checkout.as_ref().is_some_and(|checkout| {
-                                            checkout.head_sha == pr.head_sha
-                                        });
+                                let at_checkout = !files_pending
+                                    && i.checkout
+                                        .as_ref()
+                                        .is_some_and(|checkout| checkout.head_sha == pr.head_sha);
                                 let head_changed = review.pull_request.with_untracked(|p| {
                                     p.as_ref().is_some_and(|p| p.head_sha != pr.head_sha)
                                 });
@@ -3019,11 +3055,15 @@ impl AppState {
                                         review.upstream_changed.set(false);
                                     }
                                 }
-                                if review.pull_request.with(|p| p.as_deref() != Some(pr)) {
+                                if review
+                                    .pull_request
+                                    .with_untracked(|p| p.as_deref() != Some(pr))
+                                {
                                     review.pull_request.set(Some(Arc::new(pr.clone())));
                                 }
                             }
                         }
+                        None if files_pending && !was_listed => {}
                         None => self.leave_review(review),
                     }
                 }
@@ -7263,6 +7303,316 @@ mod tests {
             Some(Preparing::Failed {
                 message: "no such ref".into()
             })
+        );
+    }
+
+    /// An archived pull request shown early while its checkout is restored
+    /// stays open when the backend sends `Event::Items` before the restore
+    /// commits (for example, after fetching a newer PR snapshot from the
+    /// forge, or on a background poll), and accepts the `ReviewReady` that
+    /// follows.
+    #[test]
+    fn an_archived_pull_request_shown_before_its_checkout_stays_open_through_item_updates() {
+        use crate::review::model::Phase;
+        let app = AppState::new();
+        let review = ReviewState::new();
+
+        let ts: Timestamp = "2026-12-01T18:47:21Z".parse().unwrap();
+        let old_pr = pull_request(2161, "old-sha", "open");
+        let mut archived = Item::new(&"slatedb/slatedb".parse().unwrap(), ts);
+        archived.id = "pr-2161".into();
+        archived.archived_at = Some(ts);
+        archived.subject = Some(perch_core::ItemSubject::PullRequest(old_pr.clone()));
+        archived.checkout = Some(perch_core::ItemCheckout {
+            branch: "perch/pr-2161".into(),
+            base_ref: "main".into(),
+            head_sha: "old-sha".into(),
+            path: "/worktrees/pr-2161".into(),
+            owned: true,
+            on_disk: false,
+            churn: None,
+            last_seen_head: Some("old-sha".into()),
+            divergence: None,
+            source: None,
+        });
+        app.apply_with_review(Event::Items(vec![archived.clone()]), review);
+
+        app.begin_item_review(review, "Checking out the files", "pr-2161", 40);
+        let early_item = Item {
+            checkout: None,
+            ..archived.clone()
+        };
+        app.apply_with_review(
+            Event::PullRequestReady {
+                navigation_id: 40,
+                item: Arc::new(early_item),
+                pull_request: Arc::new(old_pr),
+            },
+            review,
+        );
+        assert!(review.is_showing());
+        assert_eq!(review.phase.get(), Phase::Ready);
+
+        // `open_pull_request_ahead` fetches the moved head from GitHub and
+        // installs the refreshed snapshot before the checkout finishes: the
+        // row is still archived in SQLite when `Event::Items` fires.
+        let new_pr = pull_request(2161, "new-sha", "open");
+        let mut refreshed_archived = archived.clone();
+        refreshed_archived.subject = Some(perch_core::ItemSubject::PullRequest(new_pr.clone()));
+        app.apply_with_review(Event::Items(vec![refreshed_archived.clone()]), review);
+        assert!(
+            review.is_showing(),
+            "archived item-list update while restoring must not close the pane"
+        );
+        assert!(review.is_item("pr-2161"));
+        assert!(
+            review.item.get().unwrap().checkout.is_none(),
+            "stale checkout stays hidden while files are pending"
+        );
+        assert_eq!(review.pull_request.get().unwrap().head_sha, "new-sha");
+
+        app.apply_with_review(
+            Event::PullRequestUpdated {
+                item_id: "pr-2161".into(),
+                item: Arc::new(refreshed_archived),
+                pull_request: Arc::new(new_pr.clone()),
+                merge_attempt_id: None,
+            },
+            review,
+        );
+        assert!(review.is_showing());
+        assert_eq!(review.head_moved.get(), None);
+
+        // The checkout finishes: the row is unarchived and `ReviewReady` lands.
+        let mut restored = archived.clone();
+        restored.archived_at = None;
+        restored.subject = Some(perch_core::ItemSubject::PullRequest(new_pr.clone()));
+        restored.checkout.as_mut().unwrap().head_sha = "new-sha".into();
+        restored.checkout.as_mut().unwrap().on_disk = true;
+        app.apply_with_review(Event::Items(vec![restored.clone()]), review);
+        assert!(review.is_showing());
+        assert!(!review.item.get().unwrap().is_archived());
+        assert!(review.item.get().unwrap().checkout.is_none());
+
+        app.apply_with_review(
+            Event::ReviewReady {
+                navigation_id: 40,
+                scope_gen: 1,
+                item: Arc::new(restored.clone()),
+                pull_request: Some(Arc::new(new_pr)),
+                scope: perch_git::Scope::Branch,
+                files: Arc::new(Vec::new()),
+                tree: Arc::new(Vec::new()),
+                stale_head: None,
+                offline: false,
+                shown_early: true,
+            },
+            review,
+        );
+        assert!(review.is_showing());
+        assert_eq!(review.files_pending.get(), None);
+        assert_eq!(review.phase.get(), Phase::Ready);
+        assert_eq!(
+            review
+                .item
+                .get()
+                .unwrap()
+                .checkout
+                .as_ref()
+                .unwrap()
+                .head_sha,
+            "new-sha"
+        );
+        assert_eq!(review.head_moved.get(), None);
+
+        // Once restored, archiving the item closes the review as usual.
+        let mut archived_again = restored;
+        archived_again.archived_at = Some(ts);
+        app.apply_with_review(Event::Items(vec![archived_again]), review);
+        assert!(!review.is_showing());
+    }
+
+    /// A brand-new pull request shown before its checkout is not in SQLite
+    /// yet, so an `Event::Items` update that omits it must not close the
+    /// conversation pane — neither while the checkout is working nor if it
+    /// fails. Once recorded, deleting it still closes the review.
+    #[test]
+    fn a_brand_new_pull_request_shown_before_its_checkout_survives_items_updates() {
+        use crate::review::model::{Phase, Preparing};
+        let app = AppState::new();
+        let review = ReviewState::new();
+        app.review.set(Some(review));
+
+        let ts: Timestamp = "2026-12-17T10:00:00Z".parse().unwrap();
+        let mut other = Item::new(&"slatedb/slatedb".parse().unwrap(), ts);
+        other.id = "other".into();
+        app.apply_with_review(Event::Items(vec![other.clone()]), review);
+
+        let pr = pull_request(99, "head-99", "open");
+        let mut fresh = Item::new(&"slatedb/slatedb".parse().unwrap(), ts);
+        fresh.id = "new-pr".into();
+        fresh.subject = Some(perch_core::ItemSubject::PullRequest(pr.clone()));
+
+        app.begin_open("Reading the pull request", 50);
+        app.apply_with_review(
+            Event::PullRequestReady {
+                navigation_id: 50,
+                item: Arc::new(fresh.clone()),
+                pull_request: Arc::new(pr.clone()),
+            },
+            review,
+        );
+        assert!(review.is_showing());
+
+        // Background poll while cloning does not list the unsaved item yet.
+        app.apply_with_review(Event::Items(vec![other.clone()]), review);
+        assert!(review.is_showing());
+        assert!(review.is_item("new-pr"));
+
+        // Even if the checkout fails, polls still leave the conversation up.
+        app.apply_with_review(
+            Event::ReviewFailed {
+                navigation_id: 50,
+                message: "network error".into(),
+            },
+            review,
+        );
+        assert!(matches!(
+            review.files_pending.get(),
+            Some(Preparing::Failed { .. })
+        ));
+        app.apply_with_review(Event::Items(vec![other.clone()]), review);
+        assert!(review.is_showing());
+        assert_eq!(review.phase.get(), Phase::Ready);
+
+        // Retry succeeds: item is persisted, ReviewReady lands, and later
+        // deletion closes the pane.
+        app.begin_open("Reading the pull request", 51);
+        app.apply_with_review(
+            Event::PullRequestReady {
+                navigation_id: 51,
+                item: Arc::new(fresh.clone()),
+                pull_request: Arc::new(pr.clone()),
+            },
+            review,
+        );
+        app.apply_with_review(Event::Items(vec![other.clone(), fresh.clone()]), review);
+        app.apply_with_review(
+            Event::ReviewReady {
+                navigation_id: 51,
+                scope_gen: 2,
+                item: Arc::new(fresh),
+                pull_request: Some(Arc::new(pr)),
+                scope: perch_git::Scope::Branch,
+                files: Arc::new(Vec::new()),
+                tree: Arc::new(Vec::new()),
+                stale_head: None,
+                offline: false,
+                shown_early: true,
+            },
+            review,
+        );
+        assert!(review.is_showing());
+        assert_eq!(review.files_pending.get(), None);
+
+        app.apply_with_review(Event::Items(vec![other]), review);
+        assert!(!review.is_showing());
+    }
+
+    /// When a shown-early pull request's checkout fails, an archived item
+    /// stays readable through polls until deleted, while an unarchived item
+    /// closes if archived or deleted.
+    #[test]
+    fn failed_early_pull_request_respects_real_archive_and_delete() {
+        let app = AppState::new();
+        let review = ReviewState::new();
+        let ts: Timestamp = "2026-12-17T10:00:00Z".parse().unwrap();
+
+        // Archived PR whose checkout fails: stays open across polls, closes on delete.
+        let pr = pull_request(11, "head-11", "open");
+        let mut archived = Item::new(&"slatedb/slatedb".parse().unwrap(), ts);
+        archived.id = "pr-11".into();
+        archived.archived_at = Some(ts);
+        archived.subject = Some(perch_core::ItemSubject::PullRequest(pr.clone()));
+        app.apply_with_review(Event::Items(vec![archived.clone()]), review);
+
+        app.begin_item_review(review, "Checking out the files", "pr-11", 60);
+        app.apply_with_review(
+            Event::PullRequestReady {
+                navigation_id: 60,
+                item: Arc::new(archived.clone()),
+                pull_request: Arc::new(pr.clone()),
+            },
+            review,
+        );
+        app.apply_with_review(
+            Event::ReviewFailed {
+                navigation_id: 60,
+                message: "fetch failed".into(),
+            },
+            review,
+        );
+        app.apply_with_review(Event::Items(vec![archived]), review);
+        assert!(review.is_showing());
+        app.apply_with_review(Event::Items(Vec::new()), review);
+        assert!(!review.is_showing());
+
+        // Unarchived PR whose checkout fails: closes when archived later.
+        let mut active = Item::new(&"slatedb/slatedb".parse().unwrap(), ts);
+        active.id = "pr-12".into();
+        active.subject = Some(perch_core::ItemSubject::PullRequest(pr.clone()));
+        app.apply_with_review(Event::Items(vec![active.clone()]), review);
+
+        app.begin_item_review(review, "Reading the pull request", "pr-12", 61);
+        app.apply_with_review(
+            Event::PullRequestReady {
+                navigation_id: 61,
+                item: Arc::new(active.clone()),
+                pull_request: Arc::new(pr),
+            },
+            review,
+        );
+        app.apply_with_review(
+            Event::ReviewFailed {
+                navigation_id: 61,
+                message: "missing head".into(),
+            },
+            review,
+        );
+        assert!(review.is_showing());
+
+        let mut now_archived = active;
+        now_archived.archived_at = Some(ts);
+        app.apply_with_review(Event::Items(vec![now_archived]), review);
+        assert!(!review.is_showing());
+    }
+
+    /// Archiving an item drops any kept page so reopening or restoring it
+    /// does not resurrect stale files before the checkout is recreated.
+    #[test]
+    fn archiving_an_item_forgets_its_kept_page() {
+        use crate::review::model::Phase;
+        let app = AppState::new();
+        let review = ReviewState::new();
+        let ts: Timestamp = "2026-12-17T10:00:00Z".parse().unwrap();
+
+        app.begin_item_review(review, "Open", "a", 70);
+        app.apply_with_review(review_ready("a", 70), review);
+        app.begin_item_review(review, "Open", "b", 71);
+        app.apply_with_review(review_ready("b", 71), review);
+
+        let mut archived_a = Item::new(&"slatedb/slatedb".parse().unwrap(), ts);
+        archived_a.id = "a".into();
+        archived_a.archived_at = Some(ts);
+        let mut item_b = Item::new(&"slatedb/slatedb".parse().unwrap(), ts);
+        item_b.id = "b".into();
+        app.apply_with_review(Event::Items(vec![archived_a, item_b]), review);
+
+        app.begin_item_review(review, "Checking out the files", "a", 72);
+        assert_eq!(
+            review.phase.get(),
+            Phase::Preparing,
+            "archived item's kept page was dropped"
         );
     }
 
