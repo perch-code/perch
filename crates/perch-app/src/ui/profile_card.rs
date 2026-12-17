@@ -13,7 +13,7 @@
 //! ([`with_card`]): it opens on the same rest, with nothing to wait on.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ enum Known {
 pub(crate) struct Profiles {
     generation: Cell<u64>,
     profiles: RefCell<HashMap<String, Known>>,
+    order: RefCell<VecDeque<String>>,
     asked: RefCell<HashSet<String>>,
 }
 
@@ -70,6 +71,7 @@ pub(crate) fn reset() {
     cache.generation.set(cache.generation.get().wrapping_add(1));
     cache.asked.borrow_mut().clear();
     cache.profiles.borrow_mut().clear();
+    cache.order.borrow_mut().clear();
     let hover = RESTED.with(|rested| rested.borrow().clone());
     if let Some(hover) =
         hover.filter(|h| Rc::ptr_eq(&h.profiles, &cache) && matches!(h.subject, Subject::Login(_)))
@@ -77,6 +79,21 @@ pub(crate) fn reset() {
         hover.close();
     }
 }
+
+/// Close any active profile hover card whose trigger lived in `window`.
+pub(crate) fn window_closed(window: floem::window::WindowId) {
+    let hover = RESTED
+        .try_with(|rested| rested.borrow().clone())
+        .ok()
+        .flatten();
+    if let Some(hover) =
+        hover.filter(|h| !h.trigger.is_valid() || h.trigger.window_id() == Some(window))
+    {
+        hover.close();
+    }
+}
+
+const PROFILE_CACHE_LIMIT: usize = 512;
 
 /// Whether a login has a profile to show: an app's has none.
 fn carded(login: &str) -> bool {
@@ -88,7 +105,12 @@ fn want(hover: &Hover, login: &str, key: &str) {
     if hover.profiles.asked.borrow_mut().insert(key.to_owned()) {
         #[cfg(test)]
         tests::WANTED.with(|wanted| wanted.borrow_mut().push(login.to_string()));
-        crate::windows::want_profile(hover.state, login, hover.repo.clone(), key.to_owned());
+        crate::windows::want_profile(
+            hover.state.as_deref().copied(),
+            login,
+            hover.repo.clone(),
+            key.to_owned(),
+        );
     }
 }
 
@@ -110,7 +132,24 @@ pub fn arrived(login: String, answer: ProfileAnswer) {
     };
     let first = {
         let mut profiles = cache.profiles.borrow_mut();
+        let mut order = cache.order.borrow_mut();
         let first = !profiles.contains_key(&login);
+        if first {
+            while profiles.len() >= PROFILE_CACHE_LIMIT {
+                let Some(oldest) = order.pop_front() else {
+                    break;
+                };
+                if profiles.remove(&oldest).is_some() {
+                    // Only remove already-resolved evicted keys from `asked` so
+                    // other in-flight requests are never dropped on arrival.
+                    cache.asked.borrow_mut().remove(&oldest);
+                }
+            }
+            order.push_back(login.clone());
+        } else {
+            order.retain(|k| k != &login);
+            order.push_back(login.clone());
+        }
         profiles.insert(login.clone(), known.clone());
         first
     };
@@ -136,7 +175,7 @@ enum Subject {
 struct Hover {
     profiles: Rc<Profiles>,
     repo: Option<perch_core::RepoKey>,
-    state: Option<crate::state::AppState>,
+    state: Option<Rc<crate::state::AppState>>,
     /// What the pointer rests on, which the card hangs under.
     trigger: ViewId,
     subject: Subject,
@@ -203,6 +242,11 @@ impl Hover {
             return;
         }
         let known = self.profiles.profiles.borrow().get(&key).cloned();
+        if known.is_some() {
+            let mut order = self.profiles.order.borrow_mut();
+            order.retain(|k| k != &key);
+            order.push_back(key.clone());
+        }
         match known {
             Some(Known::Found(profile)) => self.show_profile(profile),
             Some(Known::NoAccount) => {}
@@ -211,7 +255,7 @@ impl Hover {
     }
 
     fn show_profile(self: &Rc<Self>, profile: Rc<Profile>) {
-        let state = self.state;
+        let state = self.state.as_deref().copied();
         let repo = self.repo.as_ref().map(|r| r.as_str().to_owned());
         self.show("profile-card", move || profile_body(state, &profile, repo));
     }
@@ -304,10 +348,15 @@ fn hovered<V: IntoView + 'static>(
 ) -> impl IntoView {
     let view = view.into_intermediate();
     let id = view.view_id();
+    let state = match &subject {
+        Subject::Login(_) => floem::reactive::Context::get::<Rc<crate::state::AppState>>()
+            .or_else(|| floem::reactive::Context::get::<crate::state::AppState>().map(Rc::new)),
+        Subject::Local(_) => None,
+    };
     let hover = Rc::new(Hover {
         profiles: profiles(),
         repo,
-        state: floem::reactive::Context::get(),
+        state,
         trigger: id,
         subject,
         over_trigger: Cell::new(false),
@@ -646,5 +695,39 @@ mod tests {
         harness.pointer_move(50.0, 38.0);
         wait(&mut harness);
         assert_eq!(wanted(), vec!["flaky"]);
+    }
+
+    #[test]
+    fn evicting_at_cache_limit_preserves_in_flight_requests_and_lru() {
+        reset();
+        let cache = profiles();
+        // Mark an in-flight request that has not arrived yet.
+        cache.asked.borrow_mut().insert("in-flight".into());
+
+        // Fill up to PROFILE_CACHE_LIMIT, then insert one more.
+        for i in 0..=PROFILE_CACHE_LIMIT {
+            let key = format!("user-{i}");
+            cache.asked.borrow_mut().insert(key.clone());
+            arrived(key, ProfileAnswer::NoAccount);
+        }
+
+        assert_eq!(cache.profiles.borrow().len(), PROFILE_CACHE_LIMIT);
+        assert!(
+            !cache.profiles.borrow().contains_key("user-0"),
+            "oldest resolved entry should be evicted"
+        );
+        assert!(
+            !cache.asked.borrow().contains("user-0"),
+            "evicted key should also leave asked so it can be fetched again"
+        );
+        assert!(
+            cache.asked.borrow().contains("in-flight"),
+            "in-flight request must remain in asked across eviction"
+        );
+
+        // The in-flight reply must still be accepted when it lands.
+        arrived("in-flight".into(), ProfileAnswer::NoAccount);
+        assert!(cache.profiles.borrow().contains_key("in-flight"));
+        reset();
     }
 }

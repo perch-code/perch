@@ -1479,6 +1479,7 @@ pub fn over_ssh(
         Some(runtime) => runtime,
         None => match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(16)
             .thread_name("perch-link")
             .enable_all()
             .build()

@@ -1350,16 +1350,26 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
     // One list for the empty message and the rows. A memo, so a write
     // that leaves the view's rows as they were diffs nothing. The rows
     // are keyed on the whole item: a row draws most of it. Both views
-    // put every pinned row first, so the two groups are a split of it.
-    let visible = floem::reactive::Memo::new(move |_| state.visible_items());
-    let pinned = floem::reactive::Memo::new(move |_| {
-        visible.with(|items| items.iter().filter(|i| i.is_pinned()).cloned().collect())
+    // put every pinned row first, so the two groups share one `Arc<Vec<Item>>`
+    // via slices without cloning the entire item list per memo.
+    let visible: Memo<Arc<Vec<Item>>> = Memo::new(move |_| Arc::new(state.visible_items()));
+    let pinned: Memo<ItemSlice> = Memo::new(move |_| {
+        let items = visible.get();
+        let split = items.iter().take_while(|i| i.is_pinned()).count();
+        ItemSlice {
+            items,
+            range: 0..split,
+        }
     });
-    let unpinned: Memo<Vec<Item>> = floem::reactive::Memo::new(move |_| {
-        visible.with(|items| items.iter().filter(|i| !i.is_pinned()).cloned().collect())
+    let unpinned: Memo<ItemSlice> = Memo::new(move |_| {
+        let items = visible.get();
+        let split = items.iter().take_while(|i| i.is_pinned()).count();
+        let len = items.len();
+        ItemSlice {
+            items,
+            range: split..len,
+        }
     });
-    let unpinned_virtual =
-        Memo::new(move |_| unpinned.with(|items| UnpinnedItems(Arc::new(items.clone()))));
     let virtualize_unpinned = Memo::new(move |_| {
         unpinned.with(|items| items.len() > 24)
             && state.confirm_delete.with(Option::is_none)
@@ -1367,7 +1377,7 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
     });
     let empty_message = floem::reactive::Memo::new(move |_| {
         let view = state.item_filters.with(|f| f.worktrees.view);
-        if !visible.with(Vec::is_empty) {
+        if !visible.with(|items| items.is_empty()) {
             None
         } else if state.item_query.with(|q| !q.trim().is_empty()) || has_rows_unnarrowed(state) {
             Some("No matching items")
@@ -1406,14 +1416,8 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
             move || virtualize_unpinned.get(),
             move |use_virtual| {
                 if use_virtual {
-                    virtual_item_rows(
-                        state,
-                        backend.clone(),
-                        on_open.clone(),
-                        unpinned_virtual,
-                        agents,
-                    )
-                    .into_any()
+                    virtual_item_rows(state, backend.clone(), on_open.clone(), unpinned, agents)
+                        .into_any()
                 } else {
                     item_rows(state, backend.clone(), on_open.clone(), unpinned, agents).into_any()
                 }
@@ -1441,17 +1445,67 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
 
 const ITEM_ROW_PITCH: f64 = theme::ROW_HEIGHT + 1.0;
 
-#[derive(Clone, PartialEq)]
-struct UnpinnedItems(Arc<Vec<Item>>);
+#[derive(Clone)]
+struct ItemSlice {
+    items: Arc<Vec<Item>>,
+    range: Range<usize>,
+}
 
-impl VirtualVector<Item> for UnpinnedItems {
+impl ItemSlice {
+    fn len(&self) -> usize {
+        self.range.len()
+    }
+}
+
+impl PartialEq for ItemSlice {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.items, &other.items) && self.range == other.range)
+            || self.items[self.range.clone()] == other.items[other.range.clone()]
+    }
+}
+
+impl IntoIterator for ItemSlice {
+    type Item = Item;
+    type IntoIter = ItemSliceIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        ItemSliceIter {
+            items: self.items,
+            range: self.range,
+        }
+    }
+}
+
+struct ItemSliceIter {
+    items: Arc<Vec<Item>>,
+    range: Range<usize>,
+}
+
+impl Iterator for ItemSliceIter {
+    type Item = Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let idx = self.range.next()?;
+        Some(self.items[idx].clone())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.range.size_hint()
+    }
+}
+
+impl ExactSizeIterator for ItemSliceIter {}
+
+impl VirtualVector<Item> for ItemSlice {
     fn total_len(&self) -> usize {
-        self.0.len()
+        self.range.len()
     }
 
     fn slice(&self, range: Range<usize>) -> impl Iterator<Item = Item> {
-        let items = Arc::clone(&self.0);
-        range.map(move |i| items[i].clone())
+        let items = Arc::clone(&self.items);
+        let start = self.range.start + range.start;
+        let end = self.range.start + range.end;
+        (start..end).map(move |i| items[i].clone())
     }
 }
 
@@ -1459,7 +1513,7 @@ fn virtual_item_rows(
     state: AppState,
     backend: Rc<Backend>,
     on_open: OpenItem,
-    items: Memo<UnpinnedItems>,
+    items: Memo<ItemSlice>,
     agents: AgentActivity,
 ) -> impl IntoView {
     virtual_stack(
@@ -1484,7 +1538,7 @@ fn item_rows(
     state: AppState,
     backend: Rc<Backend>,
     on_open: OpenItem,
-    items: floem::reactive::Memo<Vec<Item>>,
+    items: floem::reactive::Memo<ItemSlice>,
     agents: AgentActivity,
 ) -> impl IntoView {
     dyn_stack(

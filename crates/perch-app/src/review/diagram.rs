@@ -17,6 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use floem::event::EventPropagation;
 use floem::kurbo::{Rect, Size};
@@ -36,7 +37,7 @@ use crate::ui::widgets::icon_button;
 const DIAGRAM_CACHE_LIMIT: usize = 64;
 
 type DiagramCacheKey = (u64, usize, u64);
-type DiagramRenderResult = Result<(Drawing, String), String>;
+type DiagramRenderResult = Result<(Drawing, Arc<str>), String>;
 
 thread_local! {
     static DIAGRAM_CACHE: RefCell<HashMap<DiagramCacheKey, DiagramRenderResult>> =
@@ -61,8 +62,8 @@ fn render_cached(source: &str, palette_id: u64) -> DiagramRenderResult {
         let svg = mermaid_svg::render_with(source, &perch_theme()).map_err(|e| e.to_string())?;
         let drawing = Drawing::parse(&svg)?;
         match fit(&svg, drawing.size(), drawing.bounds()) {
-            Some(fitted) => Ok((Drawing::parse(&fitted)?, fitted)),
-            None => Ok((drawing, svg)),
+            Some(fitted) => Ok((Drawing::parse(&fitted)?, Arc::from(fitted))),
+            None => Ok((drawing, Arc::from(svg))),
         }
     })();
     DIAGRAM_CACHE.with_borrow_mut(|cache| {
@@ -85,7 +86,7 @@ pub fn render(source: &str) -> Result<Drawing, String> {
 /// self say, so the frame is widened to what it draws.
 #[cfg(test)]
 fn markup(source: &str) -> Result<String, String> {
-    render_cached(source, theme::styling_id(0)).map(|(_, svg)| svg)
+    render_cached(source, theme::styling_id(0)).map(|(_, svg)| svg.to_string())
 }
 
 /// Room left around what is drawn past the frame.
@@ -209,7 +210,7 @@ pub fn view(source: String, broken: impl Fn(String) -> AnyView + 'static) -> imp
 
 /// The figure, which opens the diagram when the column has shrunk it,
 /// and shows the zoom-in pointer while it would.
-fn figure(drawing: Drawing, svg: String) -> impl IntoView {
+fn figure(drawing: Drawing, svg: Arc<str>) -> impl IntoView {
     let natural = drawing.size().width;
     let width = RwSignal::new(0.0_f64);
     let shrunk = Memo::new(move |_| width.get() > 0.0 && natural > width.get() + 0.5);
@@ -266,6 +267,19 @@ fn close() {
     if let Some(overlay) = OPENED.with(Cell::take) {
         overlay.clear_focus();
         floem::action::remove_overlay(overlay);
+    }
+}
+
+/// Close any opened diagram overlay belonging to `window`.
+pub(crate) fn window_closed(window: floem::window::WindowId) {
+    let should_close = OPENED
+        .try_with(|opened| {
+            let id = opened.get();
+            id.is_some_and(|id| !id.is_valid() || id.window_id() == Some(window))
+        })
+        .unwrap_or(false);
+    if should_close {
+        close();
     }
 }
 

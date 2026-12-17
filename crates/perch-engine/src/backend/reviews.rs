@@ -347,7 +347,7 @@ pub(super) fn publish_dismissed(ctx: &Ctx, item_id: &str, finding_ids: &[String]
             Ok(summary) => {
                 let _ = ctx.events.send(Event::ReviewFindingUpdated {
                     item_id: item_id.to_string(),
-                    summary,
+                    summary: Box::new(summary),
                 });
             }
             Err(error) => ctx.notice(format!(
@@ -363,7 +363,7 @@ fn publish_finding(ctx: &Ctx, finding: Finding) {
         Ok(summary) => {
             let _ = ctx.events.send(Event::ReviewFindingUpdated {
                 item_id: item_id.clone(),
-                summary,
+                summary: Box::new(summary),
             });
         }
         Err(error) => ctx.notice(format!(
@@ -1805,7 +1805,9 @@ async fn execute_attempt(
                         raw.push(text);
                     }
                     run = updated;
-                    let _ = ctx.events.send(Event::AgentRunUpdated { run: run.clone() });
+                    let _ = ctx.events.send(Event::AgentRunUpdated {
+                        run: Box::new(run.clone()),
+                    });
                 }
                 Err(error) => {
                     persistence_error = Some(format!("Could not save review activity: {error}"));
@@ -2016,7 +2018,9 @@ async fn execute_attempt(
             };
             match append_stored_event(ctx, &run.id, "review-terminal", completed) {
                 Ok(final_run) => {
-                    let _ = ctx.events.send(Event::AgentRunUpdated { run: final_run });
+                    let _ = ctx.events.send(Event::AgentRunUpdated {
+                        run: Box::new(final_run),
+                    });
                 }
                 Err(error) => {
                     tracing::warn!(run = %run.id, %error, "could not save terminal review event");
@@ -2744,7 +2748,9 @@ async fn run_verification(
                     text.push(chunk);
                 }
                 run = updated;
-                let _ = ctx.events.send(Event::AgentRunUpdated { run: run.clone() });
+                let _ = ctx.events.send(Event::AgentRunUpdated {
+                    run: Box::new(run.clone()),
+                });
             }
             Err(error) => {
                 persistence_error = Some(format!(
@@ -4445,7 +4451,9 @@ fn terminate_run(
     };
     match append_stored_event(ctx, run_id, "review-terminal", event) {
         Ok(run) => {
-            let _ = ctx.events.send(Event::AgentRunUpdated { run });
+            let _ = ctx
+                .events
+                .send(Event::AgentRunUpdated { run: Box::new(run) });
         }
         Err(error) => {
             tracing::warn!(run = run_id, %error, "could not save terminal review event");
@@ -4666,9 +4674,10 @@ fn send_group(ctx: &Ctx, group_id: &str) {
     })();
     match summary {
         Ok((item_id, summary)) => {
-            let _ = ctx
-                .events
-                .send(Event::ReviewGroupUpdated { item_id, summary });
+            let _ = ctx.events.send(Event::ReviewGroupUpdated {
+                item_id,
+                summary: Box::new(summary),
+            });
         }
         Err(error) => tracing::warn!(group = group_id, %error, "could not publish review group"),
     }
@@ -4686,7 +4695,7 @@ fn send_findings(ctx: &Ctx, item_id: &str) {
             for summary in findings {
                 let _ = ctx.events.send(Event::ReviewFindingUpdated {
                     item_id: item_id.to_string(),
-                    summary,
+                    summary: Box::new(summary),
                 });
             }
         }

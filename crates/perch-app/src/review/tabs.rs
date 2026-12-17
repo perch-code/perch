@@ -458,8 +458,7 @@ pub fn jump_to_change(state: ReviewState, forward: bool) {
         // does not fall back to EOF.
         if let Some(head) = file
             .buffer
-            .rows
-            .iter()
+            .iter_rows()
             .skip(display_line)
             .find_map(|r| r.head_line())
         {

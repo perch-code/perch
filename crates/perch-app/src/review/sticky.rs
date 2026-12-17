@@ -195,7 +195,7 @@ fn outline_lines(file: &LoadedFile) -> impl Iterator<Item = &str> {
     file.buffer
         .text
         .lines()
-        .zip(&file.buffer.rows)
+        .zip(file.buffer.iter_rows())
         .filter(move |(_, row)| row.is_deleted() == base)
         .map(|(line, _)| line)
 }
@@ -513,13 +513,16 @@ fn line_layout(file: &LoadedFile, line: usize) -> (String, AttrsList) {
         .line_height(LineHeightValue::Pt(theme::code_line_height()));
     let mut attrs = AttrsList::new(default.clone());
     for span in spans {
-        let (start, end) = (map(span.start.min(raw.len())), map(span.end.min(raw.len())));
+        let (start, end) = (
+            map(span.start_usize().min(raw.len())),
+            map(span.end_usize().min(raw.len())),
+        );
         if start < end {
             attrs.add_span(
                 start..end,
                 default
                     .clone()
-                    .color(theme::syntax_color_for(palette, span.capture)),
+                    .color(theme::syntax_color_for(palette, span.capture_usize())),
             );
         }
     }

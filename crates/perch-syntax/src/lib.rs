@@ -4,24 +4,37 @@
 //! a colour is the caller's job, so this crate carries no theme and no UI
 //! dependency.
 
-use std::cell::RefCell;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tree_sitter_highlight::{Highlight, HighlightConfiguration, HighlightEvent, Highlighter};
 
-thread_local! {
-    static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+/// Maximum file size whose parser allocations are returned to the pool.
+/// Highlighting larger files drops its temporary tree-sitter scratch buffers
+/// instead of pinning them for the life of the process.
+const POOL_MAX_SOURCE_BYTES: usize = 256 * 1024;
+
+static HIGHLIGHTER_POOL: Mutex<Vec<Highlighter>> = Mutex::new(Vec::new());
+
+fn highlighter_pool_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)))
 }
 
-fn with_highlighter<R>(f: impl FnOnce(&mut Highlighter) -> R) -> R {
-    HIGHLIGHTER.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            f(&mut guard)
-        } else {
-            let mut fallback = Highlighter::new();
-            f(&mut fallback)
+fn with_highlighter<R>(source_len: usize, f: impl FnOnce(&mut Highlighter) -> R) -> R {
+    let mut highlighter = HIGHLIGHTER_POOL
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.pop())
+        .unwrap_or_default();
+    let out = f(&mut highlighter);
+    if source_len <= POOL_MAX_SOURCE_BYTES {
+        if let Ok(mut pool) = HIGHLIGHTER_POOL.lock() {
+            if pool.len() < highlighter_pool_cap() {
+                pool.push(highlighter);
+            }
         }
-    })
+    }
+    out
 }
 
 mod scopes;
@@ -78,10 +91,32 @@ pub fn capture_name(index: usize) -> &'static str {
 /// A highlighted run of bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Span {
-    pub start: usize,
-    pub end: usize,
+    pub start: u32,
+    pub end: u32,
     /// Index into [`CAPTURES`].
-    pub capture: usize,
+    pub capture: u16,
+}
+
+impl Span {
+    #[inline]
+    pub fn start_usize(self) -> usize {
+        self.start as usize
+    }
+
+    #[inline]
+    pub fn end_usize(self) -> usize {
+        self.end as usize
+    }
+
+    #[inline]
+    pub fn capture_usize(self) -> usize {
+        self.capture as usize
+    }
+
+    #[inline]
+    pub fn range(self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -307,30 +342,91 @@ impl Language {
                 "",
                 ""
             ),
-            Language::JavaScript => grammar!(
-                JAVASCRIPT,
-                tree_sitter_javascript::LANGUAGE,
-                "javascript",
-                &JAVASCRIPT_HIGHLIGHTS,
-                "",
-                tree_sitter_javascript::LOCALS_QUERY
-            ),
-            Language::TypeScript => grammar!(
-                TYPESCRIPT,
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-                "typescript",
-                &TYPESCRIPT_HIGHLIGHTS,
-                "",
-                &TYPESCRIPT_LOCALS
-            ),
-            Language::Tsx => grammar!(
-                TSX,
-                tree_sitter_typescript::LANGUAGE_TSX,
-                "tsx",
-                &TSX_HIGHLIGHTS,
-                "",
-                &TYPESCRIPT_LOCALS
-            ),
+            Language::JavaScript => {
+                static JAVASCRIPT: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                JAVASCRIPT
+                    .get_or_init(|| {
+                        let hl = [
+                            tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+                            tree_sitter_javascript::HIGHLIGHT_QUERY,
+                        ]
+                        .join("\n");
+                        let mut config = HighlightConfiguration::new(
+                            tree_sitter_javascript::LANGUAGE.into(),
+                            "javascript",
+                            &hl,
+                            "",
+                            tree_sitter_javascript::LOCALS_QUERY,
+                        )
+                        .map_err(|e| {
+                            tracing::warn!(language = "javascript", error = %e, "grammar failed to load");
+                        })
+                        .ok()?;
+                        config.configure(CAPTURES);
+                        Some(config)
+                    })
+                    .as_ref()
+            }
+            Language::TypeScript => {
+                static TYPESCRIPT: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                TYPESCRIPT
+                    .get_or_init(|| {
+                        let hl = [
+                            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                            tree_sitter_javascript::HIGHLIGHT_QUERY,
+                        ]
+                        .join("\n");
+                        let loc = [
+                            tree_sitter_typescript::LOCALS_QUERY,
+                            tree_sitter_javascript::LOCALS_QUERY,
+                        ]
+                        .join("\n");
+                        let mut config = HighlightConfiguration::new(
+                            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                            "typescript",
+                            &hl,
+                            "",
+                            &loc,
+                        )
+                        .map_err(|e| {
+                            tracing::warn!(language = "typescript", error = %e, "grammar failed to load");
+                        })
+                        .ok()?;
+                        config.configure(CAPTURES);
+                        Some(config)
+                    })
+                    .as_ref()
+            }
+            Language::Tsx => {
+                static TSX: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+                TSX.get_or_init(|| {
+                    let hl = [
+                        tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+                        tree_sitter_javascript::HIGHLIGHT_QUERY,
+                    ]
+                    .join("\n");
+                    let loc = [
+                        tree_sitter_typescript::LOCALS_QUERY,
+                        tree_sitter_javascript::LOCALS_QUERY,
+                    ]
+                    .join("\n");
+                    let mut config = HighlightConfiguration::new(
+                        tree_sitter_typescript::LANGUAGE_TSX.into(),
+                        "tsx",
+                        &hl,
+                        "",
+                        &loc,
+                    )
+                    .map_err(|e| {
+                        tracing::warn!(language = "tsx", error = %e, "grammar failed to load");
+                    })
+                    .ok()?;
+                    config.configure(CAPTURES);
+                    Some(config)
+                })
+                .as_ref()
+            }
             Language::Java => grammar!(
                 JAVA,
                 tree_sitter_java::LANGUAGE,
@@ -358,39 +454,6 @@ impl Language {
         }
     }
 }
-
-// TypeScript's queries cover only what it adds to JavaScript, so each is
-// its own put before JavaScript's: the first pattern that matches a node
-// wins. JSX's are JavaScript's own grammar's, and TSX's too.
-static JAVASCRIPT_HIGHLIGHTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    [
-        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
-        tree_sitter_javascript::HIGHLIGHT_QUERY,
-    ]
-    .join("\n")
-});
-static TYPESCRIPT_HIGHLIGHTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    [
-        tree_sitter_typescript::HIGHLIGHTS_QUERY,
-        tree_sitter_javascript::HIGHLIGHT_QUERY,
-    ]
-    .join("\n")
-});
-static TSX_HIGHLIGHTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    [
-        tree_sitter_typescript::HIGHLIGHTS_QUERY,
-        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
-        tree_sitter_javascript::HIGHLIGHT_QUERY,
-    ]
-    .join("\n")
-});
-static TYPESCRIPT_LOCALS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    [
-        tree_sitter_typescript::LOCALS_QUERY,
-        tree_sitter_javascript::LOCALS_QUERY,
-    ]
-    .join("\n")
-});
 
 /// The inline half of the markdown grammar.
 fn markdown_inline() -> Option<&'static HighlightConfiguration> {
@@ -421,7 +484,7 @@ pub fn highlight(language: Language, source: &str) -> Vec<Span> {
         return Vec::new();
     };
 
-    with_highlighter(|highlighter| {
+    with_highlighter(source.len(), |highlighter| {
         // Markdown's emphasis, code spans and links live in a second grammar
         // the block grammar injects; everything else injects nothing.
         let events = match highlighter.highlight(config, source.as_bytes(), None, None, |name| {
@@ -439,11 +502,11 @@ pub fn highlight(language: Language, source: &str) -> Vec<Span> {
         };
 
         let mut spans = Vec::with_capacity(source.len() / 8);
-        let mut stack: Vec<usize> = Vec::with_capacity(8);
+        let mut stack: Vec<u16> = Vec::with_capacity(8);
 
         for event in events {
             match event {
-                Ok(HighlightEvent::HighlightStart(Highlight(index))) => stack.push(index),
+                Ok(HighlightEvent::HighlightStart(Highlight(index))) => stack.push(index as u16),
                 Ok(HighlightEvent::HighlightEnd) => {
                     stack.pop();
                 }
@@ -451,11 +514,14 @@ pub fn highlight(language: Language, source: &str) -> Vec<Span> {
                     // The innermost capture wins, which is what a theme expects.
                     if let Some(&capture) = stack.last() {
                         if start < end {
-                            spans.push(Span {
-                                start,
-                                end,
-                                capture,
-                            });
+                            if let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end))
+                            {
+                                spans.push(Span {
+                                    start,
+                                    end,
+                                    capture,
+                                });
+                            }
                         }
                     }
                 }
@@ -477,7 +543,7 @@ pub fn highlight(language: Language, source: &str) -> Vec<Span> {
 /// the inline grammar is run over the text directly and its spans dropped
 /// inside fenced code. For a question in a text box, that is the whole job.
 pub fn highlight_markdown(source: &str) -> Vec<Span> {
-    let mut spans = with_highlighter(|highlighter| {
+    let mut spans = with_highlighter(source.len(), |highlighter| {
         let Some(config) = Language::Markdown.config() else {
             return Vec::new();
         };
@@ -495,21 +561,24 @@ pub fn highlight_markdown(source: &str) -> Vec<Span> {
             }
         };
         let mut out = Vec::with_capacity(source.len() / 8);
-        let mut stack: Vec<usize> = Vec::with_capacity(8);
+        let mut stack: Vec<u16> = Vec::with_capacity(8);
         for event in events {
             match event {
-                Ok(HighlightEvent::HighlightStart(Highlight(index))) => stack.push(index),
+                Ok(HighlightEvent::HighlightStart(Highlight(index))) => stack.push(index as u16),
                 Ok(HighlightEvent::HighlightEnd) => {
                     stack.pop();
                 }
                 Ok(HighlightEvent::Source { start, end }) => {
                     if let Some(&capture) = stack.last() {
                         if start < end {
-                            out.push(Span {
-                                start,
-                                end,
-                                capture,
-                            });
+                            if let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end))
+                            {
+                                out.push(Span {
+                                    start,
+                                    end,
+                                    capture,
+                                });
+                            }
                         }
                     }
                 }
@@ -526,16 +595,16 @@ pub fn highlight_markdown(source: &str) -> Vec<Span> {
         return spans;
     };
     let fences = fenced_ranges(source);
-    with_highlighter(|highlighter| {
+    with_highlighter(source.len(), |highlighter| {
         let events = match highlighter.highlight(inline, source.as_bytes(), None, None, |_| None) {
             Ok(events) => events,
             Err(_) => return,
         };
-        let mut stack: Vec<usize> = Vec::with_capacity(8);
+        let mut stack: Vec<u16> = Vec::with_capacity(8);
         let mut fence_idx = 0usize;
         for event in events.flatten() {
             match event {
-                HighlightEvent::HighlightStart(Highlight(index)) => stack.push(index),
+                HighlightEvent::HighlightStart(Highlight(index)) => stack.push(index as u16),
                 HighlightEvent::HighlightEnd => {
                     stack.pop();
                 }
@@ -547,11 +616,14 @@ pub fn highlight_markdown(source: &str) -> Vec<Span> {
                         let in_fence =
                             fence_idx < fences.len() && fences[fence_idx].contains(&start);
                         if start < end && !in_fence {
-                            spans.push(Span {
-                                start,
-                                end,
-                                capture,
-                            });
+                            if let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end))
+                            {
+                                spans.push(Span {
+                                    start,
+                                    end,
+                                    capture,
+                                });
+                            }
                         }
                     }
                 }
@@ -589,6 +661,8 @@ fn fenced_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
 /// one `Vec` per line, and cloning is an O(1) refcount bump.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LineSpans {
+    #[serde(default)]
+    empty_lines: usize,
     inner: Option<Arc<LineSpansInner>>,
 }
 
@@ -602,6 +676,24 @@ struct LineSpansInner {
 impl LineSpans {
     pub fn new(source: &str, spans: &[Span]) -> Self {
         let bytes = source.as_bytes();
+        // Fast path: empty spans require zero heap allocation, just line count.
+        if spans.is_empty() {
+            let line_count = if bytes.is_empty() {
+                1
+            } else {
+                let nl = bytes.iter().filter(|&&b| b == b'\n').count();
+                if bytes.last() == Some(&b'\n') {
+                    nl.max(1)
+                } else {
+                    nl + 1
+                }
+            };
+            return Self {
+                empty_lines: line_count,
+                inner: None,
+            };
+        }
+
         // Byte offset where each line starts.
         let mut starts = Vec::with_capacity((bytes.len() / 32).max(2));
         starts.push(0usize);
@@ -617,15 +709,6 @@ impl LineSpans {
         } else {
             starts.len()
         };
-
-        if spans.is_empty() {
-            return Self {
-                inner: Some(Arc::new(LineSpansInner {
-                    spans: Vec::new(),
-                    offsets: vec![0u32; line_count + 1],
-                })),
-            };
-        }
 
         // Helper: find line index of `pos` using a monotonic cursor when possible.
         let find_line = |pos: usize, cursor: &mut usize| -> usize {
@@ -663,19 +746,21 @@ impl LineSpans {
         let mut offsets = vec![0u32; line_count + 1];
         let mut cursor = 0usize;
         for span in spans {
-            let line = find_line(span.start, &mut cursor);
+            let span_start = span.start as usize;
+            let span_end = span.end as usize;
+            let line = find_line(span_start, &mut cursor);
             if line >= line_count {
                 continue;
             }
             let mut current_line = line;
-            let mut start = span.start;
-            while start < span.end && current_line < line_count {
+            let mut start = span_start;
+            while start < span_end && current_line < line_count {
                 let line_end = line_end_for(current_line);
-                if span.end.min(line_end) > start {
+                if span_end.min(line_end) > start {
                     offsets[current_line + 1] += 1;
                 }
                 current_line += 1;
-                start = starts.get(current_line).copied().unwrap_or(span.end);
+                start = starts.get(current_line).copied().unwrap_or(span_end);
             }
         }
 
@@ -688,10 +773,8 @@ impl LineSpans {
         let total_spans = total as usize;
         if total_spans == 0 {
             return Self {
-                inner: Some(Arc::new(LineSpansInner {
-                    spans: Vec::new(),
-                    offsets,
-                })),
+                empty_lines: line_count,
+                inner: None,
             };
         }
 
@@ -707,31 +790,34 @@ impl LineSpans {
         let mut write_pos = offsets[..line_count].to_vec();
         cursor = 0;
         for span in spans {
-            let line = find_line(span.start, &mut cursor);
+            let span_start = span.start as usize;
+            let span_end = span.end as usize;
+            let line = find_line(span_start, &mut cursor);
             if line >= line_count {
                 continue;
             }
             let mut current_line = line;
-            let mut start = span.start;
-            while start < span.end && current_line < line_count {
+            let mut start = span_start;
+            while start < span_end && current_line < line_count {
                 let line_start = starts[current_line];
                 let line_end = line_end_for(current_line);
-                let piece_end = span.end.min(line_end);
+                let piece_end = span_end.min(line_end);
                 if piece_end > start {
                     let dst = write_pos[current_line] as usize;
                     packed[dst] = Span {
-                        start: start - line_start,
-                        end: piece_end - line_start,
+                        start: (start - line_start) as u32,
+                        end: (piece_end - line_start) as u32,
                         capture: span.capture,
                     };
                     write_pos[current_line] += 1;
                 }
                 current_line += 1;
-                start = starts.get(current_line).copied().unwrap_or(span.end);
+                start = starts.get(current_line).copied().unwrap_or(span_end);
             }
         }
 
         Self {
+            empty_lines: 0,
             inner: Some(Arc::new(LineSpansInner {
                 spans: packed,
                 offsets,
@@ -753,9 +839,9 @@ impl LineSpans {
     }
 
     pub fn len(&self) -> usize {
-        self.inner
-            .as_deref()
-            .map_or(0, |inner| inner.offsets.len().saturating_sub(1))
+        self.inner.as_deref().map_or(self.empty_lines, |inner| {
+            inner.offsets.len().saturating_sub(1)
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -773,7 +859,7 @@ mod tests {
         let spans = highlight_markdown(src);
         let names: Vec<(&str, &str)> = spans
             .iter()
-            .map(|s| (super::capture_name(s.capture), &src[s.start..s.end]))
+            .map(|s| (super::capture_name(s.capture_usize()), &src[s.range()]))
             .collect();
         assert!(names.contains(&("text.title", "Title")), "{names:?}");
         assert!(names.contains(&("text.strong", "bold")), "{names:?}");
@@ -794,7 +880,7 @@ mod tests {
     }
 
     fn capture_name(span: &Span) -> &'static str {
-        CAPTURES[span.capture]
+        CAPTURES[span.capture_usize()]
     }
 
     #[test]
@@ -892,7 +978,7 @@ mod tests {
         let spans = highlight(Language::Python, src);
         let names: Vec<(&str, &str)> = spans
             .iter()
-            .map(|s| (capture_name(s), &src[s.start..s.end]))
+            .map(|s| (capture_name(s), &src[s.range()]))
             .collect();
         assert!(names.contains(&("keyword", "def")), "{names:?}");
         assert!(names.contains(&("function", "greet")), "{names:?}");
@@ -920,7 +1006,7 @@ mod tests {
         let spans = highlight(Language::Clojure, src);
         let names: Vec<(&str, &str)> = spans
             .iter()
-            .map(|s| (capture_name(s), &src[s.start..s.end]))
+            .map(|s| (capture_name(s), &src[s.range()]))
             .collect();
         let expected = [
             ("keyword", "ns"),
@@ -978,7 +1064,7 @@ Math/PI
         let spans = highlight(Language::Clojure, src);
         let names: Vec<(&str, &str)> = spans
             .iter()
-            .map(|s| (capture_name(s), &src[s.start..s.end]))
+            .map(|s| (capture_name(s), &src[s.range()]))
             .collect();
         for pair in [
             ("type", "java.net"),
@@ -1011,7 +1097,7 @@ Math/PI
     fn spans_stay_within_the_source() {
         let src = "fn main() {}\n";
         for s in highlight(Language::Rust, src) {
-            assert!(s.end <= src.len());
+            assert!(s.end_usize() <= src.len());
             assert!(s.start < s.end);
         }
     }
@@ -1088,7 +1174,7 @@ Math/PI
         assert!(!by_line.line(0).is_empty());
         assert!(!by_line.line(1).is_empty());
         for s in by_line.line(1) {
-            assert!(s.start <= "   two */".len());
+            assert!(s.start_usize() <= "   two */".len());
         }
     }
 
@@ -1106,7 +1192,7 @@ Math/PI
         for (idx, line) in src.lines().enumerate() {
             for s in by_line.line(idx) {
                 assert!(
-                    s.end <= line.len(),
+                    s.end_usize() <= line.len(),
                     "line {idx} ({line:?}) span {s:?} exceeds line len {}",
                     line.len()
                 );

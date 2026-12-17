@@ -40,6 +40,8 @@ pub(super) fn inline(
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let id = Arc::new(initial.id.clone());
+    let pin_id = id.clone();
+    state.pin_agent_run_events(&pin_id);
     let name =
         crate::review::threads::agent_name(&initial.backend, &initial.model, &initial.effort);
     let filter = TextInput::new(query)
@@ -91,6 +93,7 @@ pub(super) fn inline(
         detail_body(state, backend, id, Arc::new(initial), query),
     ))
     .debug_name("agent-run-inline")
+    .on_cleanup(move || state.unpin_agent_run_events(&pin_id))
     .style(|s| s.size_full().flex_col().min_height(0.0))
 }
 

@@ -2777,9 +2777,11 @@ mod tests {
             author,
             body: String::new(),
             created_at: at("2026-09-17T10:00:00Z"),
-            run: run.then(|| perch_core::RunRecord {
-                id: format!("run-{id}"),
-                ..perch_core::RunRecord::default()
+            run: run.then(|| {
+                Box::new(perch_core::RunRecord {
+                    id: format!("run-{id}"),
+                    ..perch_core::RunRecord::default()
+                })
             }),
             remote_id: None,
             handle: None,
@@ -3239,10 +3241,10 @@ mod tests {
                 },
                 "Yes, answer-marker shows it matters.",
                 "2026-09-17T11:01:00Z",
-                Some(perch_core::RunRecord {
+                Some(Box::new(perch_core::RunRecord {
                     id: "ask-run".into(),
                     ..Default::default()
-                }),
+                })),
             ))
             .unwrap();
         cache

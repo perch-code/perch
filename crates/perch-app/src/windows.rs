@@ -336,8 +336,9 @@ fn register_environment(
 ) -> Rc<Environment> {
     let scope = Scope::new();
     scope.enter(|| {
-        let model = new_state();
+        let model = new_state(None);
         floem::reactive::Context::provide(model);
+        floem::reactive::Context::provide(Rc::new(model));
         if let Some(host) = &host {
             model.place.set(crate::remote::Place::Host {
                 host: host.clone(),
@@ -446,12 +447,28 @@ fn travel_in_focused(back: bool) {
     }
 }
 
-fn new_state() -> AppState {
-    let state = AppState::new();
+fn new_state(shared: Option<&AppState>) -> AppState {
+    let state = AppState::new_shared(shared);
     let mut review = ReviewState::new().with_forges(state);
     review.agent = state.agent;
     state.review.set(Some(review));
     state
+}
+
+/// Every run ID currently open in `review.agent_output` across all windows
+/// sharing `state`'s environment-wide `agent_run_events` store.
+pub(crate) fn open_agent_outputs(state: AppState) -> Vec<String> {
+    let target = state.agent_run_events.id();
+    app()
+        .map(|app| {
+            app.windows
+                .borrow()
+                .iter()
+                .filter(|w| w.state.agent_run_events.id() == target)
+                .filter_map(|w| w.review.agent_output.try_get_untracked().flatten())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn deliver(app: &Environment, window: WindowId, mut event: Event) {
@@ -468,10 +485,10 @@ fn deliver(app: &Environment, window: WindowId, mut event: Event) {
                     .as_ref()
                     .and_then(|last| last.config.clone());
             }
-            app.engine_settings.replace(Some(file.clone()));
+            app.engine_settings.replace(Some((**file).clone()));
             let local = crate::client_settings::Local::read_kept();
             app.client_file_broken.set(local.error.is_some());
-            *file = crate::client_settings::merge(file.clone(), &local);
+            **file = crate::client_settings::merge((**file).clone(), &local);
         }
     }
     let local_settings = app.host.is_none() && matches!(event, Event::Settings(_));
@@ -520,12 +537,43 @@ fn deliver_as_is(app: &Environment, window: WindowId, event: Event) {
         }
         return;
     }
+    // Events that mutate only environment-wide shared signals or caches are
+    // applied once on `app.model` instead of cloned and replayed N + 1 times.
+    if is_shared_env_event(&event) {
+        if let Some(review) = app.model.review.get_untracked() {
+            app.model.apply_with_review(event, review);
+        }
+        return;
+    }
     for to in &windows {
         to.state.apply_with_review(event.clone(), to.review);
     }
     if let Some(review) = app.model.review.get_untracked() {
         app.model.apply_with_review(event, review);
     }
+}
+
+/// True when `event` only updates signals/caches shared directly from
+/// `env.model` onto every window (never per-window or per-review state).
+fn is_shared_env_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Picture { .. }
+            | Event::Profile { .. }
+            | Event::GitHubPreview { .. }
+            | Event::CodePreview { .. }
+            | Event::Avatar { .. }
+            | Event::Participants(_)
+            | Event::Repos(_)
+            | Event::TrustedServers(_)
+            | Event::GithubHosts(_)
+            | Event::AgentConfig(_)
+            | Event::WorkApprovals(_)
+            | Event::Usage(_)
+            | Event::HostChecks(_)
+            | Event::Settings(_)
+            | Event::AgentRunEvents { .. }
+    )
 }
 
 /// Tell every window `text`: for what the app did itself, away from the
@@ -574,7 +622,11 @@ fn reconnect_waiting_remotes() {
 fn refresh_client_settings(app: &Environment) {
     let engine = app.engine_settings.borrow().clone();
     match engine {
-        Some(engine) => deliver(app, crate::backend::NO_WINDOW, Event::Settings(engine)),
+        Some(engine) => deliver(
+            app,
+            crate::backend::NO_WINDOW,
+            Event::Settings(Box::new(engine)),
+        ),
         None => {
             let Some(path) = perch_core::config::config_path() else {
                 return;
@@ -582,7 +634,11 @@ fn refresh_client_settings(app: &Environment) {
             let local = crate::client_settings::Local::read_kept();
             app.client_file_broken.set(local.error.is_some());
             let file = crate::client_settings::alone(path, &local);
-            deliver_as_is(app, crate::backend::NO_WINDOW, Event::Settings(file));
+            deliver_as_is(
+                app,
+                crate::backend::NO_WINDOW,
+                Event::Settings(Box::new(file)),
+            );
         }
     }
 }
@@ -691,15 +747,9 @@ pub(crate) fn reopen_item(state: AppState, review: ReviewState, backend: &Backen
 /// `settings` is the window it was opened from, whose layout it takes.
 fn window(env: &Environment, settings: Option<AppState>) -> (AppState, ReviewState, Rc<Backend>) {
     let app = app().expect("window registry");
-    let mut state = new_state();
-    // Send Feedback's draft and the problems it reports are the app's,
-    // not a window's.
-    state.place = env.model.place;
-    state.feedback = env.model.feedback;
-    state.recent_problems = env.model.recent_problems;
-    state.seen_lsp_warnings = env.model.seen_lsp_warnings;
-    state.muted_lsp_warnings = env.model.muted_lsp_warnings;
-    state.summary_items = env.model.summary_items;
+    // Share environment-wide signals before creating `ReviewState` so
+    // `review.agent` and `review.forge_routing` capture the shared signals.
+    let state = new_state(Some(&env.model));
     state.seed_from(&env.model, settings.as_ref().unwrap_or(&env.model));
     let review = state.review.get_untracked().unwrap();
     if app.open_box_on_open.replace(false) {
@@ -758,6 +808,7 @@ fn view(
             let env = environment(host);
             let (state, review, backend) = window(&env, if initial { from } else { None });
             floem::reactive::Context::provide(state);
+            floem::reactive::Context::provide(Rc::new(state));
             floem::reactive::Context::provide(env.pictures.clone());
             floem::reactive::Context::provide(env.profiles.clone());
             floem::reactive::Context::provide(env.link_previews.clone());
@@ -879,6 +930,11 @@ fn view(
             if let Some(window) = raise_id.window_id() {
                 crate::ui::menu::window_closed(window);
                 crate::review::apply_suggestion::window_closed(window);
+                crate::review::markdown_toolbar::window_closed(window);
+                crate::review::conversation_find::window_closed(window);
+                crate::review::diagram::window_closed(window);
+                crate::ui::profile_card::window_closed(window);
+                crate::ui::link_preview::window_closed(window);
             }
             if close_requested.get() {
                 save_windows();
@@ -916,6 +972,7 @@ fn detach(raise: floem::ViewId) {
     let window = windows.remove(index);
     drop(windows);
     window.state.settings.window_closed();
+    crate::review::conversation::window_closed(window.review.item.id());
     window.backend.close_window();
     let env = window.environment;
     if env.host.is_some() && environment_windows(&env).is_empty() {
@@ -2170,7 +2227,127 @@ mod tests {
             detected_cli_hosts: Vec::new(),
             client_overlay_only: false,
         };
-        deliver_as_is(&env, crate::backend::NO_WINDOW, Event::Settings(file));
+        deliver_as_is(
+            &env,
+            crate::backend::NO_WINDOW,
+            Event::Settings(Box::new(file)),
+        );
         assert_eq!(crate::theme::code_font_size(), 18.0);
+    }
+
+    #[test]
+    fn shared_env_events_reach_window_review_and_protect_open_transcripts() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                APP.set(None);
+            }
+        }
+        let _reset = Reset;
+
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let root = TestRoot::new();
+        let (_, events) = std::sync::mpsc::channel();
+        let env = register_environment(&app, None, Backend::detached(), events);
+        let frame = Rect::from_origin_size(Point::ZERO, DEFAULT_SIZE);
+        let _harness = HeadlessHarness::new(root, view(Some(env.model), frame, false, None));
+
+        let win = app.windows.borrow()[0].clone();
+
+        // 1. AgentConfig delivered once to env.model must also update window's review.agent.
+        let cfg = perch_core::AgentConfig {
+            binary: "custom-agent-bin".into(),
+            ..Default::default()
+        };
+        deliver_as_is(
+            &env,
+            crate::backend::NO_WINDOW,
+            Event::AgentConfig(Box::new(cfg)),
+        );
+        assert_eq!(win.state.agent.get_untracked().binary, "custom-agent-bin");
+        assert_eq!(win.review.agent.get_untracked().binary, "custom-agent-bin");
+
+        // 2. GithubHosts delivered once must update window's review.forge_routing.
+        deliver_as_is(
+            &env,
+            crate::backend::NO_WINDOW,
+            Event::GithubHosts(vec!["git.corp.example".into()]),
+        );
+        let hosts = win.state.configured_forge_hosts();
+        assert_eq!(
+            hosts.kind_on("git.corp.example"),
+            Some(perch_core::ForgeKind::GitHub)
+        );
+        assert_eq!(
+            win.review
+                .forge_routing
+                .expect("review forge_routing")
+                .hosts()
+                .kind_on("git.corp.example"),
+            Some(perch_core::ForgeKind::GitHub),
+            "window review must share env github_hosts"
+        );
+
+        // 3. ItemRuns must populate window's agent_runs (not only env.model).
+        let completed = |id: &str| perch_core::RunRecord {
+            id: id.into(),
+            status: perch_core::RunStatus::Completed,
+            ..Default::default()
+        };
+        let item_run = perch_core::RunSummary::from(&completed("item-run-1"));
+        deliver_as_is(
+            &env,
+            crate::backend::NO_WINDOW,
+            Event::ItemRuns {
+                item_id: "item-1".into(),
+                runs: vec![item_run],
+                has_more: false,
+            },
+        );
+        assert!(
+            win.state.agent_run("item-run-1").is_some(),
+            "window agent_runs must receive ItemRuns"
+        );
+
+        // 4. A completed transcript open in a window must not be evicted when
+        //    env.model receives other runs' detail/events.
+        deliver_as_is(
+            &env,
+            crate::backend::NO_WINDOW,
+            Event::AgentRunDetail {
+                run: Box::new(completed("open-in-win")),
+                events: Vec::new(),
+                has_more: false,
+            },
+        );
+        win.review.agent_output.set(Some("open-in-win".into()));
+        for i in 0..6 {
+            deliver_as_is(
+                &env,
+                crate::backend::NO_WINDOW,
+                Event::AgentRunDetail {
+                    run: Box::new(completed(&format!("other-{i}"))),
+                    events: Vec::new(),
+                    has_more: false,
+                },
+            );
+            deliver_as_is(
+                &env,
+                crate::backend::NO_WINDOW,
+                Event::AgentRunEvents {
+                    run_id: format!("other-{i}"),
+                    events: Vec::new(),
+                    has_more: false,
+                },
+            );
+        }
+        assert!(
+            win.state
+                .agent_run_events
+                .with_untracked(|all| all.contains_key("open-in-win")),
+            "transcript open in another window must never be evicted"
+        );
     }
 }

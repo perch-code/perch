@@ -43,23 +43,31 @@ pub fn notification_list(
     let agents = nav_row::AgentActivity::new(state);
     let show = move || state.item_filters.with(|f| f.inbox.view);
     // The virtual stack reads its rows again at every step of a scroll, so
-    // they are filtered once here, not there.
+    // they are filtered once here, not there. Pinned and unpinned share the
+    // same `Arc<Vec<PlacedRow>>` via range slices without cloning the whole inbox.
     let rows = Memo::new(move |_| Arc::new(placed_rows(state, show())));
     let pinned = Memo::new(move |_| {
-        rows.with(|rows| {
-            rows.iter()
-                .take_while(|(row, away, _)| !*away && row.pinned_at().is_some())
-                .cloned()
-                .collect::<Vec<_>>()
-        })
+        let rows = rows.get();
+        let split = rows
+            .iter()
+            .take_while(|(row, away, _)| !*away && row.pinned_at().is_some())
+            .count();
+        RowSlice {
+            rows,
+            range: 0..split,
+        }
     });
     let unpinned = Memo::new(move |_| {
-        Rows(Arc::new(rows.with(|rows| {
-            rows.iter()
-                .skip_while(|(row, away, _)| !*away && row.pinned_at().is_some())
-                .cloned()
-                .collect()
-        })))
+        let rows = rows.get();
+        let split = rows
+            .iter()
+            .take_while(|(row, away, _)| !*away && row.pinned_at().is_some())
+            .count();
+        let len = rows.len();
+        RowSlice {
+            rows,
+            range: split..len,
+        }
     });
     let pinned_backend = backend.clone();
     let pinned_open = on_open.clone();
@@ -109,7 +117,7 @@ pub fn notification_list(
         )
         .style(|s| s.flex_col().width_full().gap(1.0)),
         nav_row::pin_divider(move || {
-            !pinned.with(Vec::is_empty) && !unpinned.with(|r| r.0.is_empty())
+            !pinned.with(RowSlice::is_empty) && !unpinned.with(RowSlice::is_empty)
         }),
         virtual_stack(
             move || unpinned.get(),
@@ -272,17 +280,69 @@ fn placed_rows(state: AppState, show: InboxView) -> Vec<PlacedRow> {
         .collect()
 }
 
-/// The rows as the virtual stack reads them, a slice at a time.
-#[derive(Clone, PartialEq)]
-struct Rows(Arc<Vec<PlacedRow>>);
+/// A slice of placed rows sharing one `Arc<Vec<PlacedRow>>` across both the
+/// pinned list and the virtualized unpinned list.
+#[derive(Clone)]
+struct RowSlice {
+    rows: Arc<Vec<PlacedRow>>,
+    range: Range<usize>,
+}
 
-impl VirtualVector<PlacedRow> for Rows {
+impl RowSlice {
+    fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+}
+
+impl PartialEq for RowSlice {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.rows, &other.rows) && self.range == other.range)
+            || self.rows[self.range.clone()] == other.rows[other.range.clone()]
+    }
+}
+
+impl IntoIterator for RowSlice {
+    type Item = PlacedRow;
+    type IntoIter = RowSliceIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        RowSliceIter {
+            rows: self.rows,
+            range: self.range,
+        }
+    }
+}
+
+struct RowSliceIter {
+    rows: Arc<Vec<PlacedRow>>,
+    range: Range<usize>,
+}
+
+impl Iterator for RowSliceIter {
+    type Item = PlacedRow;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let idx = self.range.next()?;
+        Some(self.rows[idx].clone())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.range.size_hint()
+    }
+}
+
+impl ExactSizeIterator for RowSliceIter {}
+
+impl VirtualVector<PlacedRow> for RowSlice {
     fn total_len(&self) -> usize {
-        self.0.len()
+        self.range.len()
     }
 
     fn slice(&self, range: Range<usize>) -> impl Iterator<Item = PlacedRow> {
-        self.0[range].iter().cloned()
+        let rows = Arc::clone(&self.rows);
+        let start = self.range.start + range.start;
+        let end = self.range.start + range.end;
+        (start..end).map(move |i| rows[i].clone())
     }
 }
 

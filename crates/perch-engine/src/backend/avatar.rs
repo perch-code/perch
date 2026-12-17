@@ -18,24 +18,27 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use image::{imageops, ImageFormat};
+
+const CUT_CACHE_LIMIT: usize = 512;
+const DISK_CUT_CACHE_LIMIT: usize = 1024;
 
 /// Faces already cut, by a hash of what GitHub sent and the shape. The
 /// rows send every face again from disk each time they change, and the
 /// cut, a decode and an encode, is most of what that costs: some
 /// milliseconds a face in a debug build.
-static CUT: LazyLock<Mutex<HashMap<u64, Vec<u8>>>> = LazyLock::new(Default::default);
+static CUT: LazyLock<Mutex<HashMap<u64, Arc<[u8]>>>> = LazyLock::new(Default::default);
 
-type DiskCutCache = HashMap<(PathBuf, bool), Vec<u8>>;
+type DiskCutCache = HashMap<(PathBuf, bool), Arc<[u8]>>;
 
 /// Faces already read from disk and cut, keyed by `(disk_path, is_app_avatar)`,
 /// so repeated item broadcasts avoid re-reading avatar files from disk or
 /// contending on the SQLite cache mutex.
 static DISK_CUT: LazyLock<Mutex<DiskCutCache>> = LazyLock::new(Default::default);
 
-pub(crate) fn load_drawn_in(dir: &Path, key: &str, is_app_avatar: bool) -> Option<Vec<u8>> {
+pub(crate) fn load_drawn_in(dir: &Path, key: &str, is_app_avatar: bool) -> Option<Arc<[u8]>> {
     let path = perch_cache::avatar_path_in(dir, key);
     let cache_key = (path.clone(), is_app_avatar);
     if let Some(hit) = DISK_CUT
@@ -46,23 +49,25 @@ pub(crate) fn load_drawn_in(dir: &Path, key: &str, is_app_avatar: bool) -> Optio
         return Some(hit);
     }
     let raw = std::fs::read(&path).ok()?;
-    let cut = drawn(raw, is_app_avatar);
+    // Disk-backed avatars already live in DISK_CUT, so skip duplicating them
+    // into CUT as well.
+    let cut = cut_or_raw(raw, is_app_avatar);
     if let Ok(mut memo) = DISK_CUT.lock() {
-        if memo.len() >= 1024 {
+        if memo.len() >= DISK_CUT_CACHE_LIMIT {
             memo.clear();
         }
-        memo.insert(cache_key, cut.clone());
+        memo.insert(cache_key, Arc::clone(&cut));
     }
     Some(cut)
 }
 
-pub(crate) fn remember_drawn_in(dir: &Path, key: &str, is_app_avatar: bool, cut: &[u8]) {
+pub(crate) fn remember_drawn_in(dir: &Path, key: &str, is_app_avatar: bool, cut: Arc<[u8]>) {
     let path = perch_cache::avatar_path_in(dir, key);
     if let Ok(mut memo) = DISK_CUT.lock() {
-        if memo.len() >= 1024 {
+        if memo.len() >= DISK_CUT_CACHE_LIMIT {
             memo.clear();
         }
-        memo.insert((path, is_app_avatar), cut.to_vec());
+        memo.insert((path, is_app_avatar), cut);
     }
 }
 
@@ -74,10 +79,24 @@ pub const APP_AVATAR_CORNER: f64 = 0.25;
 /// for, and more than the largest face drawn (24 pt) needs at 2x.
 const SIDE: u32 = 64;
 
+fn cut_or_raw(bytes: Vec<u8>, is_app_avatar: bool) -> Arc<[u8]> {
+    match cut(
+        &bytes,
+        if is_app_avatar {
+            APP_AVATAR_CORNER as f32
+        } else {
+            0.5
+        },
+    ) {
+        Some(cut) => Arc::from(cut),
+        None => Arc::from(bytes),
+    }
+}
+
 /// The face as the window draws it, from what the forge sent: its `cut`,
 /// round or, when `is_app_avatar` is true, a rounded square; or the bytes
 /// as they came when they are not a picture.
-pub(crate) fn drawn(bytes: Vec<u8>, is_app_avatar: bool) -> Vec<u8> {
+pub(crate) fn drawn(bytes: Vec<u8>, is_app_avatar: bool) -> Arc<[u8]> {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     is_app_avatar.hash(&mut hasher);
@@ -94,12 +113,16 @@ pub(crate) fn drawn(bytes: Vec<u8>, is_app_avatar: bool) -> Vec<u8> {
         },
     ) {
         Some(cut) => {
+            let cut: Arc<[u8]> = Arc::from(cut);
             if let Ok(mut memo) = CUT.lock() {
-                memo.insert(key, cut.clone());
+                if memo.len() >= CUT_CACHE_LIMIT {
+                    memo.clear();
+                }
+                memo.insert(key, Arc::clone(&cut));
             }
             cut
         }
-        None => bytes,
+        None => Arc::from(bytes),
     }
 }
 
@@ -227,6 +250,6 @@ pub(crate) mod tests {
     #[test]
     fn what_is_not_a_picture_goes_through_as_it_came() {
         let bytes = b"<html>not found</html>".to_vec();
-        assert_eq!(drawn(bytes.clone(), false), bytes);
+        assert_eq!(drawn(bytes.clone(), false).as_ref(), bytes.as_slice());
     }
 }

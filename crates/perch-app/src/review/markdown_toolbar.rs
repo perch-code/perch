@@ -462,6 +462,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Drop the active writing toolbar if it lived in `window`.
+pub(crate) fn window_closed(window: floem::window::WindowId) {
+    let _ = WRITING.try_with(|writing| {
+        let mut writing = writing.borrow_mut();
+        if writing
+            .as_ref()
+            .is_some_and(|(id, _)| !id.is_valid() || id.window_id() == Some(window))
+        {
+            *writing = None;
+        }
+    });
+}
+
 /// What the box being written in with the keyboard in a window can do,
 /// for the menu bar's Format menu to offer.
 #[cfg(any(target_os = "macos", test))]
@@ -660,7 +673,15 @@ impl Tabs {
                     });
                     floem::event::EventPropagation::Continue
                 },
-            );
+            )
+            .on_cleanup(move || {
+                let _ = WRITING.try_with(|writing| {
+                    let mut writing = writing.borrow_mut();
+                    if writing.as_ref().is_some_and(|(id, _)| *id == write_id) {
+                        *writing = None;
+                    }
+                });
+            });
         let editor = self.editor.clone();
         let original = self.original.clone();
         Stack::vertical((

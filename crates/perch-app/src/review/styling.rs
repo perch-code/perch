@@ -280,10 +280,10 @@ impl PerchStyling {
             spans
                 .iter()
                 .filter_map(|span| {
-                    let (start, end) = piece.clip(span.start, span.end)?;
+                    let (start, end) = piece.clip(span.start_usize(), span.end_usize())?;
                     Some(perch_syntax::Span {
-                        start,
-                        end,
+                        start: start as u32,
+                        end: end as u32,
                         ..*span
                     })
                 })
@@ -383,7 +383,7 @@ impl Styling for PerchStyling {
                 },
             };
             for span in spans {
-                let Some((start, end)) = piece.clip(span.start, span.end) else {
+                let Some((start, end)) = piece.clip(span.start_usize(), span.end_usize()) else {
                     continue;
                 };
                 if start < end {
@@ -391,7 +391,7 @@ impl Styling for PerchStyling {
                         start..end,
                         default
                             .clone()
-                            .color(theme::syntax_color_for(palette, span.capture)),
+                            .color(theme::syntax_color_for(palette, span.capture_usize())),
                     );
                 }
             }
@@ -532,13 +532,13 @@ mod tests {
         assert!(!styling.spans_for(0).is_empty());
         for span in styling.spans_for(0) {
             assert!(
-                span.start < span.end && span.end <= row0_len,
+                span.start < span.end && span.end_usize() <= row0_len,
                 "row 0 span {span:?} exceeds row len {row0_len}"
             );
         }
         for span in styling.spans_for(1) {
             assert!(
-                span.start < span.end && span.end <= row1_len,
+                span.start < span.end && span.end_usize() <= row1_len,
                 "row 1 span {span:?} exceeds row len {row1_len}"
             );
         }

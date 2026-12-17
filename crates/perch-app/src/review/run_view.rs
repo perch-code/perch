@@ -569,11 +569,18 @@ pub fn running_mark_any(state: ReviewState, thread_ids: Vec<String>) -> impl Int
 /// What the run is doing and for how long, the tokens it has used under
 /// the pointer, and Stop, or Cancel while it waits for its turn. The
 /// labels follow the run, so the line is built once for it.
-pub fn run_header(app: AppState, backend: Rc<Backend>, live: Memo<RunRecord>) -> impl IntoView {
+pub fn run_header(
+    app: AppState,
+    backend: Rc<Backend>,
+    live: crate::review::threads::LiveRun,
+) -> impl IntoView {
     let hovered = RwSignal::new(false);
-    let doing = Memo::new(move |_| live.with(doing_now));
-    let status = Memo::new(move |_| live.with(|run| run.status));
-    let usage = Memo::new(move |_| live.with(usage_label));
+    let doing_live = live.clone();
+    let doing = Memo::new(move |_| doing_live.with(doing_now));
+    let status_live = live.clone();
+    let status = Memo::new(move |_| status_live.with(|run| run.status));
+    let usage_live = live.clone();
+    let usage = Memo::new(move |_| usage_live.with(usage_label));
     let run_id = live.with_untracked(|run| run.id.clone());
     let stop = cards::tip_with(
         icon_button(
@@ -1472,7 +1479,9 @@ mod tests {
             )],
             ..RunRecord::default()
         });
-        let live = Memo::new(move |_| run.get());
+        let live = crate::review::threads::LiveRun::Streaming(Memo::new(move |_| {
+            std::sync::Arc::new(run.get())
+        }));
         let view = Container::new(run_header(app, Rc::new(Backend::detached()), live))
             .debug_name("page")
             .style(|s| s.width(300.0).height_full());
@@ -1589,7 +1598,9 @@ mod tests {
                 steps: steps.clone(),
                 ..RunRecord::default()
             });
-            let live = Memo::new(move |_| run.get());
+            let live = crate::review::threads::LiveRun::Streaming(Memo::new(move |_| {
+                std::sync::Arc::new(run.get())
+            }));
             let view = Container::new(
                 Stack::vertical((
                     run_header(app, Rc::new(Backend::detached()), live),

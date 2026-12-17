@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, SignalGet, SignalTrack, SignalWith};
@@ -489,38 +489,56 @@ fn trim_word(word: &str) -> (usize, &str) {
 /// someone wrote.
 #[derive(Debug, Default)]
 pub struct PathIndex {
-    files: HashSet<String>,
-    by_name: HashMap<String, Vec<String>>,
-    changed: HashSet<String>,
+    /// Sorted unique relative paths of every file in the listing and changed set.
+    paths: Vec<Box<str>>,
+    /// Indices into `paths`, grouped by filename (last path segment).
+    by_name: HashMap<Box<str>, Vec<u32>>,
+    /// Indices into `paths` that are changed files.
+    changed: HashSet<u32>,
     /// The worktree's own path and a slash, for a path written in full.
-    root: Option<String>,
+    root: Option<Box<str>>,
 }
 
 impl PathIndex {
     /// The files of the listing and the changed files, which hold a
     /// deleted one the listing does not.
     pub fn new(tree: &[TreeEntry], changed: &[ChangedFile], root: Option<&Path>) -> Self {
-        let mut index = PathIndex {
-            root: root.map(|r| format!("{}/", r.to_string_lossy().trim_end_matches('/'))),
-            ..PathIndex::default()
-        };
-        let paths = tree
-            .iter()
-            .filter(|e| !e.is_dir)
-            .map(|e| e.path.as_str())
-            .chain(changed.iter().map(|f| f.path.as_str()));
-        for path in paths {
-            if index.files.insert(path.to_string()) {
-                let name = path.rsplit('/').next().unwrap_or(path);
-                index
-                    .by_name
-                    .entry(name.to_string())
-                    .or_default()
-                    .push(path.to_string());
+        let mut raw: Vec<&str> = Vec::with_capacity(tree.len() + changed.len());
+        raw.extend(tree.iter().filter(|e| !e.is_dir).map(|e| e.path.as_str()));
+        raw.extend(changed.iter().map(|f| f.path.as_str()));
+        raw.sort_unstable();
+        raw.dedup();
+
+        let paths: Vec<Box<str>> = raw.into_iter().map(Box::<str>::from).collect();
+        let mut by_name: HashMap<Box<str>, Vec<u32>> = HashMap::with_capacity(paths.len());
+        for (idx, path) in paths.iter().enumerate() {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            if let Some(list) = by_name.get_mut(name) {
+                list.push(idx as u32);
+            } else {
+                by_name.insert(Box::from(name), vec![idx as u32]);
             }
         }
-        index.changed = changed.iter().map(|f| f.path.clone()).collect();
-        index
+        let mut changed_set = HashSet::with_capacity(changed.len());
+        for file in changed {
+            if let Ok(idx) = paths.binary_search_by(|p| p.as_ref().cmp(file.path.as_str())) {
+                changed_set.insert(idx as u32);
+            }
+        }
+        PathIndex {
+            paths,
+            by_name,
+            changed: changed_set,
+            root: root.map(|r| {
+                format!("{}/", r.to_string_lossy().trim_end_matches('/')).into_boxed_str()
+            }),
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.paths
+            .binary_search_by(|p| p.as_ref().cmp(path))
+            .is_ok()
     }
 
     /// The file `written` names, relative to the worktree: the one at that
@@ -531,7 +549,7 @@ impl PathIndex {
     pub fn resolve(&self, written: &str) -> Option<String> {
         let mut path = written;
         if let Some(root) = &self.root {
-            if let Some(inside) = path.strip_prefix(root.as_str()) {
+            if let Some(inside) = path.strip_prefix(root.as_ref()) {
                 path = inside;
             }
         }
@@ -541,13 +559,13 @@ impl PathIndex {
         while let Some(rest) = path.strip_prefix("./") {
             path = rest;
         }
-        if self.files.contains(path) {
+        if self.contains(path) {
             return Some(path.to_string());
         }
         // git's own prefixes, as a diff's header writes them.
         for prefix in ["a/", "b/"] {
             if let Some(rest) = path.strip_prefix(prefix) {
-                if self.files.contains(rest) {
+                if self.contains(rest) {
                     return Some(rest.to_string());
                 }
             }
@@ -556,25 +574,28 @@ impl PathIndex {
             return None;
         }
         let name = path.rsplit('/').next()?;
-        let ends: Vec<&String> = self
+        let ends: Vec<u32> = self
             .by_name
             .get(name)?
             .iter()
-            .filter(|f| {
+            .copied()
+            .filter(|&idx| {
+                let f = &self.paths[idx as usize];
                 f.len() > path.len()
                     && f.ends_with(path)
                     && f.as_bytes()[f.len() - path.len() - 1] == b'/'
             })
             .collect();
         match ends.as_slice() {
-            [one] => Some(one.to_string()),
+            [one] => Some(self.paths[*one as usize].to_string()),
             several => {
-                let changed: Vec<&&String> = several
+                let changed: Vec<u32> = several
                     .iter()
-                    .filter(|f| self.changed.contains(f.as_str()))
+                    .copied()
+                    .filter(|idx| self.changed.contains(idx))
                     .collect();
                 match changed.as_slice() {
-                    [one] => Some(one.to_string()),
+                    [one] => Some(self.paths[*one as usize].to_string()),
                     _ => None,
                 }
             }
@@ -583,12 +604,17 @@ impl PathIndex {
 }
 
 thread_local! {
-    /// The index of the listing last looked in, with what it was built
-    /// from. The listing's `Arc`s are held, so a new listing is never
-    /// taken for the old one at the same address.
+    /// The index of the listing last looked in, with weak references to
+    /// what it was built from so replaced or closed trees are never pinned.
     #[allow(clippy::type_complexity)]
-    static INDEX: RefCell<Option<(Arc<Vec<TreeEntry>>, Arc<Vec<ChangedFile>>, Option<PathBuf>, Rc<PathIndex>)>> =
-        const { RefCell::new(None) };
+    static INDEX: RefCell<
+        Option<(
+            Weak<Vec<TreeEntry>>,
+            Weak<Vec<ChangedFile>>,
+            Option<PathBuf>,
+            Rc<PathIndex>,
+        )>,
+    > = const { RefCell::new(None) };
 }
 
 /// The index of a review's files, built once per listing.
@@ -599,12 +625,20 @@ fn index_of(state: ReviewState) -> Rc<PathIndex> {
     INDEX.with(|cell| {
         let mut cell = cell.borrow_mut();
         if let Some((t, c, r, index)) = cell.as_ref() {
-            if Arc::ptr_eq(t, &tree) && Arc::ptr_eq(c, &changed) && *r == root {
+            if t.upgrade().is_some_and(|t| Arc::ptr_eq(&t, &tree))
+                && c.upgrade().is_some_and(|c| Arc::ptr_eq(&c, &changed))
+                && *r == root
+            {
                 return index.clone();
             }
         }
         let index = Rc::new(PathIndex::new(&tree, &changed, root.as_deref()));
-        *cell = Some((tree, changed, root, index.clone()));
+        *cell = Some((
+            Arc::downgrade(&tree),
+            Arc::downgrade(&changed),
+            root,
+            index.clone(),
+        ));
         index
     })
 }
@@ -654,9 +688,9 @@ impl Named {
 /// The review a piece of markdown is drawn in, where what it names is
 /// looked up and opened. Only for an item with a checkout: without one
 /// there is no Files to open.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Refs {
-    state: ReviewState,
+    state: Rc<ReviewState>,
 }
 
 /// A file a link opens, relative to the worktree, and the line, optional end
@@ -672,12 +706,14 @@ pub struct FileLink {
 impl Refs {
     pub fn of(state: ReviewState) -> Option<Refs> {
         let has_files = floem::reactive::Effect::untrack(|| state.files_root().is_some());
-        has_files.then_some(Refs { state })
+        has_files.then(|| Refs {
+            state: Rc::new(state),
+        })
     }
 
     /// The file a written place names, when the worktree has it.
     pub fn file(&self, place: &WrittenPlace) -> Option<FileLink> {
-        let path = index_of(self.state).resolve(&place.path)?;
+        let path = index_of(*self.state).resolve(&place.path)?;
         Some(FileLink {
             path,
             line: place.line,
@@ -712,14 +748,14 @@ impl Refs {
             (None, _) => link.path.clone(),
         };
         let preview = Some(Preview::File {
-            state: Rc::new(self.state),
+            state: self.state.clone(),
             path: link.path.clone(),
             outside: None,
             line: link.line,
             end_line: link.end_line,
             base: false,
         });
-        let refs = *self;
+        let refs = self.clone();
         Target::Local {
             tip,
             open: Rc::new(move || refs.go(&link)),
@@ -733,18 +769,19 @@ impl Refs {
     pub fn commit_target(&self, url: &str) -> Option<Target> {
         let repo = Effect::untrack(|| self.state.subject_repo())?;
         let sha = commit_in(url, &repo, self.state.forge_routing)?;
-        let state = self.state;
-        let tip = state
+        let tip = self
+            .state
             .commit_subject(&sha)
             .unwrap_or_else(|| url.to_string());
         let url = url.to_string();
         let link = Some(url.clone());
         let preview = Some(Preview::Commit {
-            state: Rc::new(state),
+            state: self.state.clone(),
             repo,
             sha: sha.clone(),
             url: Some(url.clone()),
         });
+        let state = self.state.clone();
         Some(Target::Local {
             tip,
             open: Rc::new(move || {
@@ -779,7 +816,7 @@ impl Refs {
             [one] => (
                 format!("{}:{}", one.path, one.line),
                 Some(Preview::File {
-                    state: Rc::new(self.state),
+                    state: self.state.clone(),
                     path: one.path.clone(),
                     outside: one.outside.clone(),
                     line: Some(one.line),
@@ -790,13 +827,13 @@ impl Refs {
             several => (
                 format!("{} definitions", several.len()),
                 Some(Preview::Definitions {
-                    state: Rc::new(self.state),
+                    state: self.state.clone(),
                     name: name.clone(),
                     locations: locations.clone(),
                 }),
             ),
         };
-        let state = self.state;
+        let state = self.state.clone();
         Target::Local {
             tip,
             open: Rc::new(move || state.go_to_definitions(&name, &locations)),
@@ -832,7 +869,7 @@ pub struct Plan {
 impl Plan {
     /// Add what a run of code at `offset` names: each file at once, each
     /// name to ask about unless it is a file.
-    pub fn add_mentions(&mut self, refs: Refs, offset: usize, mentions: Vec<Mention>) {
+    pub fn add_mentions(&mut self, refs: &Refs, offset: usize, mentions: Vec<Mention>) {
         for mention in mentions {
             let range = offset + mention.range.start..offset + mention.range.end;
             match mention.place.as_ref().and_then(|p| refs.file(p)) {
@@ -849,7 +886,7 @@ impl Plan {
     /// Every link, those of the names that have found something among
     /// them, in order along the run. A name found whole links whole, its
     /// `()` and all; one found only by its qualifier links as far as that.
-    fn with_answers(&self, refs: Refs, answers: &[Option<Found>]) -> Vec<(Range<usize>, Target)> {
+    fn with_answers(&self, refs: &Refs, answers: &[Option<Found>]) -> Vec<(Range<usize>, Target)> {
         let mut links = self.links.clone();
         for ((offset, name), answer) in self.names.iter().zip(answers) {
             let Some((segments, locations)) = answer else {
@@ -891,16 +928,17 @@ pub fn linked_run(
         .map(|(_, name)| name_ask(name, plan.server))
         .collect();
     let keys: Vec<String> = asks.iter().map(|a| a.key.clone()).collect();
-    let state = refs.state;
+    let state = refs.state.clone();
     Effect::new(move |_| {
         if state.lsp_status.with(|s| s.any_usable()) {
             state.ask_names(&asks);
         }
     });
-    let answers = Memo::new(move |_| refs.answers(&keys));
+    let answer_refs = refs.clone();
+    let answers = Memo::new(move |_| answer_refs.answers(&keys));
     dyn_container(
         move || answers.get(),
-        move |answers| draw(plan.with_answers(refs, &answers)),
+        move |answers| draw(plan.with_answers(&refs, &answers)),
     )
     .into_any()
 }

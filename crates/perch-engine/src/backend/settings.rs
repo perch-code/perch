@@ -290,7 +290,7 @@ impl Held {
             file.knowledge_problems = previous.knowledge_problems.clone();
         }
         *last = Some(file.clone());
-        let _ = ctx.events.send(Event::Settings(file));
+        let _ = ctx.events.send(Event::Settings(Box::new(file)));
     }
 
     /// Put the knowledge sources' problems on the Settings last sent, and
@@ -305,7 +305,7 @@ impl Held {
         };
         if file.knowledge_problems != problems {
             file.knowledge_problems = problems;
-            let _ = ctx.events.send(Event::Settings(file.clone()));
+            let _ = ctx.events.send(Event::Settings(Box::new(file.clone())));
         }
     }
 
@@ -326,7 +326,7 @@ impl Held {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(file) = last {
-            let _ = ctx.events.send(Event::Settings(file));
+            let _ = ctx.events.send(Event::Settings(Box::new(file)));
         }
     }
 }
@@ -593,9 +593,9 @@ async fn take_up_locked(ctx: &Ctx, path: &Path) -> Result<LoadedConfig, String> 
     let _ = ctx.events.send(Event::WorkDefaults(running.work.clone()));
     let _ = ctx.events.send(Event::GithubHosts(running.github_hosts()));
     if running.agent != before.agent {
-        let _ = ctx
-            .events
-            .send(Event::AgentConfig(running.agent.redacted_for_wire()));
+        let _ = ctx.events.send(Event::AgentConfig(Box::new(
+            running.agent.redacted_for_wire(),
+        )));
     }
     for warning in held.new_warnings(&warnings) {
         ctx.notice(warning);
@@ -693,7 +693,7 @@ fn discover_again(ctx: &Ctx, mut agent: AgentConfig, hard_scrub: Vec<String>) {
         ctx.set_review_capabilities(capabilities);
         let _ = ctx
             .events
-            .send(Event::AgentConfig(agent.redacted_for_wire()));
+            .send(Event::AgentConfig(Box::new(agent.redacted_for_wire())));
         ctx.look_at_host();
     });
 }

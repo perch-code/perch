@@ -14,6 +14,7 @@
 //! sizes that differ, so Conversation and inline cards cannot drift apart.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
@@ -2547,41 +2548,51 @@ pub(crate) fn resolved_toggle_when(
         ThreadFace::Card => (theme::THREAD_HEADER_BUTTON, theme::TEXT_META),
         ThreadFace::Inline => (theme::COLLAPSED_CARD_MENU, theme::TEXT_META),
     };
-    let folded = std::rc::Rc::new(folded);
-    let folded_icon = folded.clone();
-    Stack::horizontal((
-        crate::ui::widgets::dynamic_sidebar_glyph(
-            move || {
-                if folded_icon() {
-                    SidebarIcon::Unfold
-                } else {
-                    SidebarIcon::Fold
-                }
-            },
-            theme::fg_muted,
-        )
-        .style(|s| s.size(14.0, 14.0).margin_right(4.0)),
-        Label::derived(move || {
-            if folded() {
-                "Show resolved".to_string()
-            } else {
-                "Hide resolved".to_string()
+    let shown = Memo::new(move |_| shown());
+    let toggle = Rc::new(toggle);
+    dyn_container(
+        move || shown.get(),
+        move |visible| {
+            if !visible {
+                return Empty::new().into_any();
             }
-        })
-        .style(move |s| s.font_size(size).color(theme::fg()).selectable(false)),
-    ))
-    .on_event_stop(el::Click, move |_, _| toggle())
-    .debug_name("resolved-toggle")
-    .style(move |s| {
-        clickable(s)
-            .items_center()
-            .height(height)
-            .padding_horiz(6.0)
-            .border_radius(theme::RADIUS)
-            .flex_shrink(0.0_f32)
-            .hover(|s| s.background(theme::badge_bg()))
-            .apply_if(!shown(), |s| s.hide())
-    })
+            let toggle = toggle.clone();
+            Stack::horizontal((
+                crate::ui::widgets::dynamic_sidebar_glyph(
+                    move || {
+                        if folded() {
+                            SidebarIcon::Unfold
+                        } else {
+                            SidebarIcon::Fold
+                        }
+                    },
+                    theme::fg_muted,
+                )
+                .style(|s| s.size(14.0, 14.0).margin_right(4.0)),
+                Label::derived(move || {
+                    if folded() {
+                        "Show resolved".to_string()
+                    } else {
+                        "Hide resolved".to_string()
+                    }
+                })
+                .style(move |s| s.font_size(size).color(theme::fg()).selectable(false)),
+            ))
+            .on_event_stop(el::Click, move |_, _| toggle())
+            .debug_name("resolved-toggle")
+            .style(move |s| {
+                clickable(s)
+                    .items_center()
+                    .height(height)
+                    .padding_horiz(6.0)
+                    .border_radius(theme::RADIUS)
+                    .flex_shrink(0.0_f32)
+                    .hover(|s| s.background(theme::badge_bg()))
+            })
+            .into_any()
+        },
+    )
+    .style(move |s| s.flex_shrink(0.0_f32).apply_if(!shown.get(), |s| s.hide()))
 }
 
 /// A resolved thread collapsed to its one row, as github.com folds one:
@@ -2675,14 +2686,14 @@ fn collapsed_row(app: AppState, state: ReviewState, thread: CommentThread) -> im
         app,
         state,
         &author,
-        run.as_ref(),
+        run.as_deref(),
         theme::COLLAPSED_CARD_AVATAR,
     );
     collapsed_card_row(
         state,
         card_id,
         avatar,
-        move || author_name(app, &author, run.as_ref()),
+        move || author_name(app, &author, run.as_deref()),
         line,
         thread.messages.len().saturating_sub(1),
         test_code_pill(state, thread.id.clone()).into_any(),
@@ -3799,8 +3810,20 @@ fn author_label(state: ReviewState, login: impl Fn() -> Option<String> + 'static
         })
         .unwrap_or(false)
     });
-    byline_label("Author", "author-label")
-        .style(move |s| s.apply_if(!is_author.get(), |s| s.hide()))
+    dyn_container(
+        move || is_author.get(),
+        |show| {
+            if show {
+                byline_label("Author", "author-label").into_any()
+            } else {
+                Empty::new().into_any()
+            }
+        },
+    )
+    .style(move |s| {
+        s.flex_shrink(0.0_f32)
+            .apply_if(!is_author.get(), |s| s.hide())
+    })
 }
 
 /// Perch only, in the byline of a message nobody on GitHub can see, in a
@@ -3817,7 +3840,7 @@ pub(crate) fn perch_only_label() -> impl IntoView {
 pub(crate) fn live_permission(
     app: AppState,
     state: ReviewState,
-    run: Memo<RunRecord>,
+    run: LiveRun,
 ) -> Memo<Option<RunPermission>> {
     Memo::new(move |_| {
         let pick = state.item.with(|item| {
@@ -3841,25 +3864,28 @@ fn after_review_label(state: ReviewState, at: jiff::Timestamp) -> impl IntoView 
             (at > group.ended_at?).then_some(group.number)
         })
     });
-    cards::tip(
-        badge(
-            move || {
-                number
-                    .get()
-                    .map(|n| format!("After Review #{n}"))
-                    .unwrap_or_default()
-            },
-            theme::fg_muted,
-            || floem::peniko::Color::TRANSPARENT,
-            Some(theme::border),
-        )
-        .debug_name("after-review")
-        .style(move |s| {
-            s.margin_left(6.0)
-                .apply_if(number.get().is_none(), |s| s.hide())
-        }),
-        "Said after this review ended; the code shown is what the review read.".to_string(),
+    dyn_container(
+        move || number.get(),
+        |num| match num {
+            Some(n) => cards::tip(
+                badge(
+                    move || format!("After Review #{n}"),
+                    theme::fg_muted,
+                    || floem::peniko::Color::TRANSPARENT,
+                    Some(theme::border),
+                )
+                .debug_name("after-review")
+                .style(|s| s.margin_left(6.0)),
+                "Said after this review ended; the code shown is what the review read.".to_string(),
+            )
+            .into_any(),
+            None => Empty::new().into_any(),
+        },
     )
+    .style(move |s| {
+        s.flex_shrink(0.0_f32)
+            .apply_if(number.get().is_none(), |s| s.hide())
+    })
 }
 
 /// The reader's question to an agent, or an agent's answer, under the
@@ -3882,7 +3908,7 @@ fn local_message_view(
 ) -> floem::AnyView {
     let hovered = RwSignal::new(false);
     let is_agent = matches!(message.author, Author::Agent { .. });
-    let body = message.body.clone();
+    let body: Arc<str> = Arc::from(message.body.as_str());
     let finished = message
         .run
         .as_ref()
@@ -3896,28 +3922,24 @@ fn local_message_view(
         agent_actions(
             app,
             state,
-            thread.clone(),
+            &thread,
             body.clone(),
             editable,
             text.id(),
             hovered,
         )
     } else {
-        match message.run.clone().filter(|_| is_agent) {
-            Some(run) => unsettled_actions(state, run, body.clone(), hovered),
+        match message.run.as_deref().filter(|_| is_agent) {
+            Some(run) => unsettled_actions(state, run.clone(), body.clone(), hovered),
             None => Empty::new().into_any(),
         }
     };
     // A run on the reader's question is the answer on its way: it takes a
     // comment of its own under the question, as the answer will.
-    let (content, pending) = match message.run.clone() {
+    let (content, pending) = match message.run.as_deref() {
         Some(run) if is_agent && finished => (
             Stack::vertical((
-                crate::review::run_view::run_fold(
-                    state,
-                    &run,
-                    without_answer(run.clone(), &body).steps,
-                ),
+                crate::review::run_view::run_fold(state, run, steps_without_answer(run, &body)),
                 text,
                 run_footer(backend.clone(), run),
             ))
@@ -3926,18 +3948,18 @@ fn local_message_view(
             None,
         ),
         Some(run) if is_agent => (
-            Stack::vertical((text, run_block(app, state, backend.clone(), run)))
+            Stack::vertical((text, run_block(app, state, backend.clone(), run.clone())))
                 .style(|s| s.flex_col().width_full().gap(8.0))
                 .into_any(),
             None,
         ),
-        Some(run) => (text, Some(run)),
+        Some(run) => (text, Some(run.clone())),
         None => (text, None),
     };
     let author = message.author.clone();
     // The run that wrote an agent's message, as it goes.
     let agent_run = match (&author, &message.run) {
-        (Author::Agent { .. }, Some(run)) => Some(live_run(state, run.clone())),
+        (Author::Agent { .. }, Some(run)) => Some(live_run(state, (**run).clone())),
         _ => None,
     };
     let mut after = vec![when_label(app, message.created_at, face, "comment-when").into_any()];
@@ -3945,9 +3967,10 @@ fn local_message_view(
         after.push(perch_only_label().into_any());
     }
     after.push(after_review_label(state, message.created_at).into_any());
-    let avatar = author_avatar(app, state, &author, message.run.as_ref(), face.avatar());
+    let avatar = author_avatar(app, state, &author, message.run.as_deref(), face.avatar());
+    let name_run = agent_run.clone();
     let name = name_label(
-        move || match agent_run {
+        move || match &name_run {
             Some(run) => run.with(run_model_name),
             None => author_name(app, &author, None),
         },
@@ -3956,7 +3979,7 @@ fn local_message_view(
     .into_any();
     let (avatar, name) = match agent_run {
         Some(run) => (
-            with_agent_card(avatar, app, state, run).into_any(),
+            with_agent_card(avatar, app, state, run.clone()).into_any(),
             with_agent_card(name, app, state, run).into_any(),
         ),
         None => (avatar, name),
@@ -3997,7 +4020,8 @@ fn pending_answer_view(
     let at = run.started_at.unwrap_or(run.queued_at);
     // The model the CLI reports can land after the run starts.
     let live = live_run(state, run.clone());
-    let model = move || live.with(run_model_name);
+    let model_live = live.clone();
+    let model = move || model_live.with(run_model_name);
     let mut after = vec![when_label(app, at, face, "comment-when").into_any()];
     if private {
         after.push(perch_only_label().into_any());
@@ -4007,11 +4031,11 @@ fn pending_answer_view(
             name_label(model, move |s| name_style(s, face)),
             app,
             state,
-            live,
+            live.clone(),
         )
         .into_any(),
         after,
-        unsettled_actions(state, run.clone(), String::new(), hovered),
+        unsettled_actions(state, run.clone(), Arc::from(""), hovered),
     );
     let frame = comment_frame(
         face,
@@ -4036,13 +4060,13 @@ fn pending_answer_view(
 fn unsettled_actions(
     state: ReviewState,
     run: RunRecord,
-    body: String,
+    body: Arc<str>,
     hovered: RwSignal<bool>,
 ) -> floem::AnyView {
     let live = live_run(state, run);
     let said = Memo::new(move |_| {
         if !body.trim().is_empty() {
-            return Some(body.clone());
+            return Some(body.to_string());
         }
         // Finished, its words are the answer's, which has its own Copy.
         live.with(|run| {
@@ -4088,43 +4112,48 @@ fn unsettled_actions(
 fn agent_actions(
     app: AppState,
     state: ReviewState,
-    thread: CommentThread,
-    body: String,
+    thread: &CommentThread,
+    body: Arc<str>,
     editable: Option<String>,
     scope: floem::ViewId,
     hovered: RwSignal<bool>,
 ) -> floem::AnyView {
+    let takes_draft = thread.anchor.is_some() || thread.remote.is_some();
+    let thread_id: Arc<str> = Arc::from(thread.id.as_str());
+    let anchor: Option<Arc<perch_core::Anchor>> = thread.anchor.clone().map(Arc::new);
     let edit = editable.map(|id| {
-        let (thread_id, anchor, body) = (thread.id.clone(), thread.anchor.clone(), body.clone());
+        let (thread_id, anchor, body) = (thread_id.clone(), anchor.clone(), body.clone());
         let edit: Rc<dyn Fn()> = Rc::new(move || {
             state.open_composer_with(
-                Some(thread_id.clone()),
-                anchor.clone(),
-                body.clone(),
+                Some(thread_id.to_string()),
+                anchor.as_deref().cloned(),
+                body.to_string(),
                 Destination::GitHub,
                 Some(id.clone()),
             );
         });
         cards::edit_action(|| true, edit)
     });
-    let (thread_id, anchor) = (thread.id.clone(), thread.anchor.clone());
-    let whole = body.clone();
-    let quote: Rc<dyn Fn(Option<String>)> = Rc::new(move |selected| {
-        let text = selected.as_deref().unwrap_or(&whole);
-        quote_to_agent(app, state, &thread_id, anchor.clone(), text);
-    });
-    let (thread_id, anchor) = (thread.id.clone(), thread.anchor.clone());
-    let draft = body.clone();
-    let post: Rc<dyn Fn()> = Rc::new(move || {
-        state.open_composer_with(
-            Some(thread_id.clone()),
-            anchor.clone(),
-            draft.clone(),
-            Destination::GitHub,
-            None,
-        );
-    });
-    let copy = cards::copy_action(move || Some(body.clone()));
+    let quote = {
+        let (thread_id, anchor, whole) = (thread_id.clone(), anchor.clone(), body.clone());
+        Rc::new(move |selected: Option<String>| {
+            let text = selected.as_deref().unwrap_or(&whole);
+            quote_to_agent(app, state, &thread_id, anchor.as_deref().cloned(), text);
+        }) as Rc<dyn Fn(Option<String>)>
+    };
+    let post: Rc<dyn Fn()> = {
+        let draft = body.clone();
+        Rc::new(move || {
+            state.open_composer_with(
+                Some(thread_id.to_string()),
+                anchor.as_deref().cloned(),
+                draft.to_string(),
+                Destination::GitHub,
+                None,
+            );
+        })
+    };
+    let copy = cards::copy_action(move || Some(body.to_string()));
     // Absent, not greyed, where the message has nowhere to go: a branch,
     // an issue thread with lines, or a closed pull request under a thread
     // whose draft would need a review. The pull request lands after the
@@ -4132,7 +4161,7 @@ fn agent_actions(
     let more = cards::More {
         quote: Some(cards::Quote::new(scope, || true, quote)),
         post: Some(cards::edit_action(
-            move || state.github_offered_on(&thread),
+            move || state.github_offered_for_draft(takes_draft),
             post,
         )),
         copy: Some(copy),
@@ -4196,12 +4225,13 @@ fn quote_to_agent(
 fn quote_reply_action(
     state: ReviewState,
     thread: &CommentThread,
-    body: String,
+    body: Arc<str>,
     scope: floem::ViewId,
 ) -> cards::Quote {
     // To GitHub, whatever the thread's last message was: an answer to
     // the comment, under the agent's take on it if there is one. Absent
     // where it has nowhere to go, as Post to GitHub is.
+    let takes_draft = thread.anchor.is_some() || thread.remote.is_some();
     let (thread_id, anchor) = (thread.id.clone(), thread.anchor.clone());
     let reply_to: Rc<dyn Fn(Option<String>)> = Rc::new(move |selected| {
         let quote = crate::ask::quote_reply(selected.as_deref().unwrap_or(&body));
@@ -4230,8 +4260,11 @@ fn quote_reply_action(
             None,
         );
     });
-    let for_reply = thread.clone();
-    cards::Quote::new(scope, move || state.github_offered_on(&for_reply), reply_to)
+    cards::Quote::new(
+        scope,
+        move || state.github_offered_for_draft(takes_draft),
+        reply_to,
+    )
 }
 
 /// A comment from GitHub in a thread, under its author's face and
@@ -4250,8 +4283,9 @@ fn github_message_view(
     place: Place,
 ) -> floem::AnyView {
     let hovered = RwSignal::new(false);
-    let text = message_body(state, thread, &message.body, Some((app, backend.clone())));
-    let quote = quote_reply_action(state, thread, message.body.clone(), text.id());
+    let body: Arc<str> = Arc::from(message.body.as_str());
+    let text = message_body(state, thread, &body, Some((app, backend.clone())));
+    let quote = quote_reply_action(state, thread, body.clone(), text.id());
     let target = message
         .remote_id
         .as_ref()
@@ -4270,7 +4304,7 @@ fn github_message_view(
                 .thread_comment_rights(&may)
                 .is_some_and(|(edit, _)| edit)
         },
-        edit_in_row(state, thread, message),
+        edit_in_row(state, thread, message, body),
     );
     let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), target.clone());
     let react = cards::reactable(&target);
@@ -4324,7 +4358,8 @@ fn draft_message_view(
     place: Place,
 ) -> floem::AnyView {
     let hovered = RwSignal::new(false);
-    let edit = edit_in_row(state, thread, message);
+    let body: Arc<str> = Arc::from(message.body.as_str());
+    let edit = edit_in_row(state, thread, message, body.clone());
     let delete_id = message.id.clone();
     let delete: Rc<dyn Fn()> = Rc::new(move || {
         let Some(item_id) = state
@@ -4376,8 +4411,9 @@ fn posted_message_view(
     place: Place,
 ) -> floem::AnyView {
     let hovered = RwSignal::new(false);
-    let text = message_body(state, thread, &message.body, Some((app, backend.clone())));
-    let quote = quote_reply_action(state, thread, message.body.clone(), text.id());
+    let body: Arc<str> = Arc::from(message.body.as_str());
+    let text = message_body(state, thread, &body, Some((app, backend.clone())));
+    let quote = quote_reply_action(state, thread, body.clone(), text.id());
     // A fresh write belongs to the reader; use the forge's permissions once its row arrives.
     let target = message
         .remote_id
@@ -4399,7 +4435,7 @@ fn posted_message_view(
                     .thread_comment_rights(&may)
                     .is_none_or(|(edit, _)| edit)
         },
-        edit_in_row(state, thread, message),
+        edit_in_row(state, thread, message, body),
     );
     let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), target.clone());
     let react = cards::reactable(&target);
@@ -4436,14 +4472,15 @@ fn edit_in_row(
     state: ReviewState,
     thread: &CommentThread,
     message: &CommentMessage,
+    body: Arc<str>,
 ) -> Rc<dyn Fn()> {
     let (thread_id, anchor) = (thread.id.clone(), thread.anchor.clone());
-    let (id, body) = (message.id.clone(), message.body.clone());
+    let id = message.id.clone();
     Rc::new(move || {
         state.open_composer_with(
             Some(thread_id.clone()),
             anchor.clone(),
-            body.clone(),
+            body.to_string(),
             Destination::GitHub,
             Some(id.clone()),
         );
@@ -4460,17 +4497,24 @@ fn message_body(
     body: &str,
     applying: Option<(AppState, Rc<Backend>)>,
 ) -> floem::AnyView {
-    if thread.anchor.is_none()
-        || !crate::review::suggestion::has_suggestion(body, state.forge_kind())
-    {
+    let Some(anchor) = thread.anchor.clone() else {
+        return crate::review::markdown::render_linked(body, state).into_any();
+    };
+    if !crate::review::suggestion::has_suggestion(body, state.forge_kind()) {
         return crate::review::markdown::render_linked(body, state).into_any();
     }
     let foot = applying.and_then(|(app, backend)| {
         crate::review::apply_suggestion::foot(app, state, backend, thread)
     });
-    let thread = thread.clone();
-    let original =
-        Rc::new(move |range| crate::review::suggestion::original_of(state, &thread, range));
+    let outdated = thread.outdated;
+    let hunk: Option<String> = thread
+        .messages
+        .first()
+        .filter(|m| m.from_github())
+        .and_then(|m| m.diff_hunk.clone());
+    let original = Rc::new(move |range| {
+        crate::review::suggestion::original(state, &anchor, range, outdated, hunk.as_deref())
+    });
     crate::review::markdown::render_suggesting(body, state, original, foot).into_any()
 }
 
@@ -4507,10 +4551,12 @@ pub fn run_block(
     // row holding the block is kept through the run, and a step's result
     // comes after the step, with nothing else to build the block again.
     let live = live_run(state, run.clone());
-    let active = Memo::new(move |_| live.with(|run| run.status.is_active()));
+    let active_live = live.clone();
+    let active = Memo::new(move |_| active_live.with(|run| run.status.is_active()));
     // A run from before notes has only the text.
+    let partial_live = live.clone();
     let partial = Memo::new(move |_| {
-        live.with(|run| {
+        partial_live.with(|run| {
             run.final_result.clone().filter(|text| {
                 run.status != RunStatus::Completed
                     && !text.trim().is_empty()
@@ -4534,9 +4580,10 @@ pub fn run_block(
         move || active.get(),
         move |active| {
             if active {
-                let steps = Memo::new(move |_| live.with(|run| run.steps.clone()));
+                let steps_live = live.clone();
+                let steps = Memo::new(move |_| steps_live.with(|run| run.steps.clone()));
                 Stack::vertical((
-                    run_header(app, backend.clone(), live),
+                    run_header(app, backend.clone(), live.clone()),
                     timeline(state, move || steps.get(), || true),
                 ))
                 .style(|s| s.flex_col().width_full().gap(4.0))
@@ -4545,7 +4592,7 @@ pub fn run_block(
                 let run = live.get_untracked();
                 Stack::vertical((
                     run_fold(state, &run, run.steps.clone()),
-                    run_footer(backend.clone(), run),
+                    run_footer(backend.clone(), &run),
                 ))
                 .style(|s| s.flex_col().width_full().gap(6.0))
                 .into_any()
@@ -4560,26 +4607,58 @@ pub fn run_block(
         .style(|s| s.flex_col().width_full())
 }
 
+/// A run handle: terminal runs stay a plain `Arc<RunRecord>` with no reactive
+/// `Memo` allocation, while active runs stream updates through a shared `Memo`.
+#[derive(Clone)]
+pub(crate) enum LiveRun {
+    Fixed(Arc<RunRecord>),
+    Streaming(Memo<Arc<RunRecord>>),
+}
+
+impl LiveRun {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&RunRecord) -> R) -> R {
+        match self {
+            Self::Fixed(run) => f(run),
+            Self::Streaming(memo) => memo.with(|r| f(r)),
+        }
+    }
+
+    pub(crate) fn with_untracked<R>(&self, f: impl FnOnce(&RunRecord) -> R) -> R {
+        match self {
+            Self::Fixed(run) => f(run),
+            Self::Streaming(memo) => memo.with_untracked(|r| f(r)),
+        }
+    }
+
+    pub(crate) fn get_untracked(&self) -> Arc<RunRecord> {
+        match self {
+            Self::Fixed(run) => run.clone(),
+            Self::Streaming(memo) => memo.get_untracked(),
+        }
+    }
+}
+
 /// A run as the thread list has it now, or as it was handed over when
 /// the list no longer has it.
-pub(crate) fn live_run(state: ReviewState, initial: RunRecord) -> Memo<RunRecord> {
-    // Terminal runs do not stream further updates; returning a non-tracking
-    // memo avoids scanning `comment_threads` and cloning finished runs on
-    // every token emitted by unrelated active runs.
+pub(crate) fn live_run(state: ReviewState, initial: RunRecord) -> LiveRun {
+    // Terminal runs do not stream further updates; keep a plain `Arc` instead
+    // of allocating a reactive `Memo` and cloning 816-byte `RunRecord`s.
     if !initial.status.is_active() {
-        return Memo::new(move |_| initial.clone());
+        return LiveRun::Fixed(Arc::new(initial));
     }
-    Memo::new(move |_| {
+    let initial = Arc::new(initial);
+    LiveRun::Streaming(Memo::new(move |_| {
         state
             .comment_threads
             .with(|threads| {
                 threads
                     .iter()
                     .flat_map(|t| &t.messages)
-                    .find_map(|m| m.run.as_ref().filter(|r| r.id == initial.id).cloned())
+                    .find_map(|m| m.run.as_deref().filter(|r| r.id == initial.id).cloned())
             })
+            .map(Arc::new)
             .unwrap_or_else(|| initial.clone())
-    })
+    }))
 }
 
 /// What a Work run is waiting on the reader for, a card each, with the
@@ -4772,7 +4851,7 @@ fn work_changes(state: ReviewState, backend: Rc<Backend>, run: &RunRecord) -> fl
 
 /// The footer under a run: cost and time once it is done, the error and
 /// Retry when it is not. A run still going has its Stop on its header.
-fn run_footer(backend: Rc<Backend>, run: RunRecord) -> floem::AnyView {
+fn run_footer(backend: Rc<Backend>, run: &RunRecord) -> floem::AnyView {
     match run.status {
         RunStatus::Queued | RunStatus::Starting | RunStatus::Running | RunStatus::Stopping => {
             Empty::new().into_any()
@@ -4828,6 +4907,15 @@ fn run_footer(backend: Rc<Backend>, run: RunRecord) -> floem::AnyView {
 /// A finished run's steps less the notes its answer already says: the
 /// closing words, and every word of a run from before notes, whose answer
 /// held all it said.
+fn steps_without_answer(run: &RunRecord, body: &str) -> Vec<perch_core::RunStep> {
+    run.steps
+        .iter()
+        .filter(|step| !(step.note && body.contains(step.summary.as_str())))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
 fn without_answer(mut run: RunRecord, body: &str) -> RunRecord {
     run.steps
         .retain(|step| !(step.note && body.contains(step.summary.as_str())));
@@ -5596,11 +5684,11 @@ mod tests {
         let state = state_with_item();
         let mut thread = github_thread_with_private_messages();
         thread.messages[2].body = String::new();
-        thread.messages[2].run = Some(RunRecord {
+        thread.messages[2].run = Some(Box::new(RunRecord {
             id: "run-1".into(),
             status: RunStatus::Running,
             ..RunRecord::default()
-        });
+        }));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, _commands) = crate::backend::Backend::recording();
         let view = messages_view(
@@ -5641,11 +5729,11 @@ mod tests {
         let state = state_with_item();
         let mut thread = github_thread_with_private_messages();
         thread.messages[2].body = String::new();
-        thread.messages[2].run = Some(RunRecord {
+        thread.messages[2].run = Some(Box::new(RunRecord {
             id: "run-1".into(),
             status: RunStatus::Running,
             ..RunRecord::default()
-        });
+        }));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, _commands) = crate::backend::Backend::recording();
         let view = messages_view(
@@ -5724,7 +5812,7 @@ mod tests {
             status: RunStatus::Queued,
             ..RunRecord::default()
         };
-        thread.messages[2].run = Some(queued.clone());
+        thread.messages[2].run = Some(Box::new(queued.clone()));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, _commands) = crate::backend::Backend::recording();
         let view = messages_view(
@@ -5769,7 +5857,7 @@ mod tests {
             status: RunStatus::Running,
             ..RunRecord::default()
         };
-        thread.messages[2].run = Some(running.clone());
+        thread.messages[2].run = Some(Box::new(running.clone()));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, _commands) = crate::backend::Backend::recording();
         let view = messages_view(
@@ -5821,7 +5909,7 @@ mod tests {
         let state = state_with_item();
         let mut thread = github_thread_with_private_messages();
         thread.messages.truncate(2);
-        thread.messages[1].run = Some(RunRecord {
+        thread.messages[1].run = Some(Box::new(RunRecord {
             id: "run-1".into(),
             status: RunStatus::Running,
             backend: "claude-code".into(),
@@ -5830,7 +5918,7 @@ mod tests {
             mode: perch_core::RunMode::Work,
             approvals: Some(perch_core::Approvals::Auto),
             ..RunRecord::default()
-        });
+        }));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, _commands) = crate::backend::Backend::recording();
         let view = messages_view(
@@ -5884,11 +5972,11 @@ mod tests {
         let state = state_with_pull_request();
         let mut thread = github_thread_with_private_messages();
         thread.messages[2].body = String::new();
-        thread.messages[2].run = Some(RunRecord {
+        thread.messages[2].run = Some(Box::new(RunRecord {
             id: "run-1".into(),
             status: RunStatus::Running,
             ..RunRecord::default()
-        });
+        }));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, mut commands) = crate::backend::Backend::recording();
         let backend = Rc::new(backend);
@@ -8303,14 +8391,14 @@ mod tests {
             backend: "claude-code".into(),
             model: "opus".into(),
         };
-        answer.run = Some(perch_core::RunRecord {
+        answer.run = Some(Box::new(perch_core::RunRecord {
             id: "r1".into(),
             backend: "claude-code".into(),
             model: "opus".into(),
             effort: "high".into(),
             status: perch_core::RunStatus::Completed,
             ..Default::default()
-        });
+        }));
         state.comment_threads.set(Arc::new(vec![answered.clone()]));
         state.open_composer(
             Some(answered.id.clone()),
@@ -8357,7 +8445,7 @@ mod tests {
         let state = state_with_pull_request();
         let mut thread = github_thread_with_private_messages();
         let answer = thread.messages.last_mut().unwrap();
-        answer.run = Some(perch_core::RunRecord {
+        answer.run = Some(Box::new(perch_core::RunRecord {
             id: "r1".into(),
             backend: "claude-code".into(),
             model: "sonnet".into(),
@@ -8366,7 +8454,7 @@ mod tests {
             mode: perch_core::RunMode::Work,
             approvals: Some(perch_core::Approvals::Auto),
             ..Default::default()
-        });
+        }));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, _commands) = crate::backend::Backend::recording();
         let view = message_view(
@@ -10921,13 +11009,13 @@ mod tests {
                 backend: backend.into(),
                 model: model.into(),
             };
-            thread.messages[2].run = Some(RunRecord {
+            thread.messages[2].run = Some(Box::new(RunRecord {
                 id: "run-done".into(),
                 status: RunStatus::Completed,
                 backend: backend.into(),
                 model: model.into(),
                 ..RunRecord::default()
-            });
+            }));
             state.comment_threads.set(Arc::new(vec![thread.clone()]));
             let (cmd_backend, _) = crate::backend::Backend::recording();
             let view = messages_view(
@@ -10952,13 +11040,13 @@ mod tests {
             let state = state_with_item();
             let mut pending_thread = github_thread_with_private_messages();
             pending_thread.messages.truncate(2);
-            pending_thread.messages[1].run = Some(RunRecord {
+            pending_thread.messages[1].run = Some(Box::new(RunRecord {
                 id: "run-live".into(),
                 status: RunStatus::Running,
                 backend: backend.into(),
                 requested_model: model.into(),
                 ..RunRecord::default()
-            });
+            }));
             state
                 .comment_threads
                 .set(Arc::new(vec![pending_thread.clone()]));

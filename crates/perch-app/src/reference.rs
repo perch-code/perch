@@ -9,7 +9,7 @@ use perch_forge::{preview::Target, ForgeCapabilities, ForgeSummary, GitRemoteUrl
 
 /// The web dialect and mount belonging to each configured account. Older
 /// engines only report GitHub hostnames, which imply an unmounted GitHub site.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ForgeHosts {
     sites: Vec<(ForgeKind, GitRemoteUrls, bool)>,
     public_gitlab_has_auth: bool,

@@ -2101,7 +2101,7 @@ mod tests {
         let mut broken = file("");
         broken.config = None;
         broken.error = Some("line 2: expected `=`".into());
-        state.apply(crate::backend::Event::Settings(broken));
+        state.apply(crate::backend::Event::Settings(Box::new(broken)));
         settle(&mut harness);
         assert!(shown(&harness, "settings-error"));
         assert!(!shown(&harness, "settings-reset:zoom"), "no resets");

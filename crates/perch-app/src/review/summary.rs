@@ -4745,7 +4745,7 @@ pub(crate) mod tests {
         image::RgbaImage::new(2, 2)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let png = Arc::new(png);
+        let png: Arc<[u8]> = Arc::from(png);
         app.avatars.update(|m| {
             m.insert(
                 "https://avatars/sgbalogh".into(),

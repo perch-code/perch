@@ -2,6 +2,8 @@
 //! request's files: a file as loaded, the places a language server
 //! names, and what a review by agents is launched with and leaves.
 
+use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use perch_git::{ChangeStatus, DisplayBuffer, Row, Scope};
@@ -82,26 +84,26 @@ pub struct LoadedFile {
     /// The base side on its own, for the left of a split. `None` when the
     /// file is not in the changed list, or was added.
     pub base_buffer: Option<DisplayBuffer>,
-    /// The head side's verbatim text for changed files, so wire
-    /// serialization can send raw text instead of derived buffers and spans.
-    /// `None` for unchanged or truncated files, where `buffer.text` already
-    /// holds it verbatim.
+    /// Verbatim head text kept only when it cannot be reconstructed cheaply
+    /// from `buffer` (remote `wire_raw` transport or CRLF files).
     pub(crate) head_text: Option<Arc<str>>,
-    /// The base side's text, shared so an ask to the language server about
-    /// a removed line does not copy the file.
+    /// Whether the original head text ended with `\n`, for lossless
+    /// reconstruction from `buffer` during wire serialization.
+    pub(crate) head_trailing_newline: bool,
+    /// The base side's text, shared with `base_buffer.text` so neither copies
+    /// the file.
     pub base_text: Option<Arc<str>>,
     /// Which base line sits beside which head line, both 1-based, for a
     /// split: `(Some, Some)` is an unchanged or modified pair, `(Some,
     /// None)` a removed line, `(None, Some)` an added one. Empty for a
     /// file outside the changed list.
-    pub alignment: Vec<(Option<usize>, Option<usize>)>,
+    pub alignment: Vec<(Option<NonZeroU32>, Option<NonZeroU32>)>,
     /// Where each zero-based base line sits in `buffer`: its ghost row when
-    /// removed or rewritten, or its paired unchanged head row.
-    pub base_to_display: Vec<Option<usize>>,
+    /// removed or rewritten, or its paired unchanged head row (`u32::MAX` = none).
+    pub base_to_display: Vec<u32>,
     /// Which zero-based base line each display line of `buffer` is: a
-    /// ghost's own, or an unchanged head row's aligned base line. `None`
-    /// for an added or rewritten head line.
-    pub display_to_base: Vec<Option<usize>>,
+    /// ghost's own, or an unchanged head row's aligned base line (`u32::MAX` = none).
+    pub display_to_base: Vec<u32>,
     /// The head blob, which the reveals are keyed by, as Viewed is: a new
     /// blob is new content and starts folded again. Empty for a file that
     /// has none: one outside the changed list, a deletion, or a working
@@ -154,12 +156,14 @@ struct WireLoadedFile {
 
 impl serde::Serialize for LoadedFile {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let head = if self.truncated {
-            self.buffer.text.as_str()
+        let head: Cow<'_, str> = if self.truncated {
+            Cow::Borrowed(&self.buffer.text)
+        } else if let Some(head) = self.head_text.as_deref() {
+            Cow::Borrowed(head)
+        } else if self.status.is_none() {
+            Cow::Borrowed(&self.buffer.text)
         } else {
-            self.head_text
-                .as_deref()
-                .unwrap_or(self.buffer.text.as_str())
+            Cow::Owned(self.reconstruct_head())
         };
         let base = if self.truncated {
             ""
@@ -168,7 +172,7 @@ impl serde::Serialize for LoadedFile {
         };
         WireLoadedFileRef {
             path: &self.path,
-            head,
+            head: head.as_ref(),
             base,
             status: self.status,
             truncated: self.truncated,
@@ -204,6 +208,40 @@ impl<'de> serde::Deserialize<'de> for LoadedFile {
     }
 }
 
+/// Deserializer for `Command::DocumentHighlight`'s `file` field: skips syntax
+/// highlighting, `base_buffer`, `picture`, and `LINE_SPAN_CACHE` since the
+/// highlight handler only needs `base_text`, `buffer`, `alignment`, and maps.
+pub(crate) fn deserialize_highlight_file<'de, D>(
+    deserializer: D,
+) -> Result<Option<Arc<LoadedFile>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let Some(wire) = Option::<WireLoadedFile>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if wire.truncated {
+        return Ok(Some(Arc::new(LoadedFile::truncated(
+            wire.path,
+            wire.head,
+            wire.status,
+            wire.scope,
+            wire.blob,
+        ))));
+    }
+    Ok(Some(Arc::new(
+        crate::backend::build_loaded_file_for_highlights(
+            wire.path,
+            wire.head,
+            wire.base,
+            wire.status,
+            wire.scope,
+            wire.blob,
+        ),
+    )))
+}
+
 impl std::fmt::Debug for LoadedFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The buffer can be megabytes; a log line wants the shape, not the text.
@@ -229,6 +267,65 @@ pub struct Outline {
 }
 
 impl LoadedFile {
+    /// Lightweight container holding only raw wire inputs, used by a remote
+    /// `perchd` host that will serialize `Event::FileLoaded` over JSON and let
+    /// the client build diffs, spans, and pictures locally.
+    pub(crate) fn wire_raw(
+        path: String,
+        head: Arc<str>,
+        base: String,
+        status: Option<ChangeStatus>,
+        truncated: bool,
+        scope: Scope,
+        blob: String,
+    ) -> Self {
+        let origin = Origin::of_path(&path);
+        let base_text = (!truncated && !base.is_empty()).then(|| Arc::from(base));
+        let (buffer, head_text) = if truncated {
+            (DisplayBuffer::plain_arc(head), None)
+        } else {
+            (DisplayBuffer::default(), Some(head))
+        };
+        Self {
+            path,
+            origin,
+            language: None,
+            buffer,
+            head_spans: LineSpans::default(),
+            base_spans: LineSpans::default(),
+            status,
+            truncated,
+            scope,
+            base_buffer: None,
+            head_text,
+            head_trailing_newline: false,
+            base_text,
+            alignment: Vec::new(),
+            base_to_display: Vec::new(),
+            display_to_base: Vec::new(),
+            blob,
+            picture: None,
+        }
+    }
+
+    fn reconstruct_head(&self) -> String {
+        let mut out = String::with_capacity(self.buffer.text.len());
+        let mut first = true;
+        for (line, row) in self.buffer.text.split('\n').zip(self.buffer.iter_rows()) {
+            if !row.is_deleted() {
+                if !first {
+                    out.push('\n');
+                }
+                out.push_str(line);
+                first = false;
+            }
+        }
+        if !first && self.head_trailing_newline {
+            out.push('\n');
+        }
+        out
+    }
+
     /// A placeholder file for a binary, oversized or unreadable file:
     /// plain message text, no syntax highlighting, no base side.
     pub(crate) fn truncated(
@@ -251,6 +348,7 @@ impl LoadedFile {
             scope,
             base_buffer: None,
             head_text: None,
+            head_trailing_newline: false,
             base_text: None,
             alignment: Vec::new(),
             base_to_display: Vec::new(),
@@ -260,24 +358,39 @@ impl LoadedFile {
         }
     }
 
+    /// Pack 1-based alignment tuples into compact `NonZeroU32` pairs.
+    pub(crate) fn pack_alignment(
+        alignment: Vec<(Option<usize>, Option<usize>)>,
+    ) -> Vec<(Option<NonZeroU32>, Option<NonZeroU32>)> {
+        alignment
+            .into_iter()
+            .map(|(b, h)| {
+                (
+                    b.and_then(|n| u32::try_from(n).ok().and_then(NonZeroU32::new)),
+                    h.and_then(|n| u32::try_from(n).ok().and_then(NonZeroU32::new)),
+                )
+            })
+            .collect()
+    }
+
     /// Build `base_to_display` and `display_to_base` from `buffer` and
     /// `alignment` once when the file loads, so every row lookup is O(1).
     pub fn base_maps(
         buffer: &DisplayBuffer,
-        alignment: &[(Option<usize>, Option<usize>)],
-    ) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
-        let mut base_to_display: Vec<Option<usize>> = Vec::with_capacity(alignment.len());
-        let mut display_to_base = vec![None; buffer.len()];
+        alignment: &[(Option<NonZeroU32>, Option<NonZeroU32>)],
+    ) -> (Vec<u32>, Vec<u32>) {
+        let mut base_to_display: Vec<u32> = Vec::with_capacity(alignment.len());
+        let mut display_to_base = vec![u32::MAX; buffer.len()];
         let mut set_base = |base: usize, display: usize| {
             if base >= base_to_display.len() {
-                base_to_display.resize(base + 1, None);
+                base_to_display.resize(base + 1, u32::MAX);
             }
-            base_to_display[base] = Some(display);
+            base_to_display[base] = display as u32;
         };
         for &(base, head) in alignment {
             let (Some(b), Some(h)) = (
-                base.and_then(|n| n.checked_sub(1)),
-                head.and_then(|n| n.checked_sub(1)),
+                base.map(|n| n.get() as usize - 1),
+                head.map(|n| n.get() as usize - 1),
             ) else {
                 continue;
             };
@@ -290,16 +403,16 @@ impl LoadedFile {
                         ..
                     })
                 ) {
-                    display_to_base[display] = Some(b);
+                    display_to_base[display] = b as u32;
                 }
             }
         }
         // A rewritten line has both an aligned head row and a ghost row
         // above it; the base line itself lives on the ghost.
-        for (display, &row) in buffer.rows.iter().enumerate() {
+        for (display, row) in buffer.iter_rows().enumerate() {
             if let Row::Deleted { base_line } = row {
                 set_base(base_line, display);
-                display_to_base[display] = Some(base_line);
+                display_to_base[display] = base_line as u32;
             }
         }
         (base_to_display, display_to_base)
@@ -311,13 +424,21 @@ impl LoadedFile {
 
     /// Where a zero-based base line sits in `buffer`.
     pub fn display_of_base(&self, base_line: usize) -> Option<usize> {
-        self.base_to_display.get(base_line).copied().flatten()
+        self.base_to_display
+            .get(base_line)
+            .copied()
+            .filter(|&v| v != u32::MAX)
+            .map(|v| v as usize)
     }
 
     /// Which zero-based base line a display line of `buffer` is, when it is
     /// a ghost or an unchanged head line.
     pub fn base_of_display(&self, display: usize) -> Option<usize> {
-        self.display_to_base.get(display).copied().flatten()
+        self.display_to_base
+            .get(display)
+            .copied()
+            .filter(|&v| v != u32::MAX)
+            .map(|v| v as usize)
     }
 
     /// The zero-based head line an unchanged base line also is.
@@ -333,21 +454,21 @@ impl LoadedFile {
     /// The zero-based head line paired with `base_line` in `alignment`,
     /// unchanged or rewritten.
     pub fn paired_head_of_base(&self, base_line: usize) -> Option<usize> {
-        let target = base_line + 1;
+        let target = NonZeroU32::new((base_line + 1) as u32)?;
         self.alignment
             .iter()
             .find_map(|&(base, head)| (base == Some(target)).then_some(head).flatten())
-            .and_then(|h| h.checked_sub(1))
+            .map(|h| h.get() as usize - 1)
     }
 
     /// The zero-based base line paired with `head_line` in `alignment`,
     /// unchanged or rewritten.
     pub fn paired_base_of_head(&self, head_line: usize) -> Option<usize> {
-        let target = head_line + 1;
+        let target = NonZeroU32::new((head_line + 1) as u32)?;
         self.alignment
             .iter()
             .find_map(|&(base, head)| (head == Some(target)).then_some(base).flatten())
-            .and_then(|b| b.checked_sub(1))
+            .map(|b| b.get() as usize - 1)
     }
 }
 

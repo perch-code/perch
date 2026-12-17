@@ -3340,7 +3340,7 @@ fn link_admitted_discussion_run(conn: &Connection, run: &RunRecord) -> Result<()
                     // Preserve the attempt at the point where it happened,
                     // rather than appending it after newer conversation.
                     created_at: previous.ended_at.unwrap_or(previous.queued_at),
-                    run: Some(previous),
+                    run: Some(Box::new(previous)),
                     remote_id: None,
                     handle: None,
                     html_url: None,
@@ -3442,14 +3442,20 @@ impl Cache {
         tune_connection(&conn, false);
         let outcome = initialize_schema(&mut conn, db_path)?;
         ensure_perf_indexes(&conn)?;
-        Ok((
-            Self {
-                conn,
-                avatar_dir,
-                item_changes: None,
-            },
-            outcome,
-        ))
+        let cache = Self {
+            conn,
+            avatar_dir,
+            item_changes: None,
+        };
+        if matches!(outcome, CacheOpen::Migrated { .. }) {
+            cache.shrink_memory();
+        }
+        Ok((cache, outcome))
+    }
+
+    /// Ask SQLite to release as much cached page/scratch memory as possible.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     // -----------------------------------------------------------------
@@ -4205,7 +4211,7 @@ impl Cache {
                     author: comments::sql::author(&kind, author, model),
                     body,
                     created_at,
-                    run,
+                    run: run.map(Box::new),
                     remote_id: remote_id.map(perch_core::RemoteId::new),
                     handle: handle.map(perch_core::RemoteHandle::new),
                     html_url,
@@ -4343,7 +4349,7 @@ impl Cache {
                 author: comments::sql::author(&kind, author, model),
                 body,
                 created_at,
-                run,
+                run: run.map(Box::new),
                 remote_id: remote_id.map(perch_core::RemoteId::new),
                 handle: handle.map(perch_core::RemoteHandle::new),
                 html_url,
@@ -6506,11 +6512,20 @@ pub fn store_avatar_in(dir: &Path, url: &str, bytes: &[u8]) -> Result<(), CacheE
 }
 
 fn tune_connection(conn: &Connection, read_only: bool) {
-    let cache_kib = if read_only { -16000i64 } else { -32000i64 };
+    let (cache_kib, mmap_bytes, stmt_cap) = if read_only {
+        // Read-only connections back the periodic background archive exporter.
+        (-4000i64, 0i64, 32usize)
+    } else {
+        (-32000i64, 268_435_456i64, 128usize)
+    };
     conn.pragma_update(None, "cache_size", cache_kib).ok();
     conn.pragma_update(None, "temp_store", "MEMORY").ok();
-    conn.pragma_update(None, "mmap_size", 268_435_456i64).ok();
-    conn.set_prepared_statement_cache_capacity(128);
+    conn.pragma_update(None, "mmap_size", mmap_bytes).ok();
+    if !read_only {
+        conn.pragma_update(None, "journal_size_limit", 8_388_608i64)
+            .ok();
+    }
+    conn.set_prepared_statement_cache_capacity(stmt_cap);
 }
 
 const PERF_INDEX_NAMES: [&str; 10] = [
@@ -6931,7 +6946,7 @@ mod tests {
                     },
                     body: "because".into(),
                     created_at: stamp("2026-09-18T10:00:14Z"),
-                    run: Some(run(&format!("{id}-r1"), id, RunStatus::Completed)),
+                    run: Some(Box::new(run(&format!("{id}-r1"), id, RunStatus::Completed))),
                     remote_id: None,
                     handle: None,
                     html_url: None,
@@ -7032,7 +7047,7 @@ mod tests {
     fn fail_running_runs_touches_only_running_rows() {
         let c = Cache::open_in_memory().unwrap();
         let mut t = comment_thread("t1", "w");
-        t.messages[1].run = Some(run("r-running", "t1", RunStatus::Running));
+        t.messages[1].run = Some(Box::new(run("r-running", "t1", RunStatus::Running)));
         c.insert_comment_thread(&t).unwrap();
         c.insert_run(&run("r-done", "t1", RunStatus::Completed))
             .unwrap();
@@ -7418,7 +7433,7 @@ mod tests {
             },
             body: "because".into(),
             created_at: stamp("2026-09-18T10:00:14Z"),
-            run: Some(completed.clone()),
+            run: Some(Box::new(completed.clone())),
             remote_id: None,
             handle: None,
             html_url: None,
@@ -7455,7 +7470,7 @@ mod tests {
             },
             body: "because".into(),
             created_at: stamp("2026-09-18T10:00:14Z"),
-            run: Some(completed),
+            run: Some(Box::new(completed)),
             remote_id: None,
             handle: None,
             html_url: None,
@@ -10175,7 +10190,7 @@ mod tests {
             },
             body: "it means this".into(),
             created_at: stamp_of("2026-09-16T12:01:00Z"),
-            run: Some(answer_run.clone()),
+            run: Some(Box::new(answer_run.clone())),
             ..question.clone()
         };
         let draft = CommentMessage {

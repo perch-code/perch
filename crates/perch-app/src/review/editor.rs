@@ -950,14 +950,14 @@ fn tint_layer(doc: RwSignal<Arc<Doc>>, viewport: RwSignal<Rect>) -> impl IntoVie
                     behind = Some(entry);
                 }
                 let effective = behind.unwrap_or(entry);
-                out.push((row, effective.clone()));
+                out.push((row, *effective));
             }
             out
         })
     });
     let column = dyn_stack(
         move || visible.get(),
-        |(row, entry)| (*row, entry.clone()),
+        |(row, entry)| (*row, *entry),
         move |(row, entry)| {
             Empty::new()
                 .debug_name(format!("tint:{row}"))
@@ -1051,7 +1051,7 @@ fn divider_layer(
     let folds = Memo::new(move |_| doc.with(|d| d.folds.clone()));
     let labels = Memo::new(move |_| {
         file.with(|file| {
-            let base = file.base_buffer.as_ref().map(|b| b.text.as_str());
+            let base = file.base_buffer.as_ref().map(|b| &*b.text);
             folds.with(|folds| doc::hunk_labels(&file.buffer, base, folds))
         })
     });
@@ -2706,7 +2706,7 @@ mod tests {
         assert_eq!(right.row_of_head(2), Some(2));
         // And the stacked document over the same file is the buffer.
         let stacked = doc::build(&file.buffer, &[], &[], None);
-        assert_eq!(stacked.text, file.buffer.text);
+        assert_eq!(stacked.text, &*file.buffer.text);
         assert_eq!(stacked.len(), file.buffer.len());
         assert_eq!(stacked.row_of_head(1), Some(2));
     }
@@ -2965,8 +2965,8 @@ mod window {
         let file = state.active_file().unwrap();
         // The unified buffer has a ghost under every rewritten line.
         assert_eq!(live.doc.get().len(), 120);
-        assert_eq!(live.doc.get().text, file.buffer.text);
-        assert_eq!(laid_out_text(&live), file.buffer.text);
+        assert_eq!(live.doc.get().text, &*file.buffer.text);
+        assert_eq!(laid_out_text(&live), &*file.buffer.text);
 
         state.layout.set(Layout::Split);
         harness.rebuild();
@@ -4517,7 +4517,7 @@ mod window {
         assert!(live.doc.get().text.contains("fn added()"));
         assert_eq!(
             laid_out_text(&live),
-            state.active_file().unwrap().buffer.text
+            &*state.active_file().unwrap().buffer.text
         );
         assert_eq!(stacked_y(), scrolled);
 
@@ -5365,7 +5365,7 @@ mod window {
                 author,
                 body: body.into(),
                 created_at,
-                run,
+                run: run.map(Box::new),
                 remote_id: None,
                 handle: None,
                 html_url: None,
@@ -5546,11 +5546,12 @@ mod window {
             assert_eq!(
                 doc.rows[row],
                 DocRow::Spacer {
-                    card: card.clone(),
-                    row: row - 9
+                    card: 0,
+                    row: (row - 9) as u32
                 }
             );
         }
+        assert_eq!(doc.card_id(0), Some(&card));
         assert_eq!(
             doc.display_line(9 + rows),
             Some(9),
@@ -6699,11 +6700,12 @@ mod window {
             assert_eq!(
                 doc.rows[row],
                 DocRow::Spacer {
-                    card: card.clone(),
-                    row: row - 9
+                    card: 0,
+                    row: (row - 9) as u32
                 }
             );
         }
+        assert_eq!(doc.card_id(0), Some(&card));
         assert_eq!(
             doc.display_line(9 + rows),
             Some(9),
@@ -6976,11 +6978,12 @@ mod window {
             assert_eq!(
                 doc.rows[row],
                 DocRow::Spacer {
-                    card: CardId::Composer,
-                    row: row - 9
+                    card: 0,
+                    row: (row - 9) as u32
                 }
             );
         }
+        assert_eq!(doc.card_id(0), Some(&CardId::Composer));
         assert_eq!(
             doc.display_line(9 + rows),
             Some(9),
@@ -7127,7 +7130,7 @@ mod window {
         let inline = thread_with("t1", 5, 7, &["why?"]);
         let mut elsewhere = thread_with("t-conv", 5, 7, &["explain"]);
         elsewhere.anchor = None;
-        elsewhere.messages[0].run = Some(perch_core::RunRecord {
+        elsewhere.messages[0].run = Some(Box::new(perch_core::RunRecord {
             id: "run-conv".into(),
             status: perch_core::RunStatus::Running,
             backend: "claude-code".into(),
@@ -7136,7 +7139,7 @@ mod window {
             queued_at: "2026-09-19T10:00:00Z".parse().unwrap(),
             started_at: Some("2026-09-19T10:00:01Z".parse().unwrap()),
             ..perch_core::RunRecord::default()
-        });
+        }));
         state.set_comment_threads(Arc::new(vec![inline, elsewhere]));
         for _ in 0..3 {
             harness.rebuild();

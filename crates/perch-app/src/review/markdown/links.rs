@@ -5,6 +5,7 @@ use perch_forge::{web, GitRemoteUrls, WebUrlTarget};
 use crate::reference::ForgeHosts;
 use crate::state::ForgeRouting;
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Links {
     pub repo: Option<RepoKey>,
     pub kind: ForgeKind,

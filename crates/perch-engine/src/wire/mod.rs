@@ -860,6 +860,10 @@ where
             next = next_message::<_, CommandLine>(&mut read, &mut line) => next,
             () = done.notified() => break Ok(()),
         };
+        if line.capacity() > 256 * 1024 {
+            line.clear();
+            line.shrink_to(16 * 1024);
+        }
         match next {
             Ok(Some(Ok(CommandLine { window, command }))) => {
                 if connection.send(window, command).is_err() {
@@ -1035,7 +1039,12 @@ where
         write_line(&mut self.write, &asked).await.ok()?;
         let read = async {
             loop {
-                match next_message::<_, EventLine>(&mut self.read, &mut self.line).await {
+                let next = next_message::<_, EventLine>(&mut self.read, &mut self.line).await;
+                if self.line.capacity() > 256 * 1024 {
+                    self.line.clear();
+                    self.line.shrink_to(16 * 1024);
+                }
+                match next {
                     Ok(Some(Ok(EventLine {
                         event: Event::HostChecks(checks),
                         ..

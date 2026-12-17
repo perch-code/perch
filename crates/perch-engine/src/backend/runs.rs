@@ -474,7 +474,10 @@ impl RunManager {
         drop(guard);
         drop(entries);
         drop(gate);
-        let _ = self.inner.events.send(Event::AgentRunUpdated { run });
+        let _ = self
+            .inner
+            .events
+            .send(Event::AgentRunUpdated { run: Box::new(run) });
         Ok(Admission { entry })
     }
 
@@ -638,7 +641,10 @@ impl RunManager {
         run.latest_activity = Some(activity.to_string());
         if guard.update_run(&run).is_ok() {
             drop(guard);
-            let _ = self.inner.events.send(Event::AgentRunUpdated { run });
+            let _ = self
+                .inner
+                .events
+                .send(Event::AgentRunUpdated { run: Box::new(run) });
         }
     }
 
@@ -1041,10 +1047,9 @@ impl RunManager {
         guard.publish_item_changes();
         let run = guard.load_run(id).ok().flatten()?;
         drop(guard);
-        let _ = self
-            .inner
-            .events
-            .send(Event::AgentRunUpdated { run: run.clone() });
+        let _ = self.inner.events.send(Event::AgentRunUpdated {
+            run: Box::new(run.clone()),
+        });
         Some(run)
     }
 }

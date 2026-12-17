@@ -1260,7 +1260,7 @@ fn active_lines(state: ReviewState) -> Option<(String, usize)> {
     if file.truncated || state.drawn() {
         return None;
     }
-    let lines = file.buffer.rows.iter().filter(|r| !r.is_deleted()).count();
+    let lines = file.buffer.iter_rows().filter(|r| !r.is_deleted()).count();
     (lines > 0).then(|| (file.path.clone(), lines))
 }
 

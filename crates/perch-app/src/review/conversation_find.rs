@@ -58,6 +58,15 @@ thread_local! {
     static LOOKED: RefCell<Vec<ViewId>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Drop any cached find views belonging to a closed window.
+pub(crate) fn window_closed(window: floem::window::WindowId) {
+    let _ = LOOKED.try_with(|looked| {
+        looked
+            .borrow_mut()
+            .retain(|id| id.is_valid() && id.window_id() != Some(window));
+    });
+}
+
 /// Why the matches are made again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Why {

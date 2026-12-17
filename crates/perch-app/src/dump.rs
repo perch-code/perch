@@ -250,7 +250,7 @@ fn print_rows(file: &LoadedFile, doc: &Doc, side: Option<Side>, threads: &[Comme
                 // it; each row's expander is named at its left.
                 let first = doc.divider_span(index).is_some_and(|s| s.start == index);
                 let label = if first {
-                    let base = file.base_buffer.as_ref().map(|b| b.text.as_str());
+                    let base = file.base_buffer.as_ref().map(|b| &*b.text);
                     let labels = doc::hunk_labels(&file.buffer, base, &doc.folds);
                     labels.get(*run).cloned().flatten().unwrap_or_default()
                 } else {
@@ -260,17 +260,18 @@ fn print_rows(file: &LoadedFile, doc: &Doc, side: Option<Side>, threads: &[Comme
                 continue;
             }
             DocRow::Spacer { card, row } => {
+                let card_id = doc.card_id(*card).expect("spacer card in bounds");
                 let total = doc
                     .rows
                     .iter()
                     .filter(|r| matches!(r, DocRow::Spacer { card: c, .. } if c == card));
                 println!(
                     "  [{}, row {} of {}]",
-                    card_name(card),
+                    card_name(card_id),
                     row + 1,
                     total.count()
                 );
-                if let (doc::CardId::Thread(id), 0) = (card, row) {
+                if let (doc::CardId::Thread(id), 0) = (card_id, row) {
                     if let Some(thread) = threads.iter().find(|t| &t.id == id) {
                         let mixed = thread.has_github_message();
                         for message in &thread.messages {

@@ -2,25 +2,33 @@
 //! as it loads any file's text and hands over as it is. The window parses
 //! it into what the renderer draws (perch-app's `review::picture`).
 
+use std::sync::Arc;
+
 /// An SVG file's two sides as markup. `head` is `None` for a deletion,
 /// `base` for an added file or one outside the changed list.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PictureSource {
-    pub head: Option<String>,
-    pub base: Option<String>,
+    pub head: Option<Arc<str>>,
+    pub base: Option<Arc<str>>,
 }
 
 impl PictureSource {
     /// The sides of the file at `path`, or `None` when the file is not one
     /// that draws: only an `.svg` is, by its extension in any case.
     pub fn of(path: &str, head: Option<&str>, base: Option<&str>) -> Option<PictureSource> {
+        Self::of_shared(path, head.map(Arc::from), base.map(Arc::from))
+    }
+
+    /// Same as [`Self::of`], reusing shared `Arc<str>` buffers with zero copy.
+    pub fn of_shared(
+        path: &str,
+        head: Option<Arc<str>>,
+        base: Option<Arc<str>>,
+    ) -> Option<PictureSource> {
         if !is_svg(path) {
             return None;
         }
-        Some(PictureSource {
-            head: head.map(str::to_string),
-            base: base.map(str::to_string),
-        })
+        Some(PictureSource { head, base })
     }
 }
 

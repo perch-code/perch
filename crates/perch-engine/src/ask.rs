@@ -1234,14 +1234,14 @@ fn quote(file: &DisplayBuffer, anchor: &Anchor) -> Quoted {
     let mut changed = false;
     let mut first_display = None;
 
-    for (display, row) in file.rows.iter().enumerate() {
+    for (display, row) in file.iter_rows().enumerate() {
         match row {
-            Row::Head { head_line, status } if (first..=last).contains(head_line) => {
+            Row::Head { head_line, status } if (first..=last).contains(&head_line) => {
                 if first_display.is_none() {
                     first_display = Some(display);
                 }
                 selected.push(lines.get(display).copied().unwrap_or(""));
-                changed |= *status != LineStatus::Unchanged;
+                changed |= status != LineStatus::Unchanged;
             }
             // Removed lines inside the range belong to the change too.
             Row::Deleted { .. }
@@ -1260,8 +1260,8 @@ fn quote(file: &DisplayBuffer, anchor: &Anchor) -> Quoted {
         let mut d = start;
         while d > 0 {
             d -= 1;
-            match file.rows[d] {
-                Row::Deleted { .. } => above.push(lines.get(d).copied().unwrap_or("")),
+            match file.row(d) {
+                Some(Row::Deleted { .. }) => above.push(lines.get(d).copied().unwrap_or("")),
                 _ => break,
             }
         }
@@ -1293,8 +1293,8 @@ fn quote_base(file: &DisplayBuffer, anchor: &Anchor) -> Quoted {
     let mut selected = Vec::new();
     let mut changed = false;
     let mut next = 0;
-    for (display, row) in file.rows.iter().enumerate() {
-        let base = match *row {
+    for (display, row) in file.iter_rows().enumerate() {
+        let base = match row {
             Row::Deleted { base_line } => base_line,
             Row::Head {
                 status: LineStatus::Unchanged,
@@ -1318,9 +1318,8 @@ fn quote_base(file: &DisplayBuffer, anchor: &Anchor) -> Quoted {
 
 /// Whether a deleted row sits before the last selected head line.
 fn display_in_range(file: &DisplayBuffer, display: usize, last_head: usize) -> bool {
-    file.rows[display..]
-        .iter()
-        .find_map(|r| r.head_line())
+    (display..file.len())
+        .find_map(|d| file.head_line(d))
         .is_some_and(|next_head| next_head <= last_head)
 }
 
@@ -3528,7 +3527,7 @@ EOF"#,
         )
         .await
         .unwrap();
-        assert_eq!(display.text, "fn gone() {}\n");
+        assert_eq!(&*display.text, "fn gone() {}\n");
         assert!(matches!(
             display.row(0),
             Some(Row::Deleted { base_line: 0 })

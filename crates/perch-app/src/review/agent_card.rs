@@ -12,7 +12,8 @@ use perch_core::RunRecord;
 use crate::icons::SidebarIcon;
 use crate::review::model::ReviewState;
 use crate::review::threads::{
-    agent_avatar, live_permission, model_name, reported_or_requested, run_backend, RunPermission,
+    agent_avatar, live_permission, model_name, reported_or_requested, run_backend, LiveRun,
+    RunPermission,
 };
 use crate::state::AppState;
 use crate::theme;
@@ -25,13 +26,13 @@ pub fn with_agent_card<V: IntoView + 'static>(
     view: V,
     app: AppState,
     state: ReviewState,
-    run: Memo<RunRecord>,
+    run: LiveRun,
 ) -> impl IntoView {
-    let permission = live_permission(app, state, run);
-    with_card(view, move || body(run, permission))
+    with_card(view, move || body(app, state, run.clone()))
 }
 
-fn body(run: Memo<RunRecord>, permission: Memo<Option<RunPermission>>) -> AnyView {
+fn body(app: AppState, state: ReviewState, run: LiveRun) -> AnyView {
+    let permission = live_permission(app, state, run.clone());
     let (backend, name, model, effort) = run.with_untracked(|run| {
         let model = reported_or_requested(&run.model, &run.requested_model)
             .trim()
@@ -198,9 +199,8 @@ mod tests {
                 model: model.into(),
                 ..RunRecord::default()
             };
-            let run_memo = Memo::new(move |_| run.clone());
-            let perm_memo = Memo::new(|_| None);
-            let view = body(run_memo, perm_memo);
+            let live = LiveRun::Fixed(std::sync::Arc::new(run));
+            let view = body(AppState::new(), ReviewState::new(), live);
             let mut harness = HeadlessHarness::new_with_size(root, view, 300.0, 200.0);
             harness.rebuild();
             harness.paint();

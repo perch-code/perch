@@ -15,7 +15,7 @@
 //! server.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -154,8 +154,10 @@ enum KnownGitHub {
 pub(crate) struct LinkPreviews {
     account_revision: Cell<u64>,
     github: RefCell<HashMap<String, KnownGitHub>>,
+    github_order: RefCell<VecDeque<String>>,
     github_asked: RefCell<HashSet<String>>,
     code: RefCell<HashMap<String, CodePreviewAnswer>>,
+    code_order: RefCell<VecDeque<String>>,
     code_asked: RefCell<HashSet<String>>,
 }
 
@@ -256,6 +258,19 @@ pub fn close_active() {
     }
 }
 
+/// Close any open link preview card owned by `window`.
+pub(crate) fn window_closed(window: floem::window::WindowId) {
+    let active = ACTIVE.try_with(|a| a.borrow().clone()).ok().flatten();
+    if let Some(active) =
+        active.filter(|a| !a.owner.is_valid() || a.owner.window_id() == Some(window))
+    {
+        active.close();
+    }
+}
+
+const GITHUB_PREVIEW_CACHE_LIMIT: usize = 256;
+const CODE_PREVIEW_CACHE_LIMIT: usize = 128;
+
 /// Close the active link preview card if it belongs to `owner`.
 pub fn close_if_owner(owner: ViewId) {
     if let Some(active) = ACTIVE.with(|a| a.borrow().clone()) {
@@ -297,6 +312,7 @@ pub fn reset_remote_previews() {
         .account_revision
         .set(store.account_revision.get().wrapping_add(1));
     store.github.borrow_mut().clear();
+    store.github_order.borrow_mut().clear();
     store.github_asked.borrow_mut().clear();
     let remote = ACTIVE.with(|slot| {
         slot.borrow().as_ref().is_some_and(|a| {
@@ -336,7 +352,27 @@ pub fn github_arrived(key: String, answer: LinkPreviewAnswer) {
             return;
         }
     };
-    store.github.borrow_mut().insert(key.clone(), known.clone());
+    {
+        let mut github = store.github.borrow_mut();
+        let mut order = store.github_order.borrow_mut();
+        if !github.contains_key(&key) {
+            while github.len() >= GITHUB_PREVIEW_CACHE_LIMIT {
+                let Some(oldest) = order.pop_front() else {
+                    break;
+                };
+                if github.remove(&oldest).is_some() {
+                    // Only remove already-resolved evicted keys so in-flight
+                    // preview requests remain accepted on arrival.
+                    store.github_asked.borrow_mut().remove(&oldest);
+                }
+            }
+            order.push_back(key.clone());
+        } else {
+            order.retain(|k| k != &key);
+            order.push_back(key.clone());
+        }
+        github.insert(key.clone(), known.clone());
+    }
     if let Some(active) = ACTIVE.with(|a| a.borrow().clone()) {
         if Rc::ptr_eq(&active.cache, &store)
             && *active.waiting.borrow() == Some(WaitingFor::GitHub(key))
@@ -359,7 +395,25 @@ pub fn github_arrived(key: String, answer: LinkPreviewAnswer) {
 /// Receive a local code preview response from the engine.
 pub fn code_arrived(key: String, answer: CodePreviewAnswer) {
     let store = cache();
-    store.code.borrow_mut().insert(key.clone(), answer.clone());
+    {
+        let mut code = store.code.borrow_mut();
+        let mut order = store.code_order.borrow_mut();
+        if !code.contains_key(&key) {
+            while code.len() >= CODE_PREVIEW_CACHE_LIMIT {
+                let Some(oldest) = order.pop_front() else {
+                    break;
+                };
+                if code.remove(&oldest).is_some() {
+                    store.code_asked.borrow_mut().remove(&oldest);
+                }
+            }
+            order.push_back(key.clone());
+        } else {
+            order.retain(|k| k != &key);
+            order.push_back(key.clone());
+        }
+        code.insert(key.clone(), answer.clone());
+    }
     if let Some(active) = ACTIVE.with(|a| a.borrow().clone()) {
         if Rc::ptr_eq(&active.cache, &store)
             && *active.waiting.borrow() == Some(WaitingFor::Code(key))
@@ -806,8 +860,7 @@ fn code_preview_from_loaded(
         // Pure head lines without allocating and joining the full file text.
         let head_lines: Vec<&str> = file
             .buffer
-            .rows
-            .iter()
+            .iter_rows()
             .zip(file.buffer.text.split('\n'))
             .filter(|(row, _)| matches!(row, perch_git::Row::Head { .. }))
             .map(|(_, text)| text.strip_suffix('\r').unwrap_or(text))
@@ -888,6 +941,9 @@ fn resolve_initial(
                     *base,
                 );
                 if let Some(cached) = store.code.borrow().get(&key).cloned() {
+                    let mut order = store.code_order.borrow_mut();
+                    order.retain(|k| k != &key);
+                    order.push_back(key);
                     return Some(match cached {
                         CodePreviewAnswer::Found(code) => {
                             (CardContent::Code(Rc::new(code)), None, true)
@@ -968,6 +1024,9 @@ fn resolve_github(
     }
     let is_code = matches!(link, GitHubLink::Blob { .. });
     if let Some(known) = store.github.borrow().get(&key).cloned() {
+        let mut order = store.github_order.borrow_mut();
+        order.retain(|k| k != &key);
+        order.push_back(key);
         return match known {
             KnownGitHub::Found(preview) => (CardContent::GitHub(preview), None, is_code),
             KnownGitHub::NotFound => (CardContent::Fallback(target_tip(target)), None, false),
@@ -2565,18 +2624,20 @@ pub(crate) fn highlight_snippet(path: &str, lines: &[String]) -> Vec<Vec<perch_s
     }
     let mut line_idx = 0usize;
     for span in all_spans {
-        while line_idx < line_starts.len() && line_starts[line_idx].1 <= span.start {
+        let span_start = span.start_usize();
+        let span_end = span.end_usize();
+        while line_idx < line_starts.len() && line_starts[line_idx].1 <= span_start {
             line_idx += 1;
         }
         let mut cur = line_idx;
-        while cur < line_starts.len() && line_starts[cur].0 < span.end {
+        while cur < line_starts.len() && line_starts[cur].0 < span_end {
             let (ls, le) = line_starts[cur];
-            let s = span.start.max(ls) - ls;
-            let e = span.end.min(le) - ls;
+            let s = span_start.max(ls) - ls;
+            let e = span_end.min(le) - ls;
             if s < e {
                 per_line[cur].push(perch_syntax::Span {
-                    start: s,
-                    end: e,
+                    start: s as u32,
+                    end: e as u32,
                     capture: span.capture,
                 });
             }
@@ -2626,13 +2687,14 @@ fn snippet_layout(text: &str, spans: &[perch_syntax::Span]) -> (String, AttrsLis
         .line_height(LineHeightValue::Pt(CODE_LINE_HEIGHT as f32));
     let mut attrs = AttrsList::new(default.clone());
     for span in spans {
-        let end = span.end.min(text.len());
-        if span.start < end && text.is_char_boundary(span.start) && text.is_char_boundary(end) {
+        let start = span.start_usize();
+        let end = span.end_usize().min(text.len());
+        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
             attrs.add_span(
-                span.start..end,
+                start..end,
                 default
                     .clone()
-                    .color(theme::syntax_color_for(palette, span.capture)),
+                    .color(theme::syntax_color_for(palette, span.capture_usize())),
             );
         }
     }
@@ -2703,8 +2765,10 @@ mod tests {
         let store = cache();
         store.account_revision.set(0);
         store.github.borrow_mut().clear();
+        store.github_order.borrow_mut().clear();
         store.github_asked.borrow_mut().clear();
         store.code.borrow_mut().clear();
+        store.code_order.borrow_mut().clear();
         store.code_asked.borrow_mut().clear();
     }
 
@@ -2943,7 +3007,7 @@ mod tests {
         assert!(!spans[1].is_empty(), "Rust signature is highlighted");
         for (line, line_spans) in lines.iter().zip(&spans) {
             for span in line_spans {
-                assert!(span.start < span.end && span.end <= line.len());
+                assert!(span.start < span.end && span.end_usize() <= line.len());
             }
         }
     }
@@ -3276,5 +3340,47 @@ mod tests {
             label_content.height()
         );
         close_active();
+    }
+
+    #[test]
+    fn github_and_code_preview_eviction_preserves_in_flight_requests() {
+        clear_test_state();
+        let store = cache();
+        store
+            .github_asked
+            .borrow_mut()
+            .insert("gh-in-flight".into());
+        for i in 0..=GITHUB_PREVIEW_CACHE_LIMIT {
+            let key = format!("gh-{i}");
+            store.github_asked.borrow_mut().insert(key.clone());
+            github_arrived(key, LinkPreviewAnswer::NotFound);
+        }
+        assert_eq!(store.github.borrow().len(), GITHUB_PREVIEW_CACHE_LIMIT);
+        assert!(!store.github.borrow().contains_key("gh-0"));
+        assert!(!store.github_asked.borrow().contains("gh-0"));
+        assert!(
+            store.github_asked.borrow().contains("gh-in-flight"),
+            "in-flight GitHub preview must remain in github_asked"
+        );
+        github_arrived("gh-in-flight".into(), LinkPreviewAnswer::NotFound);
+        assert!(store.github.borrow().contains_key("gh-in-flight"));
+
+        store
+            .code_asked
+            .borrow_mut()
+            .insert("code-in-flight".into());
+        for i in 0..=CODE_PREVIEW_CACHE_LIMIT {
+            let key = format!("code-{i}");
+            store.code_asked.borrow_mut().insert(key.clone());
+            code_arrived(key, CodePreviewAnswer::Unavailable);
+        }
+        assert_eq!(store.code.borrow().len(), CODE_PREVIEW_CACHE_LIMIT);
+        assert!(!store.code.borrow().contains_key("code-0"));
+        assert!(!store.code_asked.borrow().contains("code-0"));
+        assert!(
+            store.code_asked.borrow().contains("code-in-flight"),
+            "in-flight code preview must remain in code_asked"
+        );
+        clear_test_state();
     }
 }

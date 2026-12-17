@@ -359,7 +359,7 @@ fn make_threads() -> Vec<CommentThread> {
                         "Yes — reusing the scratch buffer across iterations removes the per-row allocation on line {line} without changing any output."
                     ),
                     created_at: at(&format!("2026-09-16T13:{:02}:09Z", i * 4)),
-                    run: Some(run),
+                    run: Some(Box::new(run)),
                     remote_id: None,
                     handle: None,
                     html_url: None,

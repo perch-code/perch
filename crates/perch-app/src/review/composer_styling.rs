@@ -89,19 +89,19 @@ impl Styling for ComposerStyling {
                     continue;
                 }
                 let mut a = default.clone();
-                match capture_name(span.capture) {
+                match capture_name(span.capture_usize()) {
                     "text.strong" | "text.title" => a = a.weight(weight_strong),
                     "text.emphasis" => a = a.font_style(FontStyle::Italic),
                     "text.literal" => {
                         a = a
                             .family(code_families)
-                            .color(theme::syntax_color_for(palette, span.capture))
+                            .color(theme::syntax_color_for(palette, span.capture_usize()))
                     }
                     "text.uri" | "text.reference" => a = a.color(accent),
                     "punctuation.special" | "punctuation.delimiter" => a = a.color(fg_subtle),
                     _ => continue,
                 }
-                attrs.add_span(span.start..span.end, a);
+                attrs.add_span(span.range(), a);
             }
         });
     }

@@ -148,8 +148,7 @@ pub fn width(digits: usize) -> f64 {
 pub fn width_of(file: &LoadedFile) -> f64 {
     let shown = file
         .buffer
-        .rows
-        .iter()
+        .iter_rows()
         .map(|row| match row {
             Row::Head { head_line, .. } => head_line + 1,
             Row::Deleted { base_line } => base_line + 1,
@@ -299,7 +298,7 @@ fn column<V: IntoView + 'static>(
                     file_ptr,
                     file: file.clone(),
                     row,
-                    entry: d.rows[row].clone(),
+                    entry: d.rows[row],
                 })
                 .collect::<Vec<_>>()
         })
@@ -307,7 +306,7 @@ fn column<V: IntoView + 'static>(
 
     let column = dyn_stack(
         move || visible.get(),
-        |item| (item.file_ptr, item.row, item.entry.clone()),
+        |item| (item.file_ptr, item.row, item.entry),
         move |item| row(item.file, item.row, item.entry),
     )
     .style(move |s| {

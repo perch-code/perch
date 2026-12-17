@@ -144,7 +144,7 @@ pub enum Expand {
 /// One row of the document. Hashed, because the gutter keys its rows on
 /// what they are as well as where, so a row that is the same thing after
 /// an edit keeps its view and one that is not is rebuilt.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DocRow {
     /// A display line of the buffer the document is over.
     Line { display: usize, tint: Tint },
@@ -159,9 +159,51 @@ pub enum DocRow {
     /// divider holds: a divider that opens both ways is two rows, Down's
     /// over Up's, as github.com stacks them.
     Divider { run: usize, expand: Expand },
-    /// One of the rows reserved under a line for a card; `row` is which of
-    /// the card's this is.
-    Spacer { card: CardId, row: usize },
+    /// One of the rows reserved under a line for a card; `card` indexes into
+    /// `Doc::cards`, and `row` is which of the card's this is.
+    Spacer { card: u32, row: u32 },
+}
+
+/// Compact internal storage for a row's `Piece` when any row wraps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CompactPiece {
+    from: u32,
+    len: u32,
+    indent: u32,
+}
+
+impl From<Piece> for CompactPiece {
+    fn from(p: Piece) -> Self {
+        Self {
+            from: p.from as u32,
+            len: p.len as u32,
+            indent: p.indent as u32,
+        }
+    }
+}
+
+impl From<CompactPiece> for Piece {
+    fn from(p: CompactPiece) -> Self {
+        Self {
+            from: p.from as usize,
+            len: p.len as usize,
+            indent: p.indent as usize,
+        }
+    }
+}
+
+const NONE_U32: u32 = u32::MAX;
+
+#[inline]
+fn encode_opt(v: Option<usize>) -> u32 {
+    v.and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n != NONE_U32)
+        .unwrap_or(NONE_U32)
+}
+
+#[inline]
+fn decode_opt(v: u32) -> Option<usize> {
+    (v != NONE_U32).then_some(v as usize)
 }
 
 /// The part of its line a row shows: `len` bytes from byte `from` of the
@@ -200,29 +242,30 @@ pub struct Doc {
     pub rows: Vec<DocRow>,
     /// The folds the document was built with, which a divider row indexes.
     pub folds: Vec<Run>,
-    /// The head line each row is, for the rows that are one. A ghost, a
-    /// filler, a divider and a spacer are none.
-    heads: Vec<Option<usize>>,
+    /// The head line each row is, for the rows that are one (`NONE_U32` for
+    /// a ghost, a filler, a divider or a spacer).
+    heads: Vec<u32>,
     /// The base line each row is, when the row shows one: a ghost in the
-    /// stacked layout, or any line of the base side in a split.
-    bases: Vec<Option<usize>>,
+    /// stacked layout, or any line of the base side in a split (`NONE_U32` otherwise).
+    bases: Vec<u32>,
     /// The byte offset each row's text starts at.
-    starts: Vec<usize>,
-    /// The piece of its line each row shows. The whole line, from its
-    /// first byte, for a line that does not wrap.
-    pieces: Vec<Piece>,
+    starts: Vec<u32>,
+    /// The piece of its line each row shows when at least one row wraps.
+    /// Empty when no row wraps (each `DocRow::Line` shows `0..line.len()`
+    /// with zero indent; non-line rows show `Piece::default()`).
+    pieces: Vec<CompactPiece>,
     /// The row each display line of the buffer is on, by display line;
-    /// `None` inside a fold.
-    display_rows: Vec<Option<usize>>,
-    /// The row each head line is on, by head line; `None` inside a fold,
+    /// `NONE_U32` inside a fold.
+    display_rows: Vec<u32>,
+    /// The row each head line is on, by head line; `NONE_U32` inside a fold,
     /// and for every line of a base side, which has no head lines.
-    head_rows: Vec<Option<usize>>,
+    head_rows: Vec<u32>,
     /// Each card the document has rows for, with the row its first
     /// spacer is on, in the order they appear. Built once, so the layer
     /// that draws the cards is not scanning the rows every frame.
     cards: Vec<(CardId, usize)>,
     /// The first divider row for each fold in `folds`, by fold index.
-    fold_rows: Vec<Option<usize>>,
+    fold_rows: Vec<u32>,
 }
 
 impl Doc {
@@ -240,6 +283,11 @@ impl Doc {
         &self.cards
     }
 
+    /// The card id for a `DocRow::Spacer { card, .. }` index.
+    pub fn card_id(&self, idx: u32) -> Option<&CardId> {
+        self.cards.get(idx as usize).map(|(id, _)| id)
+    }
+
     /// The row a card's first spacer is on, if the document has rows for
     /// it. A card under a folded line has none.
     pub fn first_spacer_row(&self, card: &CardId) -> Option<usize> {
@@ -251,10 +299,15 @@ impl Doc {
 
     /// The rows a card has, from its first spacer to past its last.
     pub fn card_span(&self, card: &CardId) -> Option<std::ops::Range<usize>> {
-        let first = self.first_spacer_row(card)?;
+        let (idx, &(_, first)) = self
+            .cards
+            .iter()
+            .enumerate()
+            .find(|(_, (c, _))| c == card)?;
+        let idx = idx as u32;
         let count = self.rows[first..]
             .iter()
-            .take_while(|r| matches!(r, DocRow::Spacer { card: c, .. } if c == card))
+            .take_while(|r| matches!(r, DocRow::Spacer { card: c, .. } if *c == idx))
             .count();
         Some(first..first + count)
     }
@@ -281,7 +334,9 @@ impl Doc {
     /// The byte offset a row's text starts at; the text's length for the
     /// row past the last, so a row's bytes are from its start to the next.
     pub fn offset_of_row(&self, row: usize) -> usize {
-        self.starts.get(row).copied().unwrap_or(self.text.len())
+        self.starts
+            .get(row)
+            .map_or(self.text.len(), |&s| s as usize)
     }
 
     /// The run a divider row stands for, if the row is one.
@@ -325,6 +380,9 @@ impl Doc {
             (DocRow::Divider { run: a, expand: x }, DocRow::Divider { run: b, expand: y }) => {
                 x == y && self.folds.get(*a) == other.folds.get(*b)
             }
+            (DocRow::Spacer { card: a, row: ra }, DocRow::Spacer { card: b, row: rb }) => {
+                ra == rb && self.card_id(*a) == other.card_id(*b)
+            }
             (a, b) => a == b,
         }
     }
@@ -343,6 +401,9 @@ impl Doc {
                 let hidden = |doc: &Doc, run: usize| doc.folds.get(run).map(|r| r.last - r.first);
                 x == y && hidden(self, *a) == hidden(other, *b)
             }
+            (DocRow::Spacer { card: a, row: ra }, DocRow::Spacer { card: b, row: rb }) => {
+                ra == rb && self.card_id(*a) == other.card_id(*b)
+            }
             (a, b) => a == b,
         }
     }
@@ -358,7 +419,21 @@ impl Doc {
 
     /// The part of its line a row shows; see `Piece`.
     pub fn piece(&self, row: usize) -> Piece {
-        self.pieces.get(row).copied().unwrap_or_default()
+        if self.pieces.is_empty() {
+            return match self.rows.get(row) {
+                Some(DocRow::Line { .. }) => Piece {
+                    from: 0,
+                    len: self.line(row).len(),
+                    indent: 0,
+                },
+                _ => Piece::default(),
+            };
+        }
+        self.pieces
+            .get(row)
+            .copied()
+            .map(Piece::from)
+            .unwrap_or_default()
     }
 
     /// The row a line starts on, for any of its rows: the row itself but
@@ -383,8 +458,9 @@ impl Doc {
 
     /// The row a byte offset in the text is on.
     fn row_of_offset(&self, offset: usize) -> usize {
+        let off = offset.min(u32::MAX as usize) as u32;
         self.starts
-            .partition_point(|&start| start <= offset)
+            .partition_point(|&start| start <= off)
             .saturating_sub(1)
     }
 
@@ -503,7 +579,7 @@ impl Doc {
 
     /// The row a display line is on. `None` when the line is folded away.
     pub fn row_of_display(&self, display: usize) -> Option<usize> {
-        self.display_rows.get(display).copied().flatten()
+        self.display_rows.get(display).copied().and_then(decode_opt)
     }
 
     /// The divider rows standing for the fold that hides `display`, when
@@ -514,7 +590,7 @@ impl Doc {
         if display < run.first || display > run.last {
             return None;
         }
-        let first = self.fold_rows.get(i).copied().flatten()?;
+        let first = self.fold_rows.get(i).copied().and_then(decode_opt)?;
         self.divider_span(first)
     }
 
@@ -526,18 +602,18 @@ impl Doc {
         self.display_rows
             .get(display..)?
             .iter()
-            .find_map(|row| *row)
+            .find_map(|&row| decode_opt(row))
     }
 
     /// The head line a row is. `None` for a ghost, and for every row that
     /// is no line.
     pub fn head_line(&self, row: usize) -> Option<usize> {
-        self.heads.get(row).copied().flatten()
+        self.heads.get(row).copied().and_then(decode_opt)
     }
 
     /// The row a head line is on. `None` when the line is folded away.
     pub fn row_of_head(&self, head_line: usize) -> Option<usize> {
-        self.head_rows.get(head_line).copied().flatten()
+        self.head_rows.get(head_line).copied().and_then(decode_opt)
     }
 
     /// Where a byte offset in the text lands in the head file, as line and
@@ -551,7 +627,7 @@ impl Doc {
     /// The base line a row is, when it shows one: a ghost in the stacked
     /// layout, or a line of the base side in a split.
     pub fn base_line(&self, row: usize) -> Option<usize> {
-        self.bases.get(row).copied().flatten()
+        self.bases.get(row).copied().and_then(decode_opt)
     }
 
     /// Where a byte offset in the text lands in the base file, as line and
@@ -586,10 +662,12 @@ struct Builder {
     text: String,
     rows: Vec<DocRow>,
     folds: Vec<Run>,
-    heads: Vec<Option<usize>>,
-    bases: Vec<Option<usize>>,
-    starts: Vec<usize>,
-    pieces: Vec<Piece>,
+    heads: Vec<u32>,
+    bases: Vec<u32>,
+    starts: Vec<u32>,
+    pieces: Vec<CompactPiece>,
+    cards: Vec<(CardId, usize)>,
+    has_wraps: bool,
 }
 
 impl Builder {
@@ -601,7 +679,39 @@ impl Builder {
             heads: Vec::with_capacity(rows),
             bases: Vec::with_capacity(rows),
             starts: Vec::with_capacity(rows),
-            pieces: Vec::with_capacity(rows),
+            pieces: Vec::new(),
+            cards: Vec::new(),
+            has_wraps: false,
+        }
+    }
+
+    /// Populate `self.pieces` for all rows already pushed once the first
+    /// wrapped (or split-leveled) row arrives.
+    fn enable_pieces(&mut self) {
+        if self.has_wraps {
+            return;
+        }
+        self.has_wraps = true;
+        let len = self.rows.len();
+        self.pieces.reserve(len);
+        for r in 0..len {
+            let piece = match self.rows[r] {
+                DocRow::Line { .. } => {
+                    let start = self.starts[r] as usize;
+                    let end = if r + 1 < len {
+                        (self.starts[r + 1] as usize) - 1
+                    } else {
+                        self.text.len()
+                    };
+                    CompactPiece {
+                        from: 0,
+                        len: (end - start) as u32,
+                        indent: 0,
+                    }
+                }
+                _ => CompactPiece::default(),
+            };
+            self.pieces.push(piece);
         }
     }
 
@@ -622,13 +732,15 @@ impl Builder {
         if !self.rows.is_empty() {
             self.text.push('\n');
         }
-        self.starts.push(self.text.len());
+        self.starts.push(self.text.len() as u32);
         self.text.push_str(indent);
         self.text.push_str(text);
         self.rows.push(row);
-        self.heads.push(head);
-        self.bases.push(base);
-        self.pieces.push(piece);
+        self.heads.push(encode_opt(head));
+        self.bases.push(encode_opt(base));
+        if self.has_wraps {
+            self.pieces.push(piece.into());
+        }
     }
 
     /// A line, on as many rows as `columns` wide rows take, or on one when
@@ -646,6 +758,9 @@ impl Builder {
             Some(columns) => wrap::breaks(line, columns),
             None => (Vec::new(), 0),
         };
+        if !breaks.is_empty() {
+            self.enable_pieces();
+        }
         let mut from = 0;
         for (i, to) in breaks.iter().copied().chain([line.len()]).enumerate() {
             let (row, indent) = if i == 0 {
@@ -685,6 +800,9 @@ impl Builder {
         let Some((display, tint, text, head, base)) = line else {
             return self.fill_to(from, rows);
         };
+        if self.rows.len() < from + rows {
+            self.enable_pieces();
+        }
         let piece = Piece {
             from: text.len(),
             len: 0,
@@ -699,10 +817,16 @@ impl Builder {
     fn push_spacers<'a>(&mut self, cards: impl Iterator<Item = &'a Card>) -> usize {
         let mut pushed = 0;
         for card in cards {
+            if card.rows == 0 {
+                continue;
+            }
+            let card_idx = self.cards.len() as u32;
+            let first_row = self.rows.len();
+            self.cards.push((card.id.clone(), first_row));
             for row in 0..card.rows {
                 self.push(DocRow::Spacer {
-                    card: card.id.clone(),
-                    row,
+                    card: card_idx,
+                    row: row as u32,
                 });
             }
             pushed += card.rows;
@@ -733,39 +857,34 @@ impl Builder {
             })
             .max();
         let mut display_rows = match max_display {
-            Some(max) => vec![None; max + 1],
+            Some(max) => vec![NONE_U32; max + 1],
             None => Vec::new(),
         };
         for (row, entry) in self.rows.iter().enumerate() {
             if let DocRow::Line { display, .. } = entry {
-                display_rows[*display] = Some(row);
+                display_rows[*display] = row as u32;
             }
         }
         // A wrapped line is on the row it starts on.
-        let max_head = self.heads.iter().filter_map(|h| *h).max();
+        let max_head = self.heads.iter().filter_map(|&h| decode_opt(h)).max();
         let mut head_rows = match max_head {
-            Some(max) => vec![None; max + 1],
+            Some(max) => vec![NONE_U32; max + 1],
             None => Vec::new(),
         };
-        for (row, head) in self.heads.iter().enumerate() {
-            if let Some(head) = head {
-                head_rows[*head].get_or_insert(row);
+        for (row, &head) in self.heads.iter().enumerate() {
+            if let Some(head) = decode_opt(head) {
+                if head_rows[head] == NONE_U32 {
+                    head_rows[head] = row as u32;
+                }
             }
         }
-        let cards = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(row, entry)| match entry {
-                DocRow::Spacer { card, row: 0 } => Some((card.clone(), row)),
-                _ => None,
-            })
-            .collect();
-        let mut fold_rows = vec![None; self.folds.len()];
+        let mut fold_rows = vec![NONE_U32; self.folds.len()];
         for (row, entry) in self.rows.iter().enumerate() {
             if let DocRow::Divider { run, .. } = entry {
                 if let Some(slot) = fold_rows.get_mut(*run) {
-                    slot.get_or_insert(row);
+                    if *slot == NONE_U32 {
+                        *slot = row as u32;
+                    }
                 }
             }
         }
@@ -779,7 +898,7 @@ impl Builder {
             pieces: self.pieces,
             display_rows,
             head_rows,
-            cards,
+            cards: self.cards,
             fold_rows,
         }
     }
@@ -808,8 +927,7 @@ fn tint_of(row: Row) -> Tint {
 /// head's lines in order, so the table is the head rows' positions.
 fn display_of_heads(buffer: &DisplayBuffer) -> Vec<usize> {
     buffer
-        .rows
-        .iter()
+        .iter_rows()
         .enumerate()
         .filter_map(|(display, row)| row.head_line().map(|_| display))
         .collect()
@@ -851,7 +969,7 @@ pub fn build(buffer: &DisplayBuffer, folds: &[Run], cards: &[Card], columns: Opt
             display = run.last + 1;
             continue;
         }
-        let row = buffer.rows[display];
+        let row = buffer.row(display).expect("display row in bounds");
         let base = match row {
             Row::Deleted { base_line } => Some(base_line),
             Row::Head { .. } => None,
@@ -891,8 +1009,24 @@ pub fn build(buffer: &DisplayBuffer, folds: &[Run], cards: &[Card], columns: Opt
 /// With `columns`, each side's lines longer than that go on rows of their
 /// own, and the line beside a wrapped one has blank rows under it to
 /// match, so a row on one side is still the row beside it on the other.
-pub fn build_split(
-    alignment: &[(Option<usize>, Option<usize>)],
+pub trait AlignmentLine: Copy {
+    fn zero_based(self) -> Option<usize>;
+}
+
+impl AlignmentLine for usize {
+    fn zero_based(self) -> Option<usize> {
+        self.checked_sub(1)
+    }
+}
+
+impl AlignmentLine for std::num::NonZeroU32 {
+    fn zero_based(self) -> Option<usize> {
+        Some(self.get() as usize - 1)
+    }
+}
+
+pub fn build_split<L: AlignmentLine>(
+    alignment: &[(Option<L>, Option<L>)],
     base: &str,
     buffer: &DisplayBuffer,
     folds: &[Run],
@@ -905,9 +1039,9 @@ pub fn build_split(
     // The display line of each ghost, by base line, so a card under a ghost
     // finds the row the ghost's base line is on.
     let mut display_of_ghost = std::collections::HashMap::new();
-    for (display, row) in buffer.rows.iter().enumerate() {
+    for (display, row) in buffer.iter_rows().enumerate() {
         if let Row::Deleted { base_line } = row {
-            display_of_ghost.insert(*base_line, display);
+            display_of_ghost.insert(base_line, display);
         }
     }
 
@@ -933,8 +1067,8 @@ pub fn build_split(
     let mut skip_to: Option<usize> = None;
 
     for &(base_line, head_line) in alignment {
-        let base_line = base_line.and_then(|n| n.checked_sub(1));
-        let head_line = head_line.and_then(|n| n.checked_sub(1));
+        let base_line = base_line.and_then(AlignmentLine::zero_based);
+        let head_line = head_line.and_then(AlignmentLine::zero_based);
         let display = head_line.and_then(|h| display_of_head.get(h).copied());
 
         if let Some(display) = display {
@@ -1170,7 +1304,7 @@ pub fn hunks_below(buffer: &DisplayBuffer, folds: &[Run]) -> Vec<Option<HunkRang
     let mut before = Vec::with_capacity(buffer.len() + 1);
     let (mut old, mut new) = (0, 0);
     before.push((old, new));
-    for row in &buffer.rows {
+    for row in buffer.iter_rows() {
         match row {
             Row::Deleted { .. } => old += 1,
             Row::Head {
@@ -1257,7 +1391,8 @@ pub fn runs(buffer: &DisplayBuffer, anchors: &[(usize, usize)]) -> Vec<Run> {
         }
     }
     let foldable = |display: usize| {
-        buffer.rows[display].status() == Some(LineStatus::Unchanged) && !anchored[display]
+        buffer.row(display).and_then(Row::status) == Some(LineStatus::Unchanged)
+            && !anchored[display]
     };
 
     let mut out = Vec::new();
@@ -1536,7 +1671,7 @@ mod tests {
         // a, ghost(b), B, c, ghost(d).
         let b = buffer("a\nb\nc\nd\n", "a\nB\nc\n");
         let doc = build(&b, &[], &[], None);
-        assert_eq!(doc.text, b.text);
+        assert_eq!(doc.text, &*b.text);
         assert_eq!(
             doc.rows,
             vec![
@@ -1807,10 +1942,11 @@ mod tests {
             assert_eq!(
                 doc.rows[3 + row],
                 DocRow::Spacer {
-                    card: card.id.clone(),
-                    row
+                    card: 0,
+                    row: row as u32
                 }
             );
+            assert_eq!(doc.card_id(0), Some(&card.id));
             assert_eq!(doc.text.lines().nth(3 + row), Some(""));
         }
         assert_eq!(doc.rows[6], line(3, Tint::Plain));
@@ -1859,27 +1995,11 @@ mod tests {
         let doc = build(&b, &[], &[first.clone(), second.clone()], None);
         assert_eq!(doc.len(), b.len() + 3);
         assert_eq!(doc.rows[2], line(2, Tint::Plain));
-        assert_eq!(
-            doc.rows[3],
-            DocRow::Spacer {
-                card: first.id.clone(),
-                row: 0
-            }
-        );
-        assert_eq!(
-            doc.rows[4],
-            DocRow::Spacer {
-                card: first.id.clone(),
-                row: 1
-            }
-        );
-        assert_eq!(
-            doc.rows[5],
-            DocRow::Spacer {
-                card: second.id.clone(),
-                row: 0
-            }
-        );
+        assert_eq!(doc.rows[3], DocRow::Spacer { card: 0, row: 0 });
+        assert_eq!(doc.rows[4], DocRow::Spacer { card: 0, row: 1 });
+        assert_eq!(doc.rows[5], DocRow::Spacer { card: 1, row: 0 });
+        assert_eq!(doc.card_id(0), Some(&first.id));
+        assert_eq!(doc.card_id(1), Some(&second.id));
         assert_eq!(doc.rows[6], line(3, Tint::Plain));
         assert_eq!(
             doc.cards(),
@@ -2025,8 +2145,8 @@ mod tests {
             "    call(first_argument, second_argument, third_argument);"
         );
         // Unwrapped, the same buffer is the buffer.
-        assert_eq!(build(&b, &[], &[], None).text, b.text);
-        assert_eq!(build(&b, &[], &[], Some(80)).text, b.text);
+        assert_eq!(build(&b, &[], &[], None).text, &*b.text);
+        assert_eq!(build(&b, &[], &[], Some(80)).text, &*b.text);
     }
 
     #[test]
@@ -2062,7 +2182,7 @@ mod tests {
         let b = long_line();
         let doc = build(&b, &[], &[], Some(30));
         let whole = doc.copy(0, doc.text.len());
-        assert_eq!(whole, b.text, "the ghost and all, one line each");
+        assert_eq!(whole, &*b.text, "the ghost and all, one line each");
         let call = doc.copy(doc.offset_of_row(2), doc.offset_of_row(5));
         assert_eq!(
             call,
@@ -2304,13 +2424,8 @@ mod tests {
             .iter()
             .position(|r| matches!(r, DocRow::Spacer { .. }))
             .unwrap();
-        assert_eq!(
-            right.rows[spacer + 1],
-            DocRow::Spacer {
-                card: CardId::Thread("gh-7".into()),
-                row: 1
-            }
-        );
+        assert_eq!(right.rows[spacer + 1], DocRow::Spacer { card: 0, row: 1 });
+        assert_eq!(right.card_id(0), Some(&CardId::Thread("gh-7".into())));
         assert_eq!(
             left.rows[spacer..spacer + 2],
             [DocRow::Filler, DocRow::Filler],
@@ -2345,10 +2460,7 @@ mod tests {
             rows: 1,
             side,
         };
-        let spacer = DocRow::Spacer {
-            card: CardId::Composer,
-            row: 0,
-        };
+        let spacer = DocRow::Spacer { card: 0, row: 0 };
         let lines = [
             line(0, Tint::Plain),
             line(1, Tint::Deleted),
@@ -2362,11 +2474,13 @@ mod tests {
         assert_eq!(left.rows[3], DocRow::Filler);
         assert_eq!(right.rows[..3], fillers);
         assert_eq!(right.rows[3], spacer);
+        assert_eq!(right.card_id(0), Some(&CardId::Composer));
 
         // On c, the base's: its rows are on the left.
         let (left, right) = build_split(&alignment, base, &b, &[], &[card(Side::Left)], None);
         assert_eq!(left.rows[..3], lines);
         assert_eq!(left.rows[3], spacer);
+        assert_eq!(left.card_id(0), Some(&CardId::Composer));
         assert_eq!(right.rows[..3], fillers);
         assert_eq!(right.rows[3], DocRow::Filler);
         let stacked = build(
@@ -2380,13 +2494,8 @@ mod tests {
             }],
             None,
         );
-        assert_eq!(
-            stacked.rows[3],
-            DocRow::Spacer {
-                card: CardId::Composer,
-                row: 0
-            }
-        );
+        assert_eq!(stacked.rows[3], DocRow::Spacer { card: 0, row: 0 });
+        assert_eq!(stacked.card_id(0), Some(&CardId::Composer));
     }
 
     #[test]
@@ -2413,20 +2522,6 @@ mod tests {
             rows: 1,
             side: Side::Right,
         };
-        let spacers = [
-            DocRow::Spacer {
-                card: CardId::Thread("t1".into()),
-                row: 0,
-            },
-            DocRow::Spacer {
-                card: CardId::Thread("t1".into()),
-                row: 1,
-            },
-            DocRow::Spacer {
-                card: CardId::Thread("gh-9".into()),
-                row: 0,
-            },
-        ];
         let (left, right) = build_split(
             &alignment,
             base,
@@ -2439,21 +2534,43 @@ mod tests {
             left.rows[..2],
             [line(0, Tint::Plain), line(1, Tint::Deleted)]
         );
-        assert_eq!(left.rows[2..4], spacers[..2]);
+        assert_eq!(
+            left.rows[2..4],
+            [
+                DocRow::Spacer { card: 0, row: 0 },
+                DocRow::Spacer { card: 0, row: 1 },
+            ]
+        );
         assert_eq!(left.rows[4], line(2, Tint::Plain));
         assert_eq!(
             right.rows[..2],
             [line(0, Tint::Plain), line(2, Tint::Modified)]
         );
-        assert_eq!(right.rows[2..4], [spacers[2].clone(), DocRow::Filler]);
+        assert_eq!(
+            right.rows[2..4],
+            [DocRow::Spacer { card: 0, row: 0 }, DocRow::Filler]
+        );
         assert_eq!(right.rows[4], line(3, Tint::Plain));
         assert_eq!(left.len(), right.len());
         assert_eq!(left.cards(), &[(CardId::Thread("t1".into()), 2)]);
         assert_eq!(right.cards(), &[(CardId::Thread("gh-9".into()), 2)]);
         let stacked = build(&b, &[], &[under_ghost, under_line], None);
-        assert_eq!(stacked.rows[2..4], spacers[..2]);
+        assert_eq!(
+            stacked.rows[2..4],
+            [
+                DocRow::Spacer { card: 0, row: 0 },
+                DocRow::Spacer { card: 0, row: 1 },
+            ]
+        );
         assert_eq!(stacked.rows[4], line(2, Tint::Modified));
-        assert_eq!(stacked.rows[5], spacers[2]);
+        assert_eq!(stacked.rows[5], DocRow::Spacer { card: 1, row: 0 });
+        assert_eq!(
+            stacked.cards(),
+            &[
+                (CardId::Thread("t1".into()), 2),
+                (CardId::Thread("gh-9".into()), 5),
+            ]
+        );
     }
 
     // Runs.
@@ -3051,7 +3168,7 @@ mod tests {
         reveals.add(a, z);
         let doc = folded(&b, &reveals);
         assert_eq!(doc.hidden_lines(), 0);
-        assert_eq!(doc.text, b.text);
+        assert_eq!(doc.text, &*b.text);
         assert_eq!(doc.len(), b.len());
 
         // Reset: back to the default.

@@ -536,6 +536,10 @@ pub enum Command {
     DocumentHighlight {
         token: u64,
         symbol: crate::review::model::Symbol,
+        #[serde(
+            default,
+            deserialize_with = "crate::review::model::deserialize_highlight_file"
+        )]
         file: Option<Arc<crate::review::model::LoadedFile>>,
     },
     /// A file's outline, as the blocks its first lines pin over the code
@@ -1191,8 +1195,8 @@ pub enum Event {
         repo: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_app_avatar: bool,
-        #[serde(with = "crate::wire::bytes")]
-        bytes: Vec<u8>,
+        #[serde(with = "crate::wire::bytes::shared")]
+        bytes: Arc<[u8]>,
     },
     /// What GitHub said of who a login is.
     Profile {
@@ -1264,12 +1268,12 @@ pub enum Event {
         query: String,
         page: u32,
         poll: bool,
-        result: Result<perch_forge::BrowsePage, String>,
+        result: Result<Box<perch_forge::BrowsePage>, String>,
     },
     /// Add repository put this one in the config.
     RepositoryAdded(RepoKey),
     /// A Work run asks the reader something.
-    ApprovalRequested(ApprovalView),
+    ApprovalRequested(Box<ApprovalView>),
     /// Every request waiting on the reader, oldest first, in a resync:
     /// it replaces the cards a window has.
     Approvals(Vec<ApprovalView>),
@@ -1352,15 +1356,15 @@ pub enum Event {
     Done(String),
     /// The agents config.toml names, as discovery found them, for the
     /// pickers: at startup and whenever either changes.
-    AgentConfig(perch_core::AgentConfig),
+    AgentConfig(Box<perch_core::AgentConfig>),
     /// config.toml as written, for the Settings page: at startup, after
     /// each write, and when an edit made outside Perch is noticed.
-    Settings(SettingsFile),
+    Settings(Box<SettingsFile>),
     SettingsWritten(u64),
     /// Who decides Work requests, whenever config or a pick changes it.
-    WorkApprovals(WorkApprovals),
+    WorkApprovals(Box<WorkApprovals>),
     /// How much of each CLI's plan limits is used, whenever that changes.
-    Usage(perch_agent::usage::Board),
+    Usage(Box<perch_agent::usage::Board>),
     /// Every thread on an item. Whole, like `Items`.
     CommentThreads {
         item_id: String,
@@ -1405,11 +1409,11 @@ pub enum Event {
     },
     /// One durable state change, sent after it has committed.
     AgentRunUpdated {
-        run: RunRecord,
+        run: Box<RunRecord>,
     },
     /// The selected run and its ordered persisted activity.
     AgentRunDetail {
-        run: RunRecord,
+        run: Box<RunRecord>,
         events: Vec<RunEventRecord>,
         has_more: bool,
     },
@@ -1429,7 +1433,7 @@ pub enum Event {
         /// True when resolving the attempt first installed a different
         /// owner's live view, which becomes this history load's rollback.
         owner_changed: bool,
-        summary: crate::review::model::ReviewGroupSummary,
+        summary: Box<crate::review::model::ReviewGroupSummary>,
     },
     AgentReviewNavigationFailed {
         item_id: String,
@@ -1444,12 +1448,12 @@ pub enum Event {
     },
     /// An archive or delete stopped short of losing something git cannot
     /// bring back, and asks first.
-    ConfirmLoss(LossPrompt),
+    ConfirmLoss(Box<LossPrompt>),
     /// How a branch stands for a pull request, or why that couldn't be
     /// read.
     PullRequestReadiness {
         item_id: String,
-        readiness: Result<PullRequestReadiness, String>,
+        readiness: Result<Box<PullRequestReadiness>, String>,
     },
     /// The branches a pull request from the item could go into.
     PullRequestBases {
@@ -1528,11 +1532,11 @@ pub enum Event {
     },
     ReviewGroupUpdated {
         item_id: String,
-        summary: crate::review::model::ReviewGroupSummary,
+        summary: Box<crate::review::model::ReviewGroupSummary>,
     },
     ReviewFindingUpdated {
         item_id: String,
-        summary: crate::review::model::ReviewFindingSummary,
+        summary: Box<crate::review::model::ReviewFindingSummary>,
     },
     ReviewLaunchFailed {
         item_id: String,
@@ -4825,7 +4829,7 @@ fn watch_usage(
     tokio::spawn(async move {
         loop {
             let now = board.borrow_and_update().clone();
-            if events.send(Event::Usage(now)).is_err() {
+            if events.send(Event::Usage(Box::new(now))).is_err() {
                 return;
             }
             if board.changed().await.is_err() {
@@ -4926,6 +4930,7 @@ impl Engine {
             .map_err(std::io::Error::other)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
+            .max_blocking_threads(32)
             .enable_all()
             .build()?;
         let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
@@ -5077,7 +5082,7 @@ async fn run(
                     "No coding agent found. Install Claude Code, Codex, agy (Gemini) or OpenCode, or set agent.binary in config.toml.".into(),
                 ));
             }
-            let _ = events.send(Event::AgentConfig(agent.redacted_for_wire()));
+            let _ = events.send(Event::AgentConfig(Box::new(agent.redacted_for_wire())));
             agent
         })
     };
@@ -5531,7 +5536,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                         query,
                         page,
                         poll,
-                        result,
+                        result: result.map(Box::new),
                     });
                 });
             }
@@ -5716,9 +5721,10 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
                     let readiness = open_pull::readiness(&ctx, &item_id, base).await;
-                    let _ = ctx
-                        .events
-                        .send(Event::PullRequestReadiness { item_id, readiness });
+                    let _ = ctx.events.send(Event::PullRequestReadiness {
+                        item_id,
+                        readiness: readiness.map(Box::new),
+                    });
                 });
             }
             Command::PullRequestBases { item_id } => {
@@ -6580,6 +6586,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                         navigation_requests.clone(),
                         path.clone(),
                         navigation_id,
+                        ctx.host.is_some(),
                     )
                     .await
                     {
@@ -6607,6 +6614,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 let events = ctx.events.clone();
                 let language_servers = language_servers.clone();
                 let navigation_requests = ctx.navigation_requests.clone();
+                let wire_only = ctx.host.is_some();
                 tokio::spawn(async move {
                     if open_outside_file(
                         checkout.clone(),
@@ -6615,6 +6623,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                         navigation_requests.clone(),
                         path.clone(),
                         navigation_id,
+                        wire_only,
                     )
                     .await
                     {
@@ -7656,7 +7665,7 @@ struct PrivateAvatar {
     provider: perch_core::ForgeId,
     version: perch_forge::CredentialVersion,
     url: String,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
 }
 
 /// Registry and wire snapshot for the same configuration and credentials.
@@ -7943,7 +7952,9 @@ struct Ctx {
     /// poll until [`RUN_LOOKS`] have.
     run_misses: Arc<std::sync::Mutex<std::collections::HashMap<(String, Timestamp), u32>>>,
     /// Subjects queried for participants at their current update time.
-    asked_participants: Arc<std::sync::Mutex<std::collections::HashSet<ParticipantLookup>>>,
+    #[allow(clippy::type_complexity)]
+    asked_participants:
+        Arc<std::sync::Mutex<std::collections::HashMap<(RepoKey, ItemKind, u64), Timestamp>>>,
     /// What those looks found, the latest for each subject: sent whole to
     /// a client that resyncs, since it is not asked after again.
     participants: Arc<std::sync::Mutex<ParticipantsFound>>,
@@ -8085,7 +8096,7 @@ impl Ctx {
     fn send_work_approvals(&self) {
         let _ = self
             .events
-            .send(Event::WorkApprovals(self.work_approvals()));
+            .send(Event::WorkApprovals(Box::new(self.work_approvals())));
     }
 
     fn config(&self) -> Arc<Config> {
@@ -9448,6 +9459,7 @@ impl Ctx {
     /// fails gives back its subjects and those of the requests after it,
     /// which were never sent, so the next look asks after them again.
     fn look_at_participants(&self, subjects: Vec<ParticipantLookup>) {
+        const PARTICIPANT_CACHE_LIMIT: usize = 2048;
         let connections = self.forge_connections();
         let mut groups = std::collections::BTreeMap::<perch_core::ForgeId, Vec<_>>::new();
         {
@@ -9462,9 +9474,15 @@ impl Ctx {
                 else {
                     continue;
                 };
-                if asked.insert(subject.clone()) {
-                    groups.entry(forge.id().clone()).or_default().push(subject);
+                let key = (subject.0.clone(), subject.1, subject.2);
+                if asked.get(&key) == Some(&subject.3) {
+                    continue;
                 }
+                if asked.len() >= PARTICIPANT_CACHE_LIMIT && !asked.contains_key(&key) {
+                    asked.clear();
+                }
+                asked.insert(key, subject.3);
+                groups.entry(forge.id().clone()).or_default().push(subject);
             }
         }
         for (owner, wanted) in groups {
@@ -9494,6 +9512,9 @@ impl Ctx {
                             && ctx
                                 .with_current_forges(&connections, || {
                                     if let Ok(mut known) = ctx.participants.lock() {
+                                        if known.len() + rows.len() > PARTICIPANT_CACHE_LIMIT {
+                                            known.clear();
+                                        }
                                         known.extend(rows.iter().cloned());
                                     }
                                     let _ = ctx.events.send(Event::Participants(rows.clone()));
@@ -9516,8 +9537,11 @@ impl Ctx {
                     }
                     ctx.with_current_forges(&connections, || {
                         if let Ok(mut asked) = ctx.asked_participants.lock() {
-                            for subject in &wanted[i * SUBJECTS_PER_LOOK..] {
-                                asked.remove(subject);
+                            for (repo, kind, number, ts) in &wanted[i * SUBJECTS_PER_LOOK..] {
+                                let key = (repo.clone(), *kind, *number);
+                                if asked.get(&key) == Some(ts) {
+                                    asked.remove(&key);
+                                }
                             }
                         }
                     });
@@ -10611,11 +10635,11 @@ fn send_standing_state(standing: Standing, events: &EventSender<Event>) -> Seede
         cache,
     } = standing;
     let _ = events.send(Event::Repos(config.declared_repos()));
-    let _ = events.send(Event::WorkApprovals(approvals));
+    let _ = events.send(Event::WorkApprovals(Box::new(approvals)));
     let _ = events.send(Event::WorkDefaults(config.work.clone()));
     let _ = events.send(Event::GithubHosts(config.github_hosts()));
     if let Some(file) = settings {
-        let _ = events.send(Event::Settings(file));
+        let _ = events.send(Event::Settings(Box::new(file)));
     }
     send_trusted_servers(cache, events);
     let routes = NotificationRoutes::new(config, drivers);
@@ -10709,9 +10733,9 @@ fn send_standing(ctx: &Ctx) {
         )
     });
     drop(publishing);
-    let _ = ctx
-        .events
-        .send(Event::AgentConfig(config.agent.redacted_for_wire()));
+    let _ = ctx.events.send(Event::AgentConfig(Box::new(
+        config.agent.redacted_for_wire(),
+    )));
     // Each subject is asked after once, so a client that connects after
     // the look hears what it found only from here.
     let participants: Vec<_> = ctx
@@ -10735,7 +10759,7 @@ fn send_standing(ctx: &Ctx) {
         let _ = ctx.events.send(Event::Participants(participants));
     }
     let usage = perch_agent::usage::subscribe().borrow().clone();
-    let _ = ctx.events.send(Event::Usage(usage));
+    let _ = ctx.events.send(Event::Usage(Box::new(usage)));
     // Requests a run asked while this client was away, or before it
     // came, still waiting: its cards, which it can answer.
     ctx.send_pending_approvals();
@@ -11010,7 +11034,7 @@ async fn view_review_attempt_owner(ctx: &Ctx, item_id: &str, attempt_id: &str, r
                 attempt_id: attempt_id.to_string(),
                 request_id,
                 owner_changed: !owner_was_open,
-                summary,
+                summary: Box::new(summary),
             });
         })
         .is_some();
@@ -11106,7 +11130,7 @@ fn send_agent_runs_from_cache(
             Ok(Some(summary)) => {
                 let _ = events.send(Event::ReviewGroupUpdated {
                     item_id: summary.group.item_id.clone(),
-                    summary,
+                    summary: Box::new(summary),
                 });
             }
             Ok(None) => {}
@@ -11199,7 +11223,7 @@ fn send_agent_run_detail(ctx: &Ctx, run_id: &str) {
         }
     };
     let _ = ctx.events.send(Event::AgentRunDetail {
-        run,
+        run: Box::new(run),
         events,
         has_more,
     });
@@ -12058,11 +12082,11 @@ async fn delete_item(ctx: &Ctx, id: &str, accept_loss: bool) -> Result<(), Strin
                 }
             };
             if commits > 0 {
-                let _ = ctx.events.send(Event::ConfirmLoss(LossPrompt {
+                let _ = ctx.events.send(Event::ConfirmLoss(Box::new(LossPrompt {
                     item_id: id.to_string(),
                     branch: checkout.branch.clone(),
                     commits,
-                }));
+                })));
                 return Ok(());
             }
         }
@@ -23275,7 +23299,7 @@ async fn on_approval(
         let _ = ctx
             .events
             .for_window(NO_WINDOW)
-            .send(Event::ApprovalRequested(view));
+            .send(Event::ApprovalRequested(Box::new(view)));
     }
     let wait = ctx.approval_wait();
     let ctx = ctx.clone();
@@ -23459,7 +23483,9 @@ fn record_approval_step(ctx: &Ctx, run_id: &str, step: &str, summary: &str, ok: 
         updated = append_stored_event(ctx, run_id, &format!("{step}-result"), result);
     }
     if let Ok(run) = updated {
-        let _ = ctx.events.send(Event::AgentRunUpdated { run });
+        let _ = ctx
+            .events
+            .send(Event::AgentRunUpdated { run: Box::new(run) });
     }
 }
 
@@ -23524,7 +23550,9 @@ async fn record_work(ctx: &Ctx, run: &RunRecord, side: WorkSide) {
         Some(run)
     });
     if let Some(Some(run)) = updated {
-        let _ = ctx.events.send(Event::AgentRunUpdated { run });
+        let _ = ctx
+            .events
+            .send(Event::AgentRunUpdated { run: Box::new(run) });
     }
 }
 
@@ -24353,7 +24381,9 @@ async fn execute_question(
             );
             match persisted {
                 Ok(run) => {
-                    let _ = ctx.events.send(Event::AgentRunUpdated { run });
+                    let _ = ctx
+                        .events
+                        .send(Event::AgentRunUpdated { run: Box::new(run) });
                 }
                 Err(persist_error) => {
                     tracing::warn!(run = %run.id, %persist_error, "could not persist spawn failure");
@@ -24446,7 +24476,9 @@ async fn execute_question(
                         steps.notify_one();
                     }
                     run = updated;
-                    let _ = ctx.events.send(Event::AgentRunUpdated { run: run.clone() });
+                    let _ = ctx.events.send(Event::AgentRunUpdated {
+                        run: Box::new(run.clone()),
+                    });
                     let _ = ctx.events.send(Event::AgentStep {
                         run_id: run.id.clone(),
                         thread_id: thread.id.clone(),
@@ -24644,7 +24676,7 @@ async fn execute_question(
             },
             body: final_text,
             created_at: Timestamp::now(),
-            run: Some(final_run.clone()),
+            run: Some(Box::new(final_run.clone())),
             remote_id: None,
             handle: None,
             html_url: None,
@@ -24665,7 +24697,7 @@ async fn execute_question(
         }
     }
     let _ = ctx.events.send(Event::AgentRunUpdated {
-        run: final_run.clone(),
+        run: Box::new(final_run.clone()),
     });
     ctx.runs.finish(lease);
     tracing::info!(thread = %thread.id, run = %final_run.id, status = final_run.status.name(), steps = final_run.steps.len(), "run ended");
@@ -24703,7 +24735,9 @@ fn steer_run(ctx: &Ctx, run_id: &str, text: String) {
                 run_id: run_id.to_string(),
                 text: text.clone(),
             });
-            let _ = ctx.events.send(Event::AgentRunUpdated { run });
+            let _ = ctx
+                .events
+                .send(Event::AgentRunUpdated { run: Box::new(run) });
             ctx.runs.steer(run_id, &text);
         }
         Err(error) => match ctx.runs.load(run_id) {
@@ -25571,7 +25605,7 @@ struct Shown {
     /// The head side as the scope has it: under a commit, the index or a
     /// run, not the disk's. `None` for a deletion, or a file of a language
     /// no server reads.
-    text: Option<String>,
+    text: Option<Arc<str>>,
     /// The scope generation it was loaded under.
     scope_gen: u64,
 }
@@ -25605,6 +25639,11 @@ async fn load_code_preview(
                 None => return CodePreviewAnswer::Unavailable,
             }
         } else {
+            if let Ok(meta) = tokio::fs::metadata(path).await {
+                if meta.is_file() && meta.len() > MAX_FILE_BYTES as u64 {
+                    return CodePreviewAnswer::Unavailable;
+                }
+            }
             tokio::fs::read(path).await
         };
         let Ok(bytes) = read else {
@@ -25692,7 +25731,13 @@ async fn load_code_preview(
             }
         }
     } else {
-        let Ok(bytes) = tokio::fs::read(checkout.worktree.join(path)).await else {
+        let full = checkout.worktree.join(path);
+        if let Ok(meta) = tokio::fs::metadata(&full).await {
+            if meta.is_file() && meta.len() > MAX_FILE_BYTES as u64 {
+                return CodePreviewAnswer::Unavailable;
+            }
+        }
+        let Ok(bytes) = tokio::fs::read(full).await else {
             return CodePreviewAnswer::Unavailable;
         };
         if bytes.len() > MAX_FILE_BYTES {
@@ -25743,6 +25788,7 @@ async fn open_file(
     navigation_requests: Arc<NavigationRequests>,
     path: String,
     navigation_id: u64,
+    wire_only: bool,
 ) -> Option<Shown> {
     let Some((checkout, changed, scope, item_id, scope_gen)) = navigation_requests
         .with_current(navigation_id, || {
@@ -25858,19 +25904,36 @@ async fn open_file(
         .and_then(|f| f.head_blob.clone())
         .unwrap_or_default();
     // A deletion shows no head, and a file no server reads needs none.
+    let head_arc: Arc<str> = Arc::from(head);
     let shown = Shown {
         text: (status != Some(perch_git::ChangeStatus::Deleted)
             && perch_lsp::ServerKind::for_path(&path).is_some())
-        .then(|| head.clone()),
+        .then(|| head_arc.clone()),
         scope_gen,
     };
 
-    // Parsing and diffing are CPU work; keep them off the async runtime's
-    // reactor threads.
-    let loaded = tokio::task::spawn_blocking(move || {
-        build_loaded_file(path, head, base, status, binary, scope, blob)
-    })
-    .await;
+    let loaded = if wire_only {
+        if binary {
+            Ok(crate::review::model::LoadedFile::truncated(
+                path,
+                "This file is binary and has no text to show.",
+                status,
+                scope,
+                blob,
+            ))
+        } else {
+            Ok(crate::review::model::LoadedFile::wire_raw(
+                path, head_arc, base, status, false, scope, blob,
+            ))
+        }
+    } else {
+        // Parsing and diffing are CPU work; keep them off the async runtime's
+        // reactor threads.
+        tokio::task::spawn_blocking(move || {
+            build_loaded_file_shared(path, head_arc, base, status, binary, scope, blob)
+        })
+        .await
+    };
 
     match loaded {
         Ok(file) => {
@@ -25915,6 +25978,7 @@ async fn open_outside_file(
     navigation_requests: Arc<NavigationRequests>,
     path: String,
     navigation_id: u64,
+    wire_only: bool,
 ) -> bool {
     let Some((scope, item_id, scope_gen)) = navigation_requests
         .with_current(navigation_id, || {
@@ -25978,17 +26042,35 @@ async fn open_outside_file(
         Err(e) => (format!("This file could not be read: {e}."), true),
     };
 
-    let loaded = tokio::task::spawn_blocking({
-        let path = path.clone();
-        move || {
-            if truncated {
-                crate::review::model::LoadedFile::truncated(path, text, None, scope, String::new())
-            } else {
-                build_loaded_file(path, text, String::new(), None, false, scope, String::new())
+    let loaded = if wire_only {
+        Ok(crate::review::model::LoadedFile::wire_raw(
+            path.clone(),
+            Arc::from(text),
+            String::new(),
+            None,
+            truncated,
+            scope,
+            String::new(),
+        ))
+    } else {
+        tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || {
+                if truncated {
+                    crate::review::model::LoadedFile::truncated(
+                        path,
+                        text,
+                        None,
+                        scope,
+                        String::new(),
+                    )
+                } else {
+                    build_loaded_file(path, text, String::new(), None, false, scope, String::new())
+                }
             }
-        }
-    })
-    .await;
+        })
+        .await
+    };
 
     match loaded {
         Ok(file) => {
@@ -26929,10 +27011,10 @@ async fn announce_file(
     };
     let full = worktree.join(&path);
     let scope_gen = shown.as_ref().map(|s| s.scope_gen);
-    let text = match shown.and_then(|s| s.text) {
+    let text: Arc<str> = match shown.and_then(|s| s.text) {
         Some(text) => text,
         None => match tokio::fs::read_to_string(&full).await {
-            Ok(text) => text,
+            Ok(text) => Arc::from(text),
             Err(_) => return,
         },
     };
@@ -26949,7 +27031,7 @@ async fn announce_file(
     if still_current {
         client
             .with_overlay(&full, None, async {
-                client.did_open(&full, &text).await;
+                client.did_open_shared(&full, text.clone()).await;
                 send_outline(&client, &full, &text, path, &events).await;
             })
             .await;
@@ -27217,6 +27299,75 @@ pub fn build_loaded_file(
     scope: perch_git::Scope,
     blob: String,
 ) -> crate::review::model::LoadedFile {
+    build_loaded_file_shared(path, Arc::from(head), base, status, binary, scope, blob)
+}
+
+/// Build the subset of `LoadedFile` required by `compute_document_highlights`
+/// (skipping tree-sitter highlighting, `base_buffer`, `picture`, and span cache).
+pub(crate) fn build_loaded_file_for_highlights(
+    path: String,
+    head: String,
+    base: String,
+    status: Option<perch_git::ChangeStatus>,
+    scope: perch_git::Scope,
+    blob: String,
+) -> crate::review::model::LoadedFile {
+    use perch_git::{file_diff, DisplayBuffer};
+    use perch_syntax::LineSpans;
+
+    let origin = crate::review::model::Origin::of_path(&path);
+    let head_trailing_newline = head.ends_with('\n');
+    let head_has_cr = head.contains('\r');
+    let head_arc: Arc<str> = Arc::from(head);
+    let base_arc: Option<Arc<str>> = (!base.is_empty()).then(|| Arc::from(base));
+
+    let (buffer, head_text, base_text, alignment) = match status {
+        Some(_) => {
+            let base_str = base_arc.as_deref().unwrap_or("");
+            let diff = file_diff(base_str, &head_arc);
+            let alignment = crate::review::model::LoadedFile::pack_alignment(perch_git::alignment(
+                &diff, base_str, &head_arc,
+            ));
+            let buffer = DisplayBuffer::unified(&head_arc, base_str, &diff);
+            let keep_head = head_has_cr.then(|| head_arc.clone());
+            (buffer, keep_head, base_arc, alignment)
+        }
+        None => (DisplayBuffer::plain_arc(head_arc), None, None, Vec::new()),
+    };
+    let (base_to_display, display_to_base) =
+        crate::review::model::LoadedFile::base_maps(&buffer, &alignment);
+
+    crate::review::model::LoadedFile {
+        head_spans: LineSpans::default(),
+        base_spans: LineSpans::default(),
+        path,
+        origin,
+        language: None,
+        buffer,
+        status,
+        truncated: false,
+        scope,
+        base_buffer: None,
+        head_text,
+        head_trailing_newline,
+        base_text,
+        alignment,
+        base_to_display,
+        display_to_base,
+        blob,
+        picture: None,
+    }
+}
+
+fn build_loaded_file_shared(
+    path: String,
+    head: Arc<str>,
+    base: String,
+    status: Option<perch_git::ChangeStatus>,
+    binary: bool,
+    scope: perch_git::Scope,
+    blob: String,
+) -> crate::review::model::LoadedFile {
     use perch_git::{file_diff, DisplayBuffer};
     use perch_syntax::{highlight, LineSpans};
 
@@ -27233,67 +27384,44 @@ pub fn build_loaded_file(
         );
     }
 
+    let head_trailing_newline = head.ends_with('\n');
+    let head_has_cr = head.contains('\r');
+    let base_arc: Option<Arc<str>> = (!base.is_empty()).then(|| Arc::from(base));
+
     // An SVG is parsed into what it draws as well, each side that is
     // there: a deletion has no head, and an added file or one outside the
-    // changed list no base.
+    // changed list no base. Shares the exact `Arc<str>`s with zero copy.
     let picture = {
-        let head_side = (status != Some(perch_git::ChangeStatus::Deleted)).then_some(head.as_str());
-        let base_side = (status.is_some() && !base.is_empty()).then_some(base.as_str());
-        crate::review::picture::PictureSource::of(&path, head_side, base_side).map(Arc::new)
+        let head_side = (status != Some(perch_git::ChangeStatus::Deleted)).then(|| head.clone());
+        let base_side = status.and_then(|_| base_arc.clone());
+        crate::review::picture::PictureSource::of_shared(&path, head_side, base_side).map(Arc::new)
     };
 
-    // A changed file is diffed for the stacked view, and the same diff
-    // gives the split view its base side and its row pairing. A file
-    // outside the list is shown plainly, which is what makes browsing the
-    // whole tree useful during a review.
-    let (buffer, base_buffer, head_text, base_text, alignment) = match status {
-        Some(_) => {
-            let diff = file_diff(&base, &head);
-            let alignment = perch_git::alignment(&diff, &base, &head);
-            let (base_buffer, base_text) = if base.is_empty() {
-                (None, None)
-            } else {
-                (
-                    Some(DisplayBuffer::plain(&base)),
-                    Some(Arc::from(base.as_str())),
-                )
-            };
-            (
-                DisplayBuffer::unified(&head, &base, &diff),
-                base_buffer,
-                Some(Arc::from(head.as_str())),
-                base_text,
-                alignment,
-            )
-        }
-        None => (DisplayBuffer::plain(&head), None, None, None, Vec::new()),
-    };
-    let (base_to_display, display_to_base) =
-        crate::review::model::LoadedFile::base_maps(&buffer, &alignment);
-
+    // Highlight before `head` / `base_arc` are moved into buffers.
+    let base_str = base_arc.as_deref().unwrap_or("");
     let (head_spans, base_spans) = match language {
-        Some(lang) if !head.is_empty() && !base.is_empty() => {
-            if head == base {
+        Some(lang) if !head.is_empty() && !base_str.is_empty() => {
+            if &*head == base_str {
                 let spans = cached_line_spans(lang, &head);
                 (spans.clone(), spans)
-            } else if head.len() + base.len() >= 8192 {
+            } else if head.len() + base_str.len() >= 8192 {
                 // Highlight both sides concurrently when both are uncached and
                 // nontrivial; cached sides return immediately in O(1).
                 let head_key = span_cache_key(lang, &head);
-                let base_key = span_cache_key(lang, &base);
+                let base_key = span_cache_key(lang, base_str);
                 let cached_head = lookup_line_spans(&head_key);
                 let cached_base = lookup_line_spans(&base_key);
                 match (cached_head, cached_base) {
                     (Some(h), Some(b)) => (h, b),
-                    (Some(h), None) => (h, compute_and_cache_spans(lang, &base, base_key)),
+                    (Some(h), None) => (h, compute_and_cache_spans(lang, base_str, base_key)),
                     (None, Some(b)) => (compute_and_cache_spans(lang, &head, head_key), b),
                     (None, None) => std::thread::scope(|s| {
                         let base_handle =
-                            s.spawn(|| LineSpans::new(&base, &highlight(lang, &base)));
+                            s.spawn(|| LineSpans::new(base_str, &highlight(lang, base_str)));
                         let h = LineSpans::new(&head, &highlight(lang, &head));
-                        let b = base_handle
-                            .join()
-                            .unwrap_or_else(|_| LineSpans::new(&base, &highlight(lang, &base)));
+                        let b = base_handle.join().unwrap_or_else(|_| {
+                            LineSpans::new(base_str, &highlight(lang, base_str))
+                        });
                         store_line_spans(head_key, h.clone());
                         store_line_spans(base_key, b.clone());
                         (h, b)
@@ -27302,14 +27430,39 @@ pub fn build_loaded_file(
             } else {
                 (
                     cached_line_spans(lang, &head),
-                    cached_line_spans(lang, &base),
+                    cached_line_spans(lang, base_str),
                 )
             }
         }
         Some(lang) if !head.is_empty() => (cached_line_spans(lang, &head), LineSpans::default()),
-        Some(lang) if !base.is_empty() => (LineSpans::default(), cached_line_spans(lang, &base)),
+        Some(lang) if !base_str.is_empty() => {
+            (LineSpans::default(), cached_line_spans(lang, base_str))
+        }
         _ => (LineSpans::default(), LineSpans::default()),
     };
+
+    // A changed file is diffed for the stacked view, and the same diff
+    // gives the split view its base side and its row pairing. A file
+    // outside the list is shown plainly, which is what makes browsing the
+    // whole tree useful during a review.
+    let (buffer, base_buffer, head_text, base_text, alignment) = match status {
+        Some(_) => {
+            let diff = file_diff(base_str, &head);
+            let alignment = crate::review::model::LoadedFile::pack_alignment(perch_git::alignment(
+                &diff, base_str, &head,
+            ));
+            let base_buffer = base_arc
+                .as_ref()
+                .map(|b| DisplayBuffer::plain_arc(b.clone()));
+            let buffer = DisplayBuffer::unified(&head, base_str, &diff);
+            // Reconstruct head lazily during wire serialization unless CRLF requires verbatim text.
+            let head_text = head_has_cr.then_some(head);
+            (buffer, base_buffer, head_text, base_arc, alignment)
+        }
+        None => (DisplayBuffer::plain_arc(head), None, None, None, Vec::new()),
+    };
+    let (base_to_display, display_to_base) =
+        crate::review::model::LoadedFile::base_maps(&buffer, &alignment);
 
     crate::review::model::LoadedFile {
         head_spans,
@@ -27323,6 +27476,7 @@ pub fn build_loaded_file(
         scope,
         base_buffer,
         head_text,
+        head_trailing_newline,
         base_text,
         alignment,
         base_to_display,
@@ -27495,7 +27649,12 @@ fn spawn_forge_avatar(
                 if private.is_none() {
                     if let Some(dir) = ctx.avatar_dir() {
                         let _ = perch_cache::store_avatar_in(&dir, &public_key, &raw);
-                        avatar::remember_drawn_in(&dir, &public_key, is_app_avatar, &bytes);
+                        avatar::remember_drawn_in(
+                            &dir,
+                            &public_key,
+                            is_app_avatar,
+                            Arc::clone(&bytes),
+                        );
                     }
                 }
                 ctx.with_current_forges(&connections, || {
@@ -33253,6 +33412,7 @@ while True:
             ctx.navigation_requests.clone(),
             path.clone(),
             navigation_id,
+            false,
         )
         .await
         .expect("the file loads");
@@ -35501,7 +35661,7 @@ read eof || true
                 _ => None,
             })
             .expect("the resync lists what is waiting");
-        assert_eq!(resynced, vec![asked.clone()]);
+        assert_eq!(resynced, vec![(*asked).clone()]);
 
         // Answered from anywhere, it is settled for everyone, and the next
         // resync has nothing waiting.
@@ -36192,7 +36352,7 @@ read eof || true
                 author,
                 body: body.into(),
                 created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
-                run,
+                run: run.map(Box::new),
                 remote_id: None,
                 handle: None,
                 html_url: None,
@@ -44098,7 +44258,7 @@ esac
         let prompts: Vec<LossPrompt> = received
             .try_iter()
             .filter_map(|e| match e {
-                Event::ConfirmLoss(prompt) => Some(prompt),
+                Event::ConfirmLoss(prompt) => Some(*prompt),
                 _ => None,
             })
             .collect();
@@ -44500,7 +44660,7 @@ esac
         events
             .iter()
             .filter_map(|e| match e {
-                Event::Settings(file) => Some(file.clone()),
+                Event::Settings(file) => Some((**file).clone()),
                 _ => None,
             })
             .collect()
@@ -45466,7 +45626,7 @@ esac
                 panic!("missing avatar");
             };
             assert_eq!(subject.as_deref(), Some(repo));
-            assert_eq!(bytes, expected.as_bytes());
+            assert_eq!(bytes.as_ref(), expected.as_bytes());
         }
         ctx.want_picture(url, None);
         assert!(matches!(
@@ -45500,7 +45660,7 @@ esac
         else {
             panic!("missing anonymous avatar");
         };
-        assert_eq!(bytes, b"cached public face");
+        assert_eq!(bytes.as_ref(), b"cached public face");
         ctx.want_repo_avatars(
             Some(&"other/project".parse().unwrap()),
             [avatar_url.clone()],
@@ -45508,7 +45668,7 @@ esac
         let Event::Avatar { bytes, .. } = next_media().await else {
             panic!("missing cached avatar");
         };
-        assert_eq!(bytes, b"Bearer account-a");
+        assert_eq!(bytes.as_ref(), b"Bearer account-a");
         assert_eq!(
             requested
                 .lock()
@@ -45532,7 +45692,7 @@ esac
         let Event::Avatar { bytes, .. } = next_media().await else {
             panic!("missing replacement account's avatar");
         };
-        assert_eq!(bytes, b"Bearer account-a2");
+        assert_eq!(bytes.as_ref(), b"Bearer account-a2");
         assert!(public_paths.lock().unwrap().is_empty());
     }
 

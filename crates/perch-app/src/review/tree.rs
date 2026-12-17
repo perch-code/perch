@@ -9,6 +9,7 @@
 //! or floods the rail with the whole repository.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use perch_git::{compare_entries, TreeEntry};
 
@@ -18,28 +19,41 @@ use perch_git::{compare_entries, TreeEntry};
 pub struct Row {
     /// The entry the row stands for. For a folded run, the innermost
     /// directory: the one whose contents follow.
-    pub path: String,
-    /// The outermost directory of a folded run; `path` otherwise. Whether
-    /// the row is on screen follows this, since the run is one row at the
-    /// outermost's place in the tree.
-    pub head: String,
-    /// What the row says: the last component, or `a/b/c` for a folded run.
-    pub label: String,
+    pub path: Arc<str>,
+    /// Byte length of the prefix of `path` that is the outermost directory
+    /// of a folded run (`path.len()` when not folded).
+    head_len: u32,
+    /// Byte offset into `path` where the displayed label begins (the last
+    /// component, or `a/b/c` for a folded run).
+    label_start: u32,
     pub is_dir: bool,
     /// How far to indent, with the folded-away directories not counted.
     pub depth: usize,
 }
 
 impl Row {
+    /// The outermost directory of a folded run; `path` otherwise. Whether
+    /// the row is on screen follows this, since the run is one row at the
+    /// outermost's place in the tree.
+    pub fn head(&self) -> &str {
+        &self.path[..self.head_len as usize]
+    }
+
+    /// What the row says: the last component, or `a/b/c` for a folded run.
+    pub fn label(&self) -> &str {
+        &self.path[self.label_start as usize..]
+    }
+
     /// The directories the row stands for, outermost first. One for a
     /// plain directory, none for a file.
     pub fn directories(&self) -> Vec<&str> {
         if !self.is_dir {
             return Vec::new();
         }
+        let head_len = self.head_len as usize;
         ancestors(&self.path)
-            .filter(|dir| dir.len() >= self.head.len())
-            .chain(std::iter::once(self.path.as_str()))
+            .filter(|dir| dir.len() >= head_len)
+            .chain(std::iter::once(self.path.as_ref()))
             .collect()
     }
 }
@@ -123,14 +137,15 @@ pub fn rows(entries: &[TreeEntry], fold: bool) -> Vec<Row> {
         return entries
             .iter()
             .map(|entry| {
-                let label = match parent(&entry.path) {
-                    Some(above) => entry.path[above.len() + 1..].to_string(),
-                    None => entry.path.clone(),
+                let label_start = match parent(&entry.path) {
+                    Some(above) => (above.len() + 1) as u32,
+                    None => 0,
                 };
+                let head_len = entry.path.len() as u32;
                 Row {
-                    path: entry.path.clone(),
-                    head: entry.path.clone(),
-                    label,
+                    path: Arc::from(entry.path.as_str()),
+                    head_len,
+                    label_start,
                     is_dir: entry.is_dir,
                     depth: entry.depth,
                 }
@@ -165,17 +180,17 @@ pub fn rows(entries: &[TreeEntry], fold: bool) -> Vec<Row> {
                     break;
                 }
             }
-            let label = match parent(head) {
-                Some(above) => entry.path[above.len() + 1..].to_string(),
-                None => entry.path.clone(),
+            let label_start = match parent(head) {
+                Some(above) => (above.len() + 1) as u32,
+                None => 0,
             };
             let removed = ancestors(&entry.path)
                 .filter(|dir| folded.contains(dir))
                 .count();
             Row {
-                path: entry.path.clone(),
-                head: head.to_string(),
-                label,
+                path: Arc::from(entry.path.as_str()),
+                head_len: head.len() as u32,
+                label_start,
                 is_dir: entry.is_dir,
                 depth: entry.depth - removed,
             }
@@ -200,7 +215,7 @@ pub fn visible(rows: &[Row], expanded: &HashSet<String>) -> Vec<Row> {
             }
             hidden_depth = None;
         }
-        if ancestors(&row.head).all(|dir| expanded.contains(dir)) {
+        if ancestors(row.head()).all(|dir| expanded.contains(dir)) {
             out.push(row.clone());
             if row.is_dir && !is_expanded(row, expanded) {
                 hidden_depth = Some(row.depth);
@@ -218,12 +233,13 @@ pub fn is_expanded(row: &Row, expanded: &HashSet<String>) -> bool {
     if !row.is_dir {
         return false;
     }
-    if row.head == row.path {
-        return expanded.contains(&row.path);
+    let head_len = row.head_len as usize;
+    if head_len == row.path.len() {
+        return expanded.contains(row.path.as_ref());
     }
     ancestors(&row.path)
-        .filter(|dir| dir.len() >= row.head.len())
-        .chain(std::iter::once(row.path.as_str()))
+        .filter(|dir| dir.len() >= head_len)
+        .chain(std::iter::once(row.path.as_ref()))
         .all(|dir| expanded.contains(dir))
 }
 
@@ -298,7 +314,7 @@ mod tests {
     }
 
     fn row_paths(rows: &[Row]) -> Vec<&str> {
-        rows.iter().map(|r| r.path.as_str()).collect()
+        rows.iter().map(|r| r.path.as_ref()).collect()
     }
 
     fn expanded(dirs: &[&str]) -> HashSet<String> {
@@ -350,10 +366,13 @@ mod tests {
     #[test]
     fn order_is_preserved_so_contents_follow_their_directory() {
         let visible = shown(&fixture(), &expanded(&["src", "src/ui"]));
-        let ui = visible.iter().position(|e| e.path == "src/ui").unwrap();
+        let ui = visible
+            .iter()
+            .position(|e| e.path.as_ref() == "src/ui")
+            .unwrap();
         let row = visible
             .iter()
-            .position(|e| e.path == "src/ui/row.rs")
+            .position(|e| e.path.as_ref() == "src/ui/row.rs")
             .unwrap();
         assert_eq!(row, ui + 1);
     }
@@ -361,9 +380,12 @@ mod tests {
     #[test]
     fn a_plain_row_is_its_entry() {
         let rows = rows(&fixture(), false);
-        let row = rows.iter().find(|r| r.path == "src/ui/row.rs").unwrap();
-        assert_eq!(row.label, "row.rs");
-        assert_eq!(row.head, "src/ui/row.rs");
+        let row = rows
+            .iter()
+            .find(|r| r.path.as_ref() == "src/ui/row.rs")
+            .unwrap();
+        assert_eq!(row.label(), "row.rs");
+        assert_eq!(row.head(), "src/ui/row.rs");
         assert_eq!(row.depth, 2);
         assert!(!row.is_dir);
         assert!(
@@ -371,8 +393,8 @@ mod tests {
             "a file stands for no directory"
         );
 
-        let dir = rows.iter().find(|r| r.path == "src/ui").unwrap();
-        assert_eq!(dir.label, "ui");
+        let dir = rows.iter().find(|r| r.path.as_ref() == "src/ui").unwrap();
+        assert_eq!(dir.label(), "ui");
         assert_eq!(dir.directories(), ["src/ui"]);
     }
 
@@ -516,7 +538,7 @@ mod tests {
         let rows = rows(&pruned, true);
         assert_eq!(rows.len(), 1);
         assert_eq!(
-            (rows[0].label.as_str(), rows[0].path.as_str()),
+            (rows[0].label(), rows[0].path.as_ref()),
             ("vendor/lib", "vendor/lib")
         );
     }
@@ -556,7 +578,7 @@ mod tests {
         let rows = rows(&pruned, true);
         assert_eq!(
             rows.iter()
-                .map(|r| (r.label.as_str(), r.depth, r.is_dir))
+                .map(|r| (r.label(), r.depth, r.is_dir))
                 .collect::<Vec<_>>(),
             [
                 ("config", 0, true),
@@ -592,7 +614,7 @@ mod tests {
     #[test]
     fn a_run_of_lone_directories_folds_into_one_row() {
         let rows = rows(&deep(), true);
-        let labels: Vec<(&str, usize)> = rows.iter().map(|r| (r.label.as_str(), r.depth)).collect();
+        let labels: Vec<(&str, usize)> = rows.iter().map(|r| (r.label(), r.depth)).collect();
         assert_eq!(
             labels,
             [
@@ -607,8 +629,8 @@ mod tests {
             "crates has two children so it stands alone; each child's run folds"
         );
         let review = &rows[1];
-        assert_eq!(review.path, "crates/app/src/review");
-        assert_eq!(review.head, "crates/app");
+        assert_eq!(review.path.as_ref(), "crates/app/src/review");
+        assert_eq!(review.head(), "crates/app");
         assert!(review.is_dir);
         assert_eq!(
             review.directories(),
@@ -648,10 +670,10 @@ mod tests {
         let rows = rows(&all, true);
         assert_eq!(rows.len(), 2);
         assert_eq!(
-            (rows[0].label.as_str(), rows[0].depth, rows[0].head.as_str()),
+            (rows[0].label(), rows[0].depth, rows[0].head()),
             ("a/b/c", 0, "a")
         );
-        assert_eq!((rows[1].label.as_str(), rows[1].depth), ("x.rs", 1));
+        assert_eq!((rows[1].label(), rows[1].depth), ("x.rs", 1));
     }
 
     #[test]
@@ -705,7 +727,7 @@ mod tests {
     #[test]
     fn toggling_a_plain_row_is_a_toggle() {
         let rows = rows(&fixture(), false);
-        let src = rows.iter().find(|r| r.path == "src").unwrap();
+        let src = rows.iter().find(|r| r.path.as_ref() == "src").unwrap();
         let mut expanded = HashSet::new();
         toggle_row(&mut expanded, src);
         assert_eq!(expanded, self::expanded(&["src"]));
@@ -716,7 +738,10 @@ mod tests {
     #[test]
     fn a_file_row_is_never_expanded() {
         let rows = rows(&fixture(), false);
-        let file = rows.iter().find(|r| r.path == "README.md").unwrap();
+        let file = rows
+            .iter()
+            .find(|r| r.path.as_ref() == "README.md")
+            .unwrap();
         assert!(!is_expanded(file, &expanded(&["README.md"])));
     }
 
@@ -729,7 +754,7 @@ mod tests {
         let rows = rows(&changed_only(&tree, changed), true);
         assert_eq!(
             rows.iter()
-                .map(|r| (r.label.as_str(), r.depth))
+                .map(|r| (r.label(), r.depth))
                 .collect::<Vec<_>>(),
             [("src", 0), ("ui", 1), ("row.rs", 2), ("gone.rs", 1)]
         );

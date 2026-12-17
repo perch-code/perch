@@ -68,6 +68,13 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+/// Drop a closed window's saved conversation unfolding state.
+pub(crate) fn window_closed(review_id: ReactiveId) {
+    let _ = UNFOLDED.try_with(|kept| {
+        kept.borrow_mut().remove(&review_id);
+    });
+}
+
 impl Unfolded {
     /// How many of the newest entries are built, as `built` says, with the
     /// depth as it is now. Untracked.
@@ -126,11 +133,11 @@ fn unfolded(state: ReviewState) -> Unfolded {
 
 /// The timeline as the page shows it: newest first, and without the
 /// description, which is pinned above it.
-fn newest_first(cards: &[Card]) -> impl Iterator<Item = &Card> {
+fn newest_first(cards: &[Rc<Card>]) -> impl Iterator<Item = &Rc<Card>> {
     cards
         .iter()
         .rev()
-        .filter(|card| !matches!(card, Card::Description { .. }))
+        .filter(|card| !matches!(card.as_ref(), Card::Description { .. }))
 }
 
 /// One rendered row of Conversation's timeline: a single card, or a
@@ -138,8 +145,8 @@ fn newest_first(cards: &[Card]) -> impl Iterator<Item = &Card> {
 /// file card in top-to-bottom line order.
 #[derive(Debug, Clone, PartialEq)]
 enum TimelineEntry {
-    Card(Box<Card>),
-    FileThreads(FileThreads),
+    Card(Rc<Card>),
+    FileThreads(Rc<FileThreads>),
 }
 
 /// Keep the original group's identity and total even when the filter
@@ -217,62 +224,83 @@ fn file_thread_order(
 /// with only one thread stays a single `Card::Thread`, while two or more
 /// threads on the same file collapse into one `FileThreads` card sorted
 /// top-to-bottom by line number.
-fn group_entries(
-    cards: &[Card],
+fn group_entries_rc(
+    cards: &[Rc<Card>],
     include: impl Fn(&perch_core::CommentThread) -> bool,
 ) -> Vec<TimelineEntry> {
     let mut entries = Vec::new();
-    let mut run: Vec<&perch_core::CommentThread> = Vec::new();
+    let mut run: Vec<&Rc<Card>> = Vec::new();
 
-    let flush = |run: &mut Vec<&perch_core::CommentThread>, out: &mut Vec<TimelineEntry>| {
+    let flush = |run: &mut Vec<&Rc<Card>>, out: &mut Vec<TimelineEntry>| {
         if run.is_empty() {
             return;
         }
-        let mut by_path: Vec<(String, Vec<perch_core::CommentThread>)> = Vec::new();
-        for thread in run.drain(..) {
+        let mut by_path: Vec<(String, Vec<&Rc<Card>>)> = Vec::new();
+        for card in run.drain(..) {
+            let Card::Thread(thread) = card.as_ref() else {
+                continue;
+            };
             let Some(path) = thread.anchor.as_ref().map(|a| a.path.as_str()) else {
                 continue;
             };
             if let Some((_, group)) = by_path.iter_mut().find(|(p, _)| p == path) {
-                group.push(thread.clone());
+                group.push(card);
             } else {
-                by_path.push((path.to_string(), vec![thread.clone()]));
+                by_path.push((path.to_string(), vec![card]));
             }
         }
-        for (path, mut threads) in by_path {
-            let total = threads.len();
+        for (path, group) in by_path {
+            let total = group.len();
             if total == 1 {
-                let thread = threads.pop().unwrap();
-                if include(&thread) {
-                    out.push(TimelineEntry::Card(Box::new(Card::Thread(thread))));
+                let card = group[0];
+                if let Card::Thread(thread) = card.as_ref() {
+                    if include(thread) {
+                        out.push(TimelineEntry::Card(Rc::clone(card)));
+                    }
                 }
                 continue;
             }
+            let mut threads: Vec<perch_core::CommentThread> = group
+                .into_iter()
+                .filter_map(|card| match card.as_ref() {
+                    Card::Thread(thread) => Some(thread.clone()),
+                    _ => None,
+                })
+                .collect();
             let fold_key = cards::file_group_fold_key(&path, &threads);
             threads.retain(&include);
             if !threads.is_empty() {
                 threads.sort_by(file_thread_order);
-                out.push(TimelineEntry::FileThreads(FileThreads {
+                out.push(TimelineEntry::FileThreads(Rc::new(FileThreads {
                     path,
                     threads,
                     total,
                     fold_key,
-                }));
+                })));
             }
         }
     };
 
     for card in newest_first(cards) {
-        match card {
-            Card::Thread(thread) if thread.anchor.is_some() => run.push(thread),
-            other => {
+        match card.as_ref() {
+            Card::Thread(thread) if thread.anchor.is_some() => run.push(card),
+            _ => {
                 flush(&mut run, &mut entries);
-                entries.push(TimelineEntry::Card(Box::new(other.clone())));
+                entries.push(TimelineEntry::Card(Rc::clone(card)));
             }
         }
     }
     flush(&mut run, &mut entries);
     entries
+}
+
+#[cfg(test)]
+fn group_entries(
+    cards: &[Card],
+    include: impl Fn(&perch_core::CommentThread) -> bool,
+) -> Vec<TimelineEntry> {
+    let wrapped: Vec<Rc<Card>> = cards.iter().cloned().map(Rc::new).collect();
+    group_entries_rc(&wrapped, include)
 }
 
 /// Where the card `id` is in the timeline, the newest at 0.
@@ -570,7 +598,7 @@ fn sections(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Int
 #[derive(Clone)]
 struct KeyedCard {
     key: String,
-    card: Card,
+    card: Rc<Card>,
 }
 
 impl PartialEq for KeyedCard {
@@ -605,12 +633,14 @@ pub fn view(
     let card_backend = backend.clone();
     let composer_backend = backend.clone();
     // Every card, oldest first, as the timeline sorts them; a memo, so a
-    // write that changes no card leaves the page alone.
-    let all = Memo::new(move |_| cards(state));
+    // write that changes no card leaves the page alone. Wrapped in `Rc` so
+    // `entries`, `description`, and `rows` share cards without deep-cloning.
+    let all: Memo<Vec<Rc<Card>>> =
+        Memo::new(move |_| cards(state).into_iter().map(Rc::new).collect());
     // Filter after timeline deduplication. The full set stays available
     // to notification and permalink lookup, including hidden threads.
     let entries = Memo::new(move |_| {
-        all.with(|cards| group_entries(cards, |thread| state.matches_comment_filter(thread)))
+        all.with(|cards| group_entries_rc(cards, |thread| state.matches_comment_filter(thread)))
     });
     let unfolded = unfolded(state);
     let held = Memo::new(move |_| Held::of(state));
@@ -620,10 +650,10 @@ pub fn view(
         all.with(|cards| {
             cards
                 .iter()
-                .filter(|card| matches!(card, Card::Description { .. }))
+                .filter(|card| matches!(card.as_ref(), Card::Description { .. }))
                 .map(|card| KeyedCard {
                     key: cards::key(card),
-                    card: card.clone(),
+                    card: Rc::clone(card),
                 })
                 .collect::<Vec<_>>()
         })
@@ -725,7 +755,7 @@ pub fn view(
                     state,
                     description_backend.clone(),
                     description_file.clone(),
-                    entry.card,
+                    (*entry.card).clone(),
                     || 0.0,
                     unfolded,
                 )
@@ -959,11 +989,17 @@ fn entry_view(
     unfolded: Unfolded,
 ) -> floem::AnyView {
     match entry {
-        TimelineEntry::Card(card) => {
-            card_view(app, state, backend, open_file, *card, gap, unfolded)
-        }
+        TimelineEntry::Card(card) => card_view(
+            app,
+            state,
+            backend,
+            open_file,
+            (*card).clone(),
+            gap,
+            unfolded,
+        ),
         TimelineEntry::FileThreads(group) => {
-            cards::file_threads_card(app, state, backend, open_file, group)
+            cards::file_threads_card(app, state, backend, open_file, (*group).clone())
                 .debug_name("card:file")
                 .style(move |s| s.width_full().margin_top(gap()))
                 .into_any()
@@ -1314,7 +1350,7 @@ mod tests {
             author,
             body: body.into(),
             created_at: at(when),
-            run: Some(run()),
+            run: Some(Box::new(run())),
             remote_id: None,
             handle: None,
             html_url: None,
@@ -2320,7 +2356,7 @@ mod tests {
         app.apply_with_review(
             crate::backend::Event::ReviewFindingUpdated {
                 item_id: "wt".into(),
-                summary,
+                summary: Box::new(summary),
             },
             state,
         );
@@ -6208,7 +6244,7 @@ mod tests {
                 author: Author::User,
                 body: "Streaming question".into(),
                 created_at: at("2026-09-18T10:01:00Z"),
-                run: Some(RunRecord {
+                run: Some(Box::new(RunRecord {
                     id: "run-live".into(),
                     status: RunStatus::Running,
                     backend: "claude-code".into(),
@@ -6217,7 +6253,7 @@ mod tests {
                     queued_at: at("2026-09-18T10:01:00Z"),
                     started_at: Some(at("2026-09-18T10:01:01Z")),
                     ..RunRecord::default()
-                }),
+                })),
                 remote_id: None,
                 handle: None,
                 html_url: None,
@@ -6378,17 +6414,17 @@ mod tests {
             matches!(&entries[1], TimelineEntry::Card(card) if matches!(card.as_ref(), Card::Event(_)))
         );
         match &entries[2] {
-            TimelineEntry::FileThreads(super::FileThreads { path, threads, .. }) => {
-                assert_eq!(path, "src/cache.rs");
-                let ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+            TimelineEntry::FileThreads(group) => {
+                assert_eq!(group.path, "src/cache.rs");
+                let ids: Vec<&str> = group.threads.iter().map(|t| t.id.as_str()).collect();
                 assert_eq!(ids, vec!["t2", "t4"], "sorted top-to-bottom by line");
             }
             other => panic!("expected cache.rs file group, got {other:?}"),
         }
         match &entries[3] {
-            TimelineEntry::FileThreads(super::FileThreads { path, threads, .. }) => {
-                assert_eq!(path, "src/vfs_uring.rs");
-                let ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+            TimelineEntry::FileThreads(group) => {
+                assert_eq!(group.path, "src/vfs_uring.rs");
+                let ids: Vec<&str> = group.threads.iter().map(|t| t.id.as_str()).collect();
                 assert_eq!(ids, vec!["t1", "t3"], "sorted top-to-bottom by line");
             }
             other => panic!("expected vfs_uring.rs file group, got {other:?}"),
@@ -6683,7 +6719,7 @@ mod tests {
                     "question two",
                     ThreadOrigin::Local,
                 );
-                t2.messages[0].run = Some(RunRecord {
+                t2.messages[0].run = Some(Box::new(RunRecord {
                     id: "run-sibling".into(),
                     status: RunStatus::Running,
                     backend: "claude-code".into(),
@@ -6692,7 +6728,7 @@ mod tests {
                     queued_at: at("2026-09-16T13:01:00Z"),
                     started_at: Some(at("2026-09-16T13:01:01Z")),
                     ..RunRecord::default()
-                });
+                }));
                 state.comment_threads.set(Arc::new(vec![t1, t2]));
             });
         settle(&mut harness);

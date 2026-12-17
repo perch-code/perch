@@ -11,7 +11,7 @@ use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::CursorStyle;
-use floem::views::{dyn_container, dyn_stack, Decorators, Empty, Label, ScrollExt, Stack};
+use floem::views::{dyn_container, Decorators, Empty, Label, ScrollExt, Stack};
 use perch_git::{ChangeStatus, ChangedFile, TreeEntry};
 
 use crate::backend::Backend;
@@ -309,6 +309,19 @@ fn set_all_viewed(state: ReviewState, backend: &Backend, viewed: bool) {
     }
 }
 
+/// Visible rows as the virtual stack reads them, a slice at a time.
+struct VisibleRows(Arc<Vec<Row>>);
+
+impl floem::views::VirtualVector<Row> for VisibleRows {
+    fn total_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = Row> {
+        self.0[range].iter().cloned()
+    }
+}
+
 /// The tree. Three steps, each remembered so a click on a chevron redoes
 /// only the last: the worktree with the deleted files put back, the rows
 /// for it whole or cut down to the changes, then the rows that are open.
@@ -338,26 +351,58 @@ fn tree_list(
             Arc::new(tree::rows(&full, false))
         }
     });
+    let visible: Memo<Arc<Vec<Row>>> = Memo::new(move |_| {
+        state
+            .expanded
+            .with(|expanded| Arc::new(tree::visible(rows.get().as_ref(), expanded)))
+    });
 
     // Keyed on the whole row, not the path: the same directory is one
     // row folded with the filter on and another on its own with it off,
     // and a row kept by its path would show the old label at the old
     // depth.
-    dyn_stack(
-        move || {
-            state
-                .expanded
-                .with(|expanded| tree::visible(rows.get().as_ref(), expanded))
-        },
+    let vstack = floem::views::virtual_stack(
+        move || VisibleRows(visible.get()),
         |row| row.clone(),
         move |row| tree_row(state, row, changed, on_open.clone(), backend.clone()),
     )
-    .style(|s| s.flex_col().width_full().padding_vert(4.0))
-    .scroll()
-    // Stretched across the rail rather than its full width, so a selected
-    // row can reach the window's edge under the bar.
-    .class(crate::scrollers::ToEdge)
-    .style(|s| s.flex_grow(1.0_f32).flex_basis(0.0).min_height(0.0))
+    .item_size_fixed(|| theme::TREE_ROW_HEIGHT)
+    .style(|s| s.flex_col().width_full());
+    let vstack_id = vstack.view_id();
+    // Ensure layout runs even when `scroll_to_row` targets an already-present
+    // offscreen row (so no tree structure change requested layout on its own).
+    floem::reactive::Effect::new(move |_| {
+        if state.scroll_to_row.with(Option::is_some) {
+            vstack_id.request_layout();
+        }
+    });
+    // The row of the file just opened scrolls into view. From the first
+    // layout after the ask rather than at once: a row the open brought
+    // into the tree, by opening its directory or turning the filter off,
+    // has no place to scroll to until it is laid out.
+    let vstack = vstack.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+        let target = state.scroll_to_row.get_untracked();
+        if let Some(target) = target {
+            let idx =
+                visible.with_untracked(|rows| rows.iter().position(|r| r.path.as_ref() == target));
+            if let Some(idx) = idx {
+                state.scroll_to_row.set(None);
+                let y = idx as f64 * theme::TREE_ROW_HEIGHT;
+                vstack_id.scroll_to(Some(floem::kurbo::Rect::from_origin_size(
+                    (0.0, y),
+                    (1.0, theme::TREE_ROW_HEIGHT),
+                )));
+            }
+        }
+    });
+
+    Container::new(vstack)
+        .style(|s| s.flex_col().width_full().padding_vert(4.0))
+        .scroll()
+        // Stretched across the rail rather than its full width, so a selected
+        // row can reach the window's edge under the bar.
+        .class(crate::scrollers::ToEdge)
+        .style(|s| s.flex_grow(1.0_f32).flex_basis(0.0).min_height(0.0))
 }
 
 fn tree_row(
@@ -369,12 +414,12 @@ fn tree_row(
 ) -> impl IntoView {
     let is_dir = row.is_dir;
     let depth = row.depth;
-    let label = row.label.clone();
+    let label = row.label().to_string();
     let click_row = row.clone();
     let chevron_row = row.clone();
     let chevron_click_row = row.clone();
     let is_expanded = move || state.expanded.with(|e| tree::is_expanded(&chevron_row, e));
-    let (active_path, file_path, viewed_path, scroll_path) = (
+    let (active_path, file_path, viewed_path, debug_path) = (
         row.path.clone(),
         row.path.clone(),
         row.path.clone(),
@@ -384,19 +429,22 @@ fn tree_row(
     let is_active = Memo::new(move |_| {
         state
             .active
-            .with(|a| a.as_deref() == Some(active_path.as_str()))
+            .with(|a| a.as_deref() == Some(active_path.as_ref()))
     });
     // A file the pull request touched carries its status, churn and Viewed
     // check, so the changes are marked while browsing the whole tree.
-    let file = Memo::new(move |_| changed.with(|c| c.get(&file_path).cloned()));
+    let file = Memo::new(move |_| changed.with(|c| c.get(file_path.as_ref()).cloned()));
     // A viewed file drops to the subtle colour, name and counts alike, so
     // what is left to read stands out from what is done.
     let is_viewed = Memo::new(move |_| {
-        changed.with(|c| c.get(&viewed_path).is_some_and(|f| state.is_viewed(f)))
+        changed.with(|c| {
+            c.get(viewed_path.as_ref())
+                .is_some_and(|f| state.is_viewed(f))
+        })
     });
     let dir_open = Memo::new(move |_| is_dir.then(&is_expanded));
 
-    let row = Stack::horizontal((
+    Stack::horizontal((
         Empty::new().style(move |s| s.width(depth as f64 * 12.0).flex_shrink(0.0_f32)),
         // A chevron drawn rather than typed: the arrow characters are not in
         // the UI font and rendered as missing-glyph boxes. On a directory
@@ -459,7 +507,7 @@ fn tree_row(
     .on_event_stop(el::Click, move |_, _| {
         // A directory that is itself a change, a submodule, opens like a
         // file: the diff is what the reader came for. The chevron shuts it.
-        if is_dir && !changed.with(|c| c.contains_key(&click_row.path)) {
+        if is_dir && !changed.with(|c| c.contains_key(click_row.path.as_ref())) {
             state
                 .expanded
                 .update(|expanded| tree::toggle_row(expanded, &click_row));
@@ -481,21 +529,7 @@ fn tree_row(
             base
         }
     })
-    .debug_name(format!("tree-row:{scroll_path}"));
-    // The row of the file just opened scrolls into view. From the first
-    // layout after the ask rather than at once: a row the open brought
-    // into the tree, by opening its directory or turning the filter off,
-    // has no place to scroll to until it is laid out.
-    let row_id = row.view_id();
-    row.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-        let mine = state
-            .scroll_to_row
-            .with_untracked(|p| p.as_deref() == Some(scroll_path.as_str()));
-        if mine {
-            state.scroll_to_row.set(None);
-            row_id.scroll_to(None);
-        }
-    })
+    .debug_name(format!("tree-row:{debug_path}"))
 }
 
 /// The right end of a changed file's row: its status, its churn, and the
@@ -993,9 +1027,11 @@ mod tests {
             viewport.contains_rect(rect),
             "row 60 at {rect:?} is in the rail's {viewport:?}"
         );
-        // The list scrolled: the top row is off the top.
-        let top = find(harness.root_id(), "tree-row:src").unwrap();
-        assert!(top.get_visual_rect_no_clip().y1 < viewport.y0);
+        // The list scrolled: the top row is off the top (unmounted by the
+        // virtual stack, or positioned above the viewport).
+        if let Some(top) = find(harness.root_id(), "tree-row:src") {
+            assert!(top.get_visual_rect_no_clip().y1 < viewport.y0);
+        }
         assert_eq!(state.scroll_to_row.get(), None);
     }
 

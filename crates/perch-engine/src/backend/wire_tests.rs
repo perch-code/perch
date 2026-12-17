@@ -307,7 +307,7 @@ fn events_cross_the_wire_whole() {
         model: "opus".into(),
         ..Default::default()
     };
-    round_trip(&Event::AgentRunUpdated { run });
+    round_trip(&Event::AgentRunUpdated { run: Box::new(run) });
 
     // Reveals are keyed by (path, blob), which JSON cannot have as a key.
     let reveals: perch_cache::StoredReveals =
@@ -340,7 +340,7 @@ fn events_cross_the_wire_whole() {
         repo: None,
         is_app_avatar: false,
         url: "u".into(),
-        bytes: vec![0, 255, 7],
+        bytes: Arc::from([0u8, 255, 7]),
     };
     let json = serde_json::to_string(&avatar).unwrap();
     assert!(json.contains("\"AP8H\""), "{json}");
@@ -353,13 +353,13 @@ fn events_cross_the_wire_whole() {
         panic!("not an avatar");
     };
     assert!(!is_app_avatar);
-    assert_eq!(bytes, vec![0, 255, 7]);
+    assert_eq!(bytes.as_ref(), &[0, 255, 7]);
     let app_avatar = Event::Avatar {
         account: None,
         repo: None,
         is_app_avatar: true,
         url: "u".into(),
-        bytes: vec![1, 2],
+        bytes: Arc::from([1u8, 2]),
     };
     let Event::Avatar { is_app_avatar, .. } = round_trip(&app_avatar) else {
         panic!("not an app avatar");
@@ -439,7 +439,7 @@ fn what_discovery_found_reaches_a_window_across_the_wire() {
         .efforts
         .insert("gpt".into(), vec!["low".into(), "high".into()]);
     config.repo[0].resolve(Some("me/notes".parse().unwrap()));
-    let event = Event::AgentConfig(config.agent.redacted_for_wire());
+    let event = Event::AgentConfig(Box::new(config.agent.redacted_for_wire()));
     let wire_json = serde_json::to_string(&event).unwrap();
     for secret in [
         "hidden-agent-secret",
@@ -522,7 +522,7 @@ fn the_token_stays_with_the_engine() {
     std::fs::write(&path, text).unwrap();
     let config = Config::read(&path).unwrap();
     assert_eq!(config.token.as_deref(), Some("ghp_secret"));
-    let settings = Event::Settings(SettingsFile::read(&path, text, &config, &[]));
+    let settings = Event::Settings(Box::new(SettingsFile::read(&path, text, &config, &[])));
     let json = serde_json::to_string(&settings).unwrap();
     for secret in [
         "ghp_secret",
@@ -535,9 +535,12 @@ fn the_token_stays_with_the_engine() {
             "settings wire leaked {secret}: {json}"
         );
     }
-    let Event::Settings(SettingsFile {
+    let Event::Settings(file) = serde_json::from_str(&json).unwrap() else {
+        panic!("not settings");
+    };
+    let SettingsFile {
         config: Some(back), ..
-    }) = serde_json::from_str(&json).unwrap()
+    } = *file
     else {
         panic!("not settings");
     };
@@ -1460,12 +1463,20 @@ fn loaded_file_travels_as_raw_inputs_and_rebuilds_whole() {
         assert_eq!(back.scope, original.scope);
         assert_eq!(back.blob, original.blob);
         assert_eq!(back.buffer.text, original.buffer.text);
-        assert_eq!(back.buffer.rows, original.buffer.rows);
+        assert_eq!(
+            back.buffer.iter_rows().collect::<Vec<_>>(),
+            original.buffer.iter_rows().collect::<Vec<_>>()
+        );
         assert_eq!(back.buffer.change_starts, original.buffer.change_starts);
         assert_eq!(back.base_text, original.base_text);
         assert_eq!(
-            back.base_buffer.as_ref().map(|b| (&b.text, &b.rows)),
-            original.base_buffer.as_ref().map(|b| (&b.text, &b.rows))
+            back.base_buffer
+                .as_ref()
+                .map(|b| (&b.text, b.iter_rows().collect::<Vec<_>>())),
+            original
+                .base_buffer
+                .as_ref()
+                .map(|b| (&b.text, b.iter_rows().collect::<Vec<_>>()))
         );
         assert_eq!(back.alignment, original.alignment);
         assert_eq!(back.base_to_display, original.base_to_display);
@@ -1705,4 +1716,19 @@ async fn code_preview_reads_worktree_lines_rejects_traversal_and_flags_binary() 
         }
         other => panic!("expected binary Found, got {other:?}"),
     }
+}
+
+#[test]
+fn memory_compact_type_sizes() {
+    let event_sz = std::mem::size_of::<Event>();
+    let msg_sz = std::mem::size_of::<perch_core::CommentMessage>();
+    let run_sz = std::mem::size_of::<perch_core::RunRecord>();
+    let span_sz = std::mem::size_of::<perch_syntax::Span>();
+    let item_sz = std::mem::size_of::<perch_core::Item>();
+    eprintln!(
+        "SIZES: Event={event_sz} CommentMessage={msg_sz} RunRecord={run_sz} Span={span_sz} Item={item_sz}"
+    );
+    assert_eq!(span_sz, 12, "perch_syntax::Span must stay 12 bytes");
+    assert!(msg_sz <= 320, "CommentMessage grew unexpectedly: {msg_sz}");
+    assert!(event_sz <= 320, "Event grew unexpectedly: {event_sz}");
 }

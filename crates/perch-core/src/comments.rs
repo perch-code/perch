@@ -169,7 +169,7 @@ impl CommentThread {
         self.messages
             .iter()
             .rev()
-            .filter_map(|m| m.run.as_ref())
+            .filter_map(|m| m.run.as_deref())
             .find(|r| r.status == RunStatus::Completed)
             .filter(|r| r.backend == backend && r.session_id.is_some())
     }
@@ -187,14 +187,14 @@ impl CommentThread {
         self.messages
             .iter()
             .rev()
-            .find_map(|m| m.run.as_ref())
+            .find_map(|m| m.run.as_deref())
             .map(|r| r.mode)
     }
 
     pub fn running_run(&self) -> Option<&RunRecord> {
         self.messages
             .iter()
-            .filter_map(|m| m.run.as_ref())
+            .filter_map(|m| m.run.as_deref())
             .find(|r| r.status.is_active())
     }
 
@@ -281,7 +281,7 @@ pub struct CommentMessage {
     /// question carries the run that is answering it while it runs, so
     /// the thread has somewhere to show the steps before there is an
     /// answer.
-    pub run: Option<RunRecord>,
+    pub run: Option<Box<RunRecord>>,
     /// Canonical forge-scoped ID of this comment; `None` until it is posted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_id: Option<crate::RemoteId>,
@@ -1372,7 +1372,7 @@ mod tests {
                 },
                 body: String::new(),
                 created_at: Timestamp::UNIX_EPOCH,
-                run: Some(r),
+                run: Some(Box::new(r)),
                 remote_id: None,
                 handle: None,
                 html_url: None,

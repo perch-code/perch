@@ -107,6 +107,11 @@ impl Default for Pane {
 /// How many items' pages are kept.
 const KEPT_PAGES: usize = 8;
 
+/// How many most-recent kept pages retain all loaded files (including closed
+/// tabs); older kept pages trim `files` down to open tabs, active file, and
+/// comment-anchored files.
+const FULL_KEPT_PAGES: usize = 3;
+
 /// An item as it was showing when it was left: what its open brought,
 /// kept so that going back to it paints at once. The open that follows
 /// reads everything again and lands over it. Its pane is `Pane`'s to
@@ -142,10 +147,21 @@ struct Page {
     changed_only: bool,
     expanded: std::collections::HashSet<String>,
     files: HashMap<String, Arc<LoadedFile>>,
+    /// Paths that must stay cached once this page ages past `FULL_KEPT_PAGES`
+    /// (`None` once already trimmed).
+    essential_files: Option<HashSet<String>>,
     comment_threads: Arc<Vec<CommentThread>>,
     test_threads: Arc<std::collections::BTreeSet<String>>,
     symbols: HashMap<String, Arc<Outline>>,
     names: HashMap<String, Named>,
+}
+
+impl Page {
+    fn trim_nonessential_files(&mut self) {
+        if let Some(essential) = self.essential_files.take() {
+            self.files.retain(|path, _| essential.contains(path));
+        }
+    }
 }
 
 /// Where the reader was in a file: the view's scroll, and the caret.
@@ -955,7 +971,7 @@ fn head_text(buffer: &DisplayBuffer) -> String {
     buffer
         .text
         .lines()
-        .zip(&buffer.rows)
+        .zip(buffer.iter_rows())
         .filter(|(_, row)| row.head_line().is_some())
         .map(|(line, _)| line)
         .collect::<Vec<_>>()
@@ -2752,6 +2768,21 @@ impl ReviewState {
             return;
         };
         let id = item.id.clone();
+        // Capture the paths that must stay cached once this page ages past
+        // `FULL_KEPT_PAGES` (open tabs, active file, and comment anchors),
+        // while keeping all loaded files intact for the most recent reviews.
+        let essential_files: HashSet<String> = self
+            .tabs
+            .with_untracked(|tabs| tabs.iter().map(|t| t.path.clone()).collect::<HashSet<_>>())
+            .into_iter()
+            .chain(self.active.get_untracked())
+            .chain(self.comment_threads.with_untracked(|threads| {
+                threads
+                    .iter()
+                    .filter_map(|t| t.anchor.as_ref().map(|a| a.path.clone()))
+                    .collect::<Vec<_>>()
+            }))
+            .collect();
         let page = Page {
             phase,
             item,
@@ -2783,6 +2814,7 @@ impl ReviewState {
             changed_only: self.changed_only.get_untracked(),
             expanded: self.expanded.get_untracked(),
             files: self.files.get_untracked(),
+            essential_files: Some(essential_files),
             comment_threads: self.comment_threads.get_untracked(),
             test_threads: self.test_threads.get_untracked(),
             symbols: self.symbols.get_untracked(),
@@ -2793,6 +2825,12 @@ impl ReviewState {
             pages.push((id, std::rc::Rc::new(page)));
             if pages.len() > KEPT_PAGES {
                 pages.remove(0);
+            }
+            let trim_before = pages.len().saturating_sub(FULL_KEPT_PAGES);
+            for (_, kept) in &mut pages[..trim_before] {
+                if let Some(page) = std::rc::Rc::get_mut(kept) {
+                    page.trim_nonessential_files();
+                }
             }
         });
     }
@@ -5827,7 +5865,7 @@ impl ReviewState {
                 let source = (!f.truncated)
                     .then(|| match anchor.side {
                         perch_core::Side::Left => {
-                            f.base_buffer.as_ref().map(|b| Arc::from(b.text.as_str()))
+                            f.base_buffer.as_ref().map(|b| Arc::clone(&b.text))
                         }
                         perch_core::Side::Right => Some(head_text(&f.buffer).into()),
                     })
@@ -6158,8 +6196,12 @@ impl ReviewState {
     /// an agent's message is offered on, and Reply on a reviewer's. A
     /// tracked read of the pull request and the issue, which land after
     /// the threads do.
+    #[cfg(test)]
     pub fn github_offered_on(&self, thread: &CommentThread) -> bool {
-        let takes_draft = thread.anchor.is_some() || thread.remote.is_some();
+        self.github_offered_for_draft(thread.anchor.is_some() || thread.remote.is_some())
+    }
+
+    pub fn github_offered_for_draft(&self, takes_draft: bool) -> bool {
         let on_issue = self.issue.with(Option::is_some);
         self.pull_request.with(|pull| match pull.as_ref() {
             None => on_issue && !takes_draft,
@@ -6453,12 +6495,12 @@ fn aligned_head_ranges(file: &LoadedFile, anchor: &Anchor) -> Vec<(usize, usize)
     let last = anchor.start_line.max(anchor.line) as usize;
     let mut out: Vec<(usize, usize)> = Vec::new();
     for head in file.alignment.iter().filter_map(|&(base, head)| {
-        let base = base?;
+        let base = base?.get() as usize;
         (first..=last)
             .contains(&base)
             .then_some(head)
-            .flatten()?
-            .checked_sub(1)
+            .flatten()
+            .map(|h| h.get() as usize - 1)
     }) {
         match out.last_mut() {
             Some((_, end)) if end.checked_add(1) == Some(head) => *end = head,
@@ -7739,10 +7781,10 @@ mod tests {
 
         // A follow-up goes on as its thread's last run went.
         let mut thread = github_thread(1, 3, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
-        thread.messages[0].run = Some(perch_core::RunRecord {
+        thread.messages[0].run = Some(Box::new(perch_core::RunRecord {
             mode: RunMode::Work,
             ..Default::default()
-        });
+        }));
         let thread_id = thread.id.clone();
         state.comment_threads.set(Arc::new(vec![thread]));
         state.open_composer(Some(thread_id), None, String::new(), choice.clone());
@@ -8984,7 +9026,7 @@ mod tests {
         last.author = author;
         last.origin = origin;
         last.remote_id = github_id.map(|id| perch_core::RemoteId::new(format!("gh:rc:{id}")));
-        last.run = run;
+        last.run = run.map(Box::new);
         thread.messages.push(last);
         thread
     }
@@ -9599,5 +9641,92 @@ mod tests {
         assert!(!state.claim_opening_retry("src/fail.rs", fail_epoch));
         scope.dispose();
         assert!(!state.claim_opening_retry("src/other.rs", other_epoch));
+    }
+
+    #[test]
+    fn kept_pages_retain_all_files_for_recent_reviews_and_trim_older_ones() {
+        let state = ReviewState::new();
+        let make_file = |path: &str| {
+            Arc::new(crate::backend::build_loaded_file(
+                path.into(),
+                "fn main() {}\n".into(),
+                "fn main() {}\n".into(),
+                Some(ChangeStatus::Modified),
+                false,
+                Scope::Branch,
+                String::new(),
+            ))
+        };
+        let repo: perch_core::RepoKey = "github.com/acme/perch".parse().unwrap();
+        let now: jiff::Timestamp = "2026-09-18T10:00:00Z".parse().unwrap();
+        let load_review = |id: &str| {
+            let mut item = perch_core::Item::new(&repo, now);
+            item.id = id.into();
+            state.item.set(Some(Arc::new(item)));
+            state.phase.set(Phase::Ready);
+            state.ready.set(true);
+            state.files_pending.set(None);
+            state.historical_review.set(None);
+            state.tabs.set(Vec::new());
+            state.open_tab("open.rs");
+            state.comment_threads.set(Arc::new(vec![anchored(
+                "c1",
+                1,
+                1,
+                "2026-09-18T10:00:00Z",
+                false,
+            )]));
+            state.files.set(HashMap::from([
+                ("open.rs".into(), make_file("open.rs")),
+                ("src/x.rs".into(), make_file("src/x.rs")),
+                ("closed.rs".into(), make_file("closed.rs")),
+            ]));
+        };
+
+        // Push 3 kept pages: all 3 should keep every loaded file (including closed.rs).
+        for id in ["p0", "p1", "p2"] {
+            load_review(id);
+            state.keep_page();
+        }
+        state.pages.with_untracked(|pages| {
+            assert_eq!(pages.len(), 3);
+            for (id, page) in pages {
+                assert!(
+                    page.files.contains_key("closed.rs"),
+                    "recent kept page {id} should keep closed files"
+                );
+            }
+        });
+
+        // Pushing p3 and p4 ages p0 and p1 past FULL_KEPT_PAGES (= 3): they
+        // drop closed.rs while keeping open.rs and comment-anchored src/x.rs,
+        // and subsequent pushes must not wipe already-trimmed essential files.
+        for id in ["p3", "p4"] {
+            load_review(id);
+            state.keep_page();
+        }
+        state.pages.with_untracked(|pages| {
+            assert_eq!(pages.len(), 5);
+            for (id, page) in &pages[..2] {
+                assert!(
+                    !page.files.contains_key("closed.rs"),
+                    "older kept page {id} should trim closed non-commented files"
+                );
+                assert!(
+                    page.files.contains_key("open.rs"),
+                    "older kept page {id} must keep open tab"
+                );
+                assert!(
+                    page.files.contains_key("src/x.rs"),
+                    "older kept page {id} must keep comment-anchored file"
+                );
+            }
+            for (id, page) in &pages[2..] {
+                assert!(
+                    page.files.contains_key("closed.rs"),
+                    "recent kept page {id} should retain all loaded files"
+                );
+            }
+        });
     }
 }

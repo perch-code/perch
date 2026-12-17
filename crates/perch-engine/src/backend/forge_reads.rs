@@ -23,8 +23,42 @@ struct BranchValidator {
 }
 type Responses<T> = Mutex<Entries<T>>;
 
+/// Maximum approximate payload bytes kept per conditional response cache.
+const RESPONSE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+trait ApproxBytes {
+    fn approx_bytes(&self) -> usize;
+}
+
+impl ApproxBytes for PullRequest {
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<PullRequest>()
+            + self.title.len()
+            + self.html_url.len()
+            + self.head_ref.len()
+            + self.base_ref.len()
+    }
+}
+
+impl ApproxBytes for Discussion {
+    fn approx_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Discussion>() + self.body.len();
+        for c in &self.comments {
+            bytes += std::mem::size_of_val(c) + c.body.len();
+        }
+        for c in &self.review_comments {
+            bytes += std::mem::size_of_val(c) + c.body.len() + c.diff_hunk.len();
+        }
+        for r in &self.reviews {
+            bytes += std::mem::size_of_val(r) + r.body.len();
+        }
+        bytes
+    }
+}
+
 struct Entries<T> {
     responses: VecDeque<Response<T>>,
+    bytes: usize,
     // Concurrent readers share a ticket until a mutation forgets their subject.
     active: HashMap<SubjectKey, Weak<()>>,
 }
@@ -33,6 +67,7 @@ impl<T> Default for Entries<T> {
     fn default() -> Self {
         Self {
             responses: VecDeque::new(),
+            bytes: 0,
             active: HashMap::new(),
         }
     }
@@ -49,8 +84,19 @@ impl<T> Entries<T> {
         ticket
     }
 
+    fn remove_subject(&mut self, key: &SubjectKey) {
+        self.responses.retain(|r| {
+            if &r.subject == key {
+                self.bytes = self.bytes.saturating_sub(r.bytes);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn forget(&mut self, key: &SubjectKey) {
-        self.responses.retain(|r| &r.subject != key);
+        self.remove_subject(key);
         self.active.remove(key);
     }
 }
@@ -109,6 +155,7 @@ struct Response<T> {
     credentials: Option<CredentialVersion>,
     validator: String,
     value: Arc<T>,
+    bytes: usize,
 }
 
 pub(super) struct Reader<'a> {
@@ -200,7 +247,10 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    async fn read<T: Clone, F: Future<Output = Result<Conditional<T>, ForgeError>>>(
+    async fn read<
+        T: Clone + ApproxBytes,
+        F: Future<Output = Result<Conditional<T>, ForgeError>>,
+    >(
         &self,
         cache: &Responses<T>,
         fetch: impl Fn(Option<String>) -> F,
@@ -244,19 +294,30 @@ impl<'a> Reader<'a> {
                 ForgeError::Decode("forge returned unchanged without a cached response".into())
             }),
             Conditional::Changed { value, validator } => {
-                let cache = &mut entries.responses;
-                cache.retain(|r| r.subject != self.key);
-                if let Some(validator) = validator {
-                    // Only recently viewed subjects benefit from a later conditional read.
-                    if cache.len() >= 32 {
-                        cache.pop_front();
+                entries.remove_subject(&self.key);
+                // Snapshot-hash validators (`sha256:`) are computed only after
+                // fetching the full payload anyway, so caching the full struct
+                // saves zero network requests while retaining megabytes of RAM.
+                if let Some(validator) = validator.filter(|v| !v.starts_with("sha256:")) {
+                    let size = value.approx_bytes();
+                    if size <= RESPONSE_BUDGET_BYTES {
+                        while entries.responses.len() >= 32
+                            || entries.bytes + size > RESPONSE_BUDGET_BYTES
+                        {
+                            let Some(evicted) = entries.responses.pop_front() else {
+                                break;
+                            };
+                            entries.bytes = entries.bytes.saturating_sub(evicted.bytes);
+                        }
+                        entries.bytes += size;
+                        entries.responses.push_back(Response {
+                            subject: self.key.clone(),
+                            credentials: version,
+                            validator,
+                            value: Arc::new(value.clone()),
+                            bytes: size,
+                        });
                     }
-                    cache.push_back(Response {
-                        subject: self.key.clone(),
-                        credentials: version,
-                        validator,
-                        value: Arc::new(value.clone()),
-                    });
                 }
                 Ok(value)
             }

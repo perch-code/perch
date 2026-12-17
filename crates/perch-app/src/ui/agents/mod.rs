@@ -149,6 +149,7 @@ pub(crate) fn show_output(app: AppState, review: ReviewState, backend: &Backend,
 }
 
 fn expand(app: AppState, review: ReviewState, backend: &Backend, run_id: &str, full: bool) {
+    app.touch_agent_run_events(run_id);
     if app
         .agent_run_events
         .with_untracked(|all| !all.contains_key(run_id))
@@ -469,7 +470,10 @@ mod tests {
         assert!(step_clock(app));
         run.last_event_sequence += 1;
         run.latest_activity = Some("Reading the next file".into());
-        app.apply_with_review(crate::backend::Event::AgentRunUpdated { run }, review);
+        app.apply_with_review(
+            crate::backend::Event::AgentRunUpdated { run: Box::new(run) },
+            review,
+        );
         harness.rebuild();
         assert_eq!(app.now.get_untracked(), polled);
         assert!(!harness.paint_requested());
@@ -564,7 +568,7 @@ mod tests {
         app.apply_with_review(
             crate::backend::Event::ReviewGroupUpdated {
                 item_id: "other-pr".into(),
-                summary: other,
+                summary: Box::new(other),
             },
             review,
         );
@@ -574,7 +578,7 @@ mod tests {
         app.apply_with_review(
             crate::backend::Event::ReviewGroupUpdated {
                 item_id: "pr".into(),
-                summary: active_group,
+                summary: Box::new(active_group),
             },
             review,
         );

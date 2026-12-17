@@ -5,12 +5,15 @@
 //! while it is on screen; its results live in `AppState::browse`, never in
 //! the database.
 
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, SignalGet, SignalWith};
-use floem::views::{dyn_stack, Container, Decorators, Empty, Label, ScrollExt, Stack};
+use floem::views::{
+    virtual_stack, Container, Decorators, Empty, Label, ScrollExt, Stack, VirtualVector,
+};
 use perch_core::{ItemKind, SearchHit, SubjectState};
 
 use crate::backend::Backend;
@@ -102,6 +105,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         Effect::new(move |_| {
             let revision = state.browse_revision.get();
             if let Some(query) = query.get() {
+                state.touch_browse_query(&query);
                 backend.browse(&query, 1, None, false, revision);
             }
         });
@@ -120,18 +124,16 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     }
     let page = Memo::new(move |_| {
         let query = query.get()?;
-        state
-            .browse
-            .with(|all| all.get(&query).cloned().map(Arc::new))
+        state.browse.with(|all| all.get(&query).cloned())
     });
     let visible = Memo::new(move |_| {
         page.with(|page| {
             let Some(page) = page else {
-                return Vec::new();
+                return HitRows(Arc::new(Vec::new()));
             };
-            state.item_query.with(|q| {
+            HitRows(Arc::new(state.item_query.with(|q| {
                 crate::items::search_hits(&page.hits, q, |repo| state.forge_kind_for_repo(repo))
-            })
+            })))
         })
     });
     let needs_repository = move || {
@@ -187,7 +189,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         })
         .debug_name("browse empty")
         .style(move |s| {
-            let empty = visible.with(Vec::is_empty)
+            let empty = visible.with(|v| v.0.is_empty())
                 && !page.with(|p| p.as_ref().is_some_and(|p| p.error.is_some() && p.pages == 0));
             s.font_size(theme::TEXT_META)
                 .color(theme::nav_subtle())
@@ -202,7 +204,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             move || open_repository_settings(state),
         )
         .style(move |s| s.margin(12.0).apply_if(!needs_repository(), |s| s.hide())),
-        dyn_stack(
+        virtual_stack(
             move || visible.get(),
             |hit: &SearchHit| {
                 (
@@ -214,9 +216,18 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     hit.title.clone(),
                 )
             },
-            move |hit| search_row(state, backend.clone(), hit, agents),
+            move |hit| {
+                let row = search_row(state, backend.clone(), hit, agents);
+                Container::new(row).style(|s| {
+                    s.width_full()
+                        .height(BROWSE_ROW_PITCH)
+                        .padding_bottom(BROWSE_ROW_PITCH - theme::ROW_HEIGHT)
+                        .flex_shrink(0.0_f32)
+                })
+            },
         )
-        .style(|s| s.flex_col().width_full().gap(1.0)),
+        .item_size_fixed(|| BROWSE_ROW_PITCH)
+        .style(|s| s.flex_col().width_full()),
         Label::new("Bitbucket repository discovery was limited. Select a repository to search it directly.")
             .debug_name("browse repository limit")
             .style(move |s| {
@@ -251,7 +262,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     .font_size(theme::TEXT_META)
                     .color(theme::nav_muted())
                     .margin_left(theme::NAV_GUTTER)
-                    .margin_top(8.0)
+                    .margin_top(7.0)
                     .padding_horiz(10.0)
                     .padding_vert(6.0)
                     .border_radius(14.0)
@@ -260,9 +271,25 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     .apply_if(!more, |s| s.hide())
             }),
     ))
-    .style(nav_row::list_style)
+    .style(|s| nav_row::list_style(s).padding_bottom(16.0 - (BROWSE_ROW_PITCH - theme::ROW_HEIGHT)))
     .scroll()
     .style(|s| s.width_full().flex_grow(1.0_f32).min_height(0.0))
+}
+
+const BROWSE_ROW_PITCH: f64 = theme::ROW_HEIGHT + 1.0;
+
+#[derive(Clone, PartialEq)]
+struct HitRows(Arc<Vec<SearchHit>>);
+
+impl VirtualVector<SearchHit> for HitRows {
+    fn total_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn slice(&self, range: Range<usize>) -> impl Iterator<Item = SearchHit> {
+        let hits = Arc::clone(&self.0);
+        range.map(move |i| hits[i].clone())
+    }
 }
 
 /// One result, in the shape every row of the drawer has.
@@ -376,13 +403,12 @@ pub(crate) fn visible_hits(state: AppState) -> Vec<SearchHit> {
     let Some(query) = state.browse_query() else {
         return Vec::new();
     };
-    let hits = state
-        .browse
-        .with(|all| all.get(&query).map(|page| page.hits.clone()))
-        .unwrap_or_default();
+    let Some(page) = state.browse.with(|all| all.get(&query).cloned()) else {
+        return Vec::new();
+    };
     state
         .item_query
-        .with(|q| crate::items::search_hits(&hits, q, |repo| state.forge_kind_for_repo(repo)))
+        .with(|q| crate::items::search_hits(&page.hits, q, |repo| state.forge_kind_for_repo(repo)))
 }
 
 /// A Browse result offers the inbox action for its current notification state.
@@ -576,11 +602,11 @@ mod tests {
             query: query.clone(),
             page: 1,
             poll: false,
-            result: Ok(perch_forge::BrowsePage {
+            result: Ok(Box::new(perch_forge::BrowsePage {
                 discovery_limited: false,
                 hits: vec![hit(1, "Fence"), hit(2, "Spans")],
                 next_cursor: Some("opaque-page".into()),
-            }),
+            })),
         });
         repaint(&mut harness);
         let row = find(harness.root_id(), "browse row:a/b#1").expect("no row");
@@ -769,11 +795,11 @@ mod tests {
             query: query.clone(),
             page: 1,
             poll: false,
-            result: Ok(perch_forge::BrowsePage {
+            result: Ok(Box::new(perch_forge::BrowsePage {
                 discovery_limited: false,
                 hits: vec![hit(1, "Fence"), hit(2, "Spans")],
                 next_cursor: None,
-            }),
+            })),
         });
         repaint(&mut harness);
 

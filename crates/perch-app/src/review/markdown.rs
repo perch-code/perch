@@ -2567,17 +2567,18 @@ fn mentions<'t>(text: &'t str, host: &str) -> Vec<(&'t str, Option<String>)> {
 /// The blocks, stacked, at the body size, with `#12` linked to `repo`'s
 /// issue or pull request.
 pub fn render_in(text: &str, repo: &str, routing: crate::state::ForgeRouting) -> impl IntoView {
-    let repo = repo.parse().ok();
-    let text = text.to_owned();
-    let blocks = Memo::new(move |_| {
-        parse_sourced_with(&text, &Links::new(repo.clone(), Some(routing)), &[])
-            .into_iter()
-            .map(|(block, _)| block)
-            .collect::<Vec<_>>()
-    });
+    let repo: Option<perch_core::RepoKey> = repo.parse().ok();
+    let text: std::sync::Arc<str> = std::sync::Arc::from(text);
+    let links = Memo::new(move |_| Links::new(repo.clone(), Some(routing)));
     floem::views::dyn_container(
-        move || blocks.get(),
-        move |blocks| render_blocks_for(blocks, theme::TEXT_BODY, Some(routing)),
+        move || links.get(),
+        move |links| {
+            let blocks = parse_sourced_with(&text, &links, &[])
+                .into_iter()
+                .map(|(block, _)| block)
+                .collect();
+            render_blocks_for(blocks, theme::TEXT_BODY, Some(routing))
+        },
     )
     .style(|s| s.width_full())
 }
@@ -2627,7 +2628,10 @@ fn linked_body(text: &str, state: ReviewState, quiet: bool) -> AnyView {
         quiet,
         hovered_citation: Some(RwSignal::new(None)),
     };
-    passage(review_body(text, state, move |blocks| stack(blocks, ctx))).into_any()
+    passage(review_body(text, state, move |blocks| {
+        stack(blocks, ctx.clone())
+    }))
+    .into_any()
 }
 
 /// `text` parsed in the review's repository and drawn by `draw`, with
@@ -2641,29 +2645,35 @@ fn review_body(
     draw: impl Fn(Vec<Block>) -> AnyView + 'static,
 ) -> AnyView {
     let named = linked_commits(text, state);
-    let text = text.to_owned();
-    let repo = Memo::new(move |_| state.subject_repo());
-    let blocks = Memo::new(move |_| {
-        let links = Links::new(repo.get(), state.forge_routing);
-        parse_sourced_with(&text, &links, &named.get())
-            .into_iter()
-            .map(|(block, _)| block)
-            .collect::<Vec<_>>()
+    let text: std::sync::Arc<str> = std::sync::Arc::from(text);
+    let key = Memo::new(move |_| {
+        let links = Links::new(state.subject_repo(), state.forge_routing);
+        let commits = named.map_or_else(Vec::new, |m| m.get());
+        (links, commits)
     });
-    floem::views::dyn_container(move || blocks.get(), draw)
-        .style(|s| s.width_full())
-        .into_any()
+    floem::views::dyn_container(
+        move || key.get(),
+        move |(links, commits)| {
+            let blocks = parse_sourced_with(&text, &links, &commits)
+                .into_iter()
+                .map(|(block, _)| block)
+                .collect();
+            draw(blocks)
+        },
+    )
+    .style(|s| s.width_full())
+    .into_any()
 }
 
-fn linked_commits(text: &str, state: ReviewState) -> Memo<Vec<String>> {
+fn linked_commits(text: &str, state: ReviewState) -> Option<Memo<Vec<String>>> {
     let written: Vec<String> = sha_words(text)
         .into_iter()
         .map(|w| text[w].to_owned())
         .collect();
-    Memo::new(move |_| {
-        if written.is_empty() {
-            return Vec::new();
-        }
+    if written.is_empty() {
+        return None;
+    }
+    Some(Memo::new(move |_| {
         let known = state.known_commits();
         let mut named: Vec<_> = written
             .iter()
@@ -2672,7 +2682,7 @@ fn linked_commits(text: &str, state: ReviewState) -> Memo<Vec<String>> {
         named.sort_unstable();
         named.dedup();
         named
-    })
+    }))
 }
 
 /// How a block of a markdown file's preview stands against the base.
@@ -2707,14 +2717,14 @@ pub fn render_marked(
         hovered_citation: Some(RwSignal::new(None)),
     };
     let named = linked_commits(text, state);
-    let repo = Memo::new(move |_| state.subject_repo());
-    let marked = Memo::new(move |_| {
-        let links = Links::new(repo.get(), state.forge_routing);
-        build(&links, &named.get())
+    let key = Memo::new(move |_| {
+        let links = Links::new(state.subject_repo(), state.forge_routing);
+        let commits = named.map_or_else(Vec::new, |m| m.get());
+        (links, commits)
     });
     let body = floem::views::dyn_container(
-        move || marked.get(),
-        move |marked| marked_stack(marked, ctx),
+        move || key.get(),
+        move |(links, commits)| marked_stack(build(&links, &commits), ctx.clone()),
     )
     .style(|s| s.width_full())
     .into_any();
@@ -2744,9 +2754,9 @@ fn marked_stack(blocks: Vec<(Block, Mark)>, ctx: Ctx) -> AnyView {
             let ctx = match mark {
                 Mark::Removed => Ctx {
                     color: theme::diff_deleted_fg,
-                    ..ctx
+                    ..ctx.clone()
                 },
-                _ => ctx,
+                _ => ctx.clone(),
             };
             Container::new(block_view(block, ctx))
                 .debug_name(match mark {
@@ -2820,14 +2830,56 @@ pub fn render_suggesting(
         quiet: false,
         hovered_citation: Some(RwSignal::new(None)),
     };
-    passage(review_body(text, state, move |blocks| {
-        let original = original.clone();
-        let suggestions =
-            Memo::new(move |_| suggesting(blocks.clone(), state.forge_kind(), &*original));
-        floem::views::dyn_container(move || suggestions.get(), move |blocks| stack(blocks, ctx))
-            .style(|s| s.width_full())
-            .into_any()
-    }))
+    let named = linked_commits(text, state);
+    let mut ranges: Vec<SuggestionRange> = Vec::new();
+    for event in pulldown_cmark::Parser::new(text) {
+        if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::CodeBlock(
+            pulldown_cmark::CodeBlockKind::Fenced(info),
+        )) = event
+        {
+            if let Some(range) = info
+                .split_whitespace()
+                .next()
+                .and_then(SuggestionRange::parse)
+            {
+                if !ranges.contains(&range) {
+                    ranges.push(range);
+                }
+            }
+        }
+    }
+    let text: std::sync::Arc<str> = std::sync::Arc::from(text);
+    let key = Memo::new(move |_| {
+        let links = Links::new(state.subject_repo(), state.forge_routing);
+        let commits = named.map_or_else(Vec::new, |m| m.get());
+        let kind = state.forge_kind();
+        let originals: Vec<(SuggestionRange, Option<Original>)> = ranges
+            .iter()
+            .copied()
+            .filter(|r| r.supported_on(kind))
+            .map(|r| (r, original(r)))
+            .collect();
+        (links, commits, kind, originals)
+    });
+    let body = floem::views::dyn_container(
+        move || key.get(),
+        move |(links, commits, kind, originals)| {
+            let blocks: Vec<Block> = parse_sourced_with(&text, &links, &commits)
+                .into_iter()
+                .map(|(block, _)| block)
+                .collect();
+            let blocks = suggesting(blocks, kind, &|range| {
+                originals
+                    .iter()
+                    .find(|(r, _)| *r == range)
+                    .and_then(|(_, orig)| orig.clone())
+            });
+            stack(blocks, ctx.clone())
+        },
+    )
+    .style(|s| s.width_full())
+    .into_any();
+    passage(body)
 }
 
 /// The lines a `suggestion` fence's text puts in, as
@@ -2919,7 +2971,7 @@ fn render_blocks_for(
 
 /// How the blocks in a container are drawn: the prose size, its colour,
 /// how many lists deep, and the review the code in them is looked up in.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Ctx {
     size: f32,
     color: fn() -> Color,
@@ -3007,7 +3059,7 @@ fn stack(blocks: Vec<Block>, ctx: Ctx) -> AnyView {
         .into_iter()
         .zip(gaps)
         .map(|(block, gap)| {
-            block_view(block, ctx)
+            block_view(block, ctx.clone())
                 .style(move |s| s.margin_top(gap))
                 .into_any()
         })
@@ -3092,7 +3144,7 @@ fn image_view(image: Image, ctx: Ctx) -> AnyView {
         move || load.get(),
         move |loading| {
             if loading {
-                loaded_image_view(image.clone(), ctx)
+                loaded_image_view(image.clone(), ctx.clone())
             } else {
                 let source = url::Url::parse(&image.src)
                     .ok()
@@ -3147,7 +3199,7 @@ fn loaded_image_view(image: Image, ctx: Ctx) -> AnyView {
                 theme::weight_body(),
                 ctx.color,
                 prose_leading(),
-                ctx.refs,
+                ctx.refs.clone(),
                 ctx.hovered_citation,
             ),
         },
@@ -3224,12 +3276,21 @@ fn details_view(summary: Vec<Span>, blocks: Vec<Block>, ctx: Ctx) -> AnyView {
     .on_event_stop(el::Click, move |_, _| open.update(|open| *open = !*open))
     .style(|s| clickable(s).items_start().max_width_full())
     .debug_name("details:summary");
-    let body = stack(blocks, ctx)
-        .style(move |s| {
-            s.margin_top(space(ctx.size) * 2.0)
-                .apply_if(!shown.get(), |s| s.hide())
-        })
-        .debug_name("details:body");
+    let blocks = Rc::new(blocks);
+    let body = dyn_container(
+        move || shown.get(),
+        move |open| {
+            if open {
+                stack((*blocks).clone(), ctx.clone())
+                    .style(move |s| s.margin_top(space(ctx.size) * 2.0))
+                    .debug_name("details:body")
+                    .into_any()
+            } else {
+                Empty::new().into_any()
+            }
+        },
+    )
+    .style(move |s| s.width_full().apply_if(!shown.get(), |s| s.hide()));
     Stack::vertical((head, body))
         .style(|s| s.flex_col().width_full().items_start())
         .debug_name("details")
@@ -3342,16 +3403,19 @@ fn bullet(depth: usize) -> &'static str {
 }
 
 fn list_view(start: Option<u64>, items: Vec<Item>, ctx: Ctx) -> AnyView {
+    let size = ctx.size;
+    let depth = ctx.depth;
     let inner = Ctx {
-        depth: ctx.depth + 1,
+        depth: depth + 1,
         ..ctx
     };
     // One column for every marker in the list, wide enough for its
     // last number, so the text lines up down the list and the numbers
     // line up on their dots.
     let column = match start {
-        Some(n) => (theme::text_width(&format!("{}.", n + items.len() as u64 - 1), ctx.size) + 4.0)
-            .max(18.0),
+        Some(n) => {
+            (theme::text_width(&format!("{}.", n + items.len() as u64 - 1), size) + 4.0).max(18.0)
+        }
         None => 18.0,
     };
     let rows: Vec<AnyView> = items
@@ -3359,13 +3423,12 @@ fn list_view(start: Option<u64>, items: Vec<Item>, ctx: Ctx) -> AnyView {
         .enumerate()
         .map(|(i, item)| {
             let marker: AnyView = match item.checked {
-                Some(checked) => task_box(checked, ctx.size),
+                Some(checked) => task_box(checked, size),
                 None => {
                     let text = match start {
                         Some(n) => format!("{}.", n + i as u64),
-                        None => bullet(ctx.depth).to_string(),
+                        None => bullet(depth).to_string(),
                     };
-                    let size = ctx.size;
                     Container::new(Label::derived(move || text.clone()).style(move |s| {
                         // The prose's line box, so the marker shares its
                         // baseline.
@@ -3387,9 +3450,9 @@ fn list_view(start: Option<u64>, items: Vec<Item>, ctx: Ctx) -> AnyView {
             };
             Stack::horizontal((
                 marker,
-                stack(item.blocks, inner)
+                stack(item.blocks, inner.clone())
                     .style(|s| s.min_width(0.0).flex_grow(1.0_f32))
-                    .debug_name(format!("item-body:{}", ctx.depth)),
+                    .debug_name(format!("item-body:{depth}")),
             ))
             .style(|s| s.width_full().items_start())
             .into_any()
@@ -3451,7 +3514,7 @@ fn code_view(text: String, lang: Option<String>, ctx: Ctx) -> AnyView {
         server: lang.as_deref().and_then(perch_lsp::ServerKind::for_fence),
         ..Plan::default()
     };
-    if let Some(refs) = ctx.refs {
+    if let Some(refs) = ctx.refs.as_ref() {
         let symbols = code_refs::names_in_fence(lang.as_deref());
         plan.add_mentions(refs, 0, code_refs::scan(&text, symbols));
     }
@@ -3463,18 +3526,19 @@ fn code_view(text: String, lang: Option<String>, ctx: Ctx) -> AnyView {
             .border_color(theme::border_muted())
             .border_radius(theme::RADIUS)
     };
-    let whole = text.clone();
+    let whole: std::sync::Arc<str> = std::sync::Arc::from(text);
+    let run_text = whole.clone();
     let run = linked_run(plan, ctx.refs, move |links| {
-        let text = text.clone();
-        let styled_links = links.clone();
-        linked_text(text, links, move || {
+        let styled_links: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+        linked_text(run_text.to_string(), links, move || {
             (code_attrs(code_size, &styled_links), Vec::new())
         })
         .style(|s| s.width_full())
         .into_any()
     });
     let hovered = RwSignal::new(false);
-    let copy: Rc<dyn Fn()> = Rc::new(move || crate::ui::widgets::copy_to_clipboard(whole.clone()));
+    let copy: Rc<dyn Fn()> =
+        Rc::new(move || crate::ui::widgets::copy_to_clipboard(whole.to_string()));
     // On the block's own surface, so the line it sits over does not show
     // through the glyph.
     let copy = Container::new(crate::review::cards::hover_action(
@@ -3517,10 +3581,13 @@ fn diagram_view(text: String, lang: String, ctx: Ctx) -> AnyView {
                 .width_full()
                 .margin_bottom(4.0)
         });
-        Stack::vertical((note, code_view(text.clone(), Some(lang.clone()), ctx)))
-            .debug_name("diagram:broken")
-            .style(|s| s.flex_col().width_full())
-            .into_any()
+        Stack::vertical((
+            note,
+            code_view(text.clone(), Some(lang.clone()), ctx.clone()),
+        ))
+        .debug_name("diagram:broken")
+        .style(|s| s.flex_col().width_full())
+        .into_any()
     })
     .into_any()
 }
@@ -3581,7 +3648,7 @@ fn suggestion_view(lines: Vec<String>, original: Option<Original>, foot: Option<
 
 /// A fenced block's text in the code font, its links in the links'
 /// colour.
-fn code_attrs(size: f32, links: &[(Range<usize>, Target)]) -> AttrsList {
+fn code_attrs(size: f32, links: &[Range<usize>]) -> AttrsList {
     let family = theme::code_font_families();
     let base = || {
         Attrs::new()
@@ -3592,7 +3659,7 @@ fn code_attrs(size: f32, links: &[(Range<usize>, Target)]) -> AttrsList {
             .line_height(LineHeightValue::Normal(theme::PROSE_CODE_LINE_HEIGHT))
     };
     let mut list = AttrsList::new(base());
-    for (range, _) in links {
+    for range in links {
         list.add_span(range.clone(), base().color(theme::link()));
     }
     list
@@ -3606,12 +3673,13 @@ fn table_view(
 ) -> AnyView {
     let columns = align.len().max(head.len()).max(1);
     let align_of = |col: usize| align.get(col).copied().unwrap_or(Align::Left);
+    let quiet = ctx.quiet;
     let mut cells: Vec<AnyView> = Vec::new();
     let mut head = head;
     head.resize(columns, Vec::new());
     for (col, spans) in head.into_iter().enumerate() {
         cells.push(
-            cell_view(spans, align_of(col), ctx, Cell::Head)
+            cell_view(spans, align_of(col), ctx.clone(), Cell::Head)
                 .debug_name(format!("cell:0:{col}"))
                 .into_any(),
         );
@@ -3626,11 +3694,11 @@ fn table_view(
         };
         for (col, spans) in row.into_iter().enumerate() {
             cells.push(
-                cell_view(spans, align_of(col), ctx, kind)
+                cell_view(spans, align_of(col), ctx.clone(), kind)
                     .style(move |s| {
                         // GitHub stripes every other row; a document's
                         // rows have only their rules.
-                        if r % 2 == 1 && !ctx.quiet {
+                        if r % 2 == 1 && !quiet {
                             s.background(theme::canvas_subtle())
                         } else {
                             s
@@ -3653,7 +3721,7 @@ fn table_view(
                 .grid_template_columns(template.clone())
                 .align_self(floem::taffy::AlignItems::FLEX_START)
                 .max_width_full()
-                .apply_if(!ctx.quiet, |s| {
+                .apply_if(!quiet, |s| {
                     s.border(1.0)
                         .border_color(theme::border())
                         .border_radius(theme::RADIUS)
@@ -3759,10 +3827,14 @@ fn references_view(references: Vec<Reference>, ctx: Ctx) -> AnyView {
     let rows: Vec<AnyView> = references
         .into_iter()
         .map(|reference| {
-            let target = resolve_url(&reference.url, ctx.refs);
+            let target = resolve_url(&reference.url, ctx.refs.as_ref());
             let preview_target = target.clone();
-            let (icon, dest) =
-                reference_meta_for(&reference.url, &reference.title, ctx.refs, ctx.routing);
+            let (icon, dest) = reference_meta_for(
+                &reference.url,
+                &reference.title,
+                ctx.refs.as_ref(),
+                ctx.routing,
+            );
             let row_hovered = RwSignal::new(false);
             let number = reference.number;
             let is_on_memo = Memo::new(move |_| {
@@ -3919,14 +3991,14 @@ fn track_reference_hover<V: IntoView + 'static>(
 /// from what Perch recognises (GitHub pull request, issue, discussion,
 /// commit, repository, worktree file, chat host, or generic host).
 #[cfg(test)]
-fn reference_meta(url: &str, title: &str, refs: Option<Refs>) -> (SidebarIcon, Option<String>) {
+fn reference_meta(url: &str, title: &str, refs: Option<&Refs>) -> (SidebarIcon, Option<String>) {
     reference_meta_for(url, title, refs, None)
 }
 
 fn reference_meta_for(
     url: &str,
     title: &str,
-    refs: Option<Refs>,
+    refs: Option<&Refs>,
     routing: Option<crate::state::ForgeRouting>,
 ) -> (SidebarIcon, Option<String>) {
     let dedup = |dest: String| -> Option<String> {
@@ -4040,11 +4112,20 @@ fn prose_view(
     hovered_citation: Option<RwSignal<Option<usize>>>,
     fill: bool,
 ) -> AnyView {
-    let plan = plan(&spans, refs);
+    let plan = plan(&spans, refs.as_ref());
+    let draw_refs = refs.clone();
     linked_run(plan, refs, move |links| {
-        let (text, attrs, links, strikes, formulas, citations) =
-            layout(&spans, size, weight, color, leading, links, refs);
-        let (spans, styled_links) = (spans.clone(), links.clone());
+        let (text, attrs, links, strikes, formulas, citations) = layout(
+            &spans,
+            size,
+            weight,
+            color,
+            leading,
+            links,
+            draw_refs.as_ref(),
+        );
+        let spans = spans.clone();
+        let link_ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
         // Reuse the initial `(attrs, strikes)` computed above on mount instead
         // of running `layout()` a second time immediately inside `linked()`.
         let initial = std::cell::RefCell::new(Some((attrs, strikes)));
@@ -4058,16 +4139,7 @@ fn prose_view(
                 if let Some(first) = initial.borrow_mut().take() {
                     return first;
                 }
-                let (_, attrs, _, strikes, _, _) = layout(
-                    &spans,
-                    size,
-                    weight,
-                    color,
-                    leading,
-                    styled_links.clone(),
-                    refs,
-                );
-                (attrs, strikes)
+                layout_attrs(&spans, size, weight, color, leading, &link_ranges)
             },
         )
         .style(move |s| if fill { s.width_full() } else { s })
@@ -4077,7 +4149,7 @@ fn prose_view(
 
 /// Where a link's destination opens: a commit or file in the worktree
 /// opens in Files; anything else opens as a URL.
-fn resolve_url(url: &str, refs: Option<Refs>) -> Target {
+fn resolve_url(url: &str, refs: Option<&Refs>) -> Target {
     refs.and_then(|refs| {
         refs.commit_target(url).or_else(|| {
             let file = refs.file_target(refs.file_for_url(url)?);
@@ -4091,7 +4163,7 @@ fn resolve_url(url: &str, refs: Option<Refs>) -> Target {
 /// path into the worktree or a commit the checkout has opening in Files
 /// rather than the browser, and, with a review to look in, the code its
 /// code spans name. A link's runs split by another style are one link.
-fn plan(spans: &[Span], refs: Option<Refs>) -> Plan {
+fn plan(spans: &[Span], refs: Option<&Refs>) -> Plan {
     let mut plan = Plan::default();
     let mut urls: Vec<(Range<usize>, String)> = Vec::new();
     let mut at = 0;
@@ -4172,7 +4244,7 @@ fn layout(
     color: fn() -> Color,
     leading: LineHeightValue,
     links: Vec<(Range<usize>, Target)>,
-    refs: Option<Refs>,
+    refs: Option<&Refs>,
 ) -> (
     String,
     AttrsList,
@@ -4298,6 +4370,112 @@ fn layout(
         }
     }
     (text, list, links, strikes, formulas, citations)
+}
+
+/// Theme-restyle helper for [`prose_view`]: rebuilds `AttrsList` and
+/// `Vec<Strike>` using only `link_ranges`, without keeping duplicate
+/// `Target`s or `Refs` alive in the restyle closure.
+fn layout_attrs(
+    spans: &[Span],
+    size: f32,
+    weight: FontWeight,
+    color: fn() -> Color,
+    leading: LineHeightValue,
+    link_ranges: &[Range<usize>],
+) -> (AttrsList, Vec<Strike>) {
+    let body = theme::font_families();
+    let code = theme::code_font_families();
+    let base = || {
+        Attrs::new()
+            .color(color())
+            .font_size(size)
+            .weight(weight)
+            .family(body)
+            .line_height(leading)
+    };
+    let mut list = AttrsList::new(base());
+    let mut strikes: Vec<Strike> = Vec::new();
+    let mut formula_count = 0usize;
+    let mut citation_count = 0usize;
+    let mut offset = 0usize;
+    for span in spans {
+        if let Some(formula) = &span.math {
+            let em = f64::from(size * math::SCALE);
+            let (width, height, _) = formula.size_at(em);
+            list.add_inline_box(InlineBox {
+                id: formula_count as u64,
+                index: offset,
+                width: width as f32,
+                height: height as f32,
+            });
+            formula_count += 1;
+            continue;
+        }
+        if let Some(number) = span.citation {
+            let pill_h = (size + 1.0).clamp(13.0, 15.0) as f64;
+            let font_size = (size * 0.72).round().max(9.0);
+            let pill_w = (theme::text_width(&number.to_string(), font_size) + 8.0)
+                .ceil()
+                .max(pill_h);
+            let gap = 2.5;
+            list.add_inline_box(InlineBox {
+                id: citation_box_id(citation_count),
+                index: offset,
+                width: (gap + pill_w) as f32,
+                height: (pill_h - 1.0) as f32,
+            });
+            citation_count += 1;
+            continue;
+        }
+        let start = offset;
+        offset += span.text.len();
+        let range = start..offset;
+        if range.is_empty() {
+            continue;
+        }
+        let mut cuts = vec![range.start, range.end];
+        for link in link_ranges {
+            cuts.extend(
+                [link.start, link.end]
+                    .into_iter()
+                    .filter(|&e| range.start < e && e < range.end),
+            );
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for piece in cuts.windows(2).map(|pair| pair[0]..pair[1]) {
+            let linked = span.footnote
+                || link_ranges
+                    .iter()
+                    .any(|link| link.start <= piece.start && piece.end <= link.end);
+            let ink = if linked { theme::link() } else { color() };
+            if span.strike {
+                match strikes.last_mut() {
+                    Some((last, tint)) if last.end == piece.start && *tint == ink => {
+                        last.end = piece.end
+                    }
+                    _ => strikes.push((piece.clone(), ink)),
+                }
+            }
+            let mut attrs = base();
+            if span.bold {
+                attrs = attrs.weight(theme::weight_strong());
+            }
+            if span.italic {
+                attrs = attrs.font_style(FontStyle::Italic);
+            }
+            if span.code {
+                attrs = attrs.family(code).font_size(small_size(size));
+            }
+            if linked {
+                attrs = attrs.color(ink);
+            }
+            if span.bold || span.italic || span.code || linked {
+                list.add_span(piece, attrs);
+            }
+        }
+    }
+    (list, strikes)
 }
 
 #[cfg(test)]
@@ -4448,7 +4626,7 @@ mod tests {
             panic!("expected prose")
         };
         let checkout = code_refs::review_of(&["src/review/mod.rs", "crates/app/Makefile"]);
-        let planned = plan(spans, Refs::of(checkout));
+        let planned = plan(spans, Refs::of(checkout).as_ref());
         let file_at = prose.find("@src/review/mod.rs").unwrap();
         let make_at = prose.find("@crates/app/Makefile").unwrap();
         assert_eq!(
@@ -6162,7 +6340,7 @@ mod tests {
         let spans = spans_of(
             "See `manifest.rs:2`, [the readme](README.md#L3), [x](https://x.y) and `src/nope.rs`.",
         );
-        let planned = plan(&spans, Refs::of(state));
+        let planned = plan(&spans, Refs::of(state).as_ref());
         assert_eq!(
             planned.links,
             vec![
@@ -6182,7 +6360,10 @@ mod tests {
             ]
         );
         // A name in a code span waits on its answer, where it starts.
-        let named = plan(&spans_of("The `Manifest::load()` call"), Refs::of(state));
+        let named = plan(
+            &spans_of("The `Manifest::load()` call"),
+            Refs::of(state).as_ref(),
+        );
         assert!(named.links.is_empty());
         assert_eq!(named.names.len(), 1);
         assert_eq!(named.names[0].0, 4);

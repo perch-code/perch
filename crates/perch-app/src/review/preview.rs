@@ -72,7 +72,7 @@ impl Diff {
         let mut head = Vec::new();
         let mut statuses = Vec::new();
         let mut removed: Vec<(usize, Vec<&str>)> = Vec::new();
-        for (line, row) in buffer.text.split('\n').zip(&buffer.rows) {
+        for (line, row) in buffer.text.split('\n').zip(buffer.iter_rows()) {
             match row.status() {
                 Some(status) => {
                     head.push(line);

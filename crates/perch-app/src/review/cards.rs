@@ -21,6 +21,7 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use floem::context::VisualChanged;
 use floem::event::EventPropagation;
@@ -1611,7 +1612,7 @@ pub fn avatar_url_for(state: ReviewState, login: &str) -> String {
 /// says what it answers. A draft already bound for GitHub there keeps its
 /// text, the quote under it. Absent where there is no pull request or
 /// issue to post to.
-fn quote_reply_action(state: ReviewState, body: String, scope: floem::ViewId) -> Quote {
+fn quote_reply_action(state: ReviewState, body: Arc<str>, scope: floem::ViewId) -> Quote {
     Quote::new(
         scope,
         move || state.pull_request.with(Option::is_some) || state.issue.with(Option::is_some),
@@ -1696,11 +1697,12 @@ pub fn description_card(
         }
     };
 
+    let body: Arc<str> = Arc::from(body);
     let original_body = body.clone();
-    let active_body = Memo::new(move |_| {
+    let active_body: Memo<Arc<str>> = Memo::new(move |_| {
         if show_summary.get() {
             if let Some(DescriptionRewrite::Ready { body, .. }) = rewrite.get() {
-                return body;
+                return Arc::from(body);
             }
         }
         original_body.clone()
@@ -1723,12 +1725,7 @@ pub fn description_card(
     let scope = body_view.id();
     let more = More {
         quote: (!body.trim().is_empty()).then(|| quote_reply_action(state, body.clone(), scope)),
-        edit: Some(edit_in_card_action(
-            state,
-            target.clone(),
-            body.clone(),
-            editable,
-        )),
+        edit: edit_in_card_action(state, target.clone(), body, editable),
         ..More::default()
     };
 
@@ -2171,18 +2168,19 @@ pub fn comment_card(
         verb: "commented".into(),
         when: Some(comment.created_at),
     };
-    let text = markdown::render_linked(&comment.body, state).into_any();
+    let comment_body: Arc<str> = Arc::from(comment.body.as_str());
+    let text = markdown::render_linked(&comment_body, state).into_any();
     let comment_key = comment.target_key().unwrap_or_default().to_owned();
     let deletable = comment.viewer_can_delete && !comment_key.is_empty();
     let more = More {
-        quote: Some(quote_reply_action(state, comment.body.clone(), text.id())),
+        quote: Some(quote_reply_action(state, comment_body.clone(), text.id())),
         url: comment.html_url.clone(),
-        edit: Some(edit_in_card_action(
+        edit: edit_in_card_action(
             state,
             comment_key.clone(),
-            comment.body.clone(),
+            comment_body,
             comment.viewer_can_update,
-        )),
+        ),
         delete: Some(delete_action(state, comment_key.clone(), move || deletable)),
         ..More::default()
     };
@@ -2210,20 +2208,27 @@ pub fn comment_card(
 /// Edit in the `⋯` menu for what `target`, a `RemoteId`, names, while
 /// `may` says GitHub lets the reader edit it: it opens the composer in the
 /// card with `body`, its words as written.
-fn edit_in_card_action(state: ReviewState, target: String, body: String, may: bool) -> Offered {
-    let may = may && !target.is_empty();
-    edit_action(
-        move || may,
+fn edit_in_card_action(
+    state: ReviewState,
+    target: String,
+    body: Arc<str>,
+    may: bool,
+) -> Option<Offered> {
+    if !may || target.is_empty() {
+        return None;
+    }
+    Some(edit_action(
+        || true,
         Rc::new(move || {
             state.open_composer_with(
                 None,
                 None,
-                body.clone(),
+                body.to_string(),
                 Destination::GitHub,
                 Some(target.clone()),
             )
         }),
-    )
+    ))
 }
 
 /// What a card shows of what `target` names, which gives way to the
@@ -2301,6 +2306,7 @@ pub fn review_card(
         verb: verdict(&review).to_string(),
         when: review.submitted_at,
     };
+    let summary: Option<Arc<str>> = summary.map(Arc::from);
     let text = summary
         .as_ref()
         .map(|body| markdown::render_linked(body, state).into_any());
@@ -2311,9 +2317,14 @@ pub fn review_card(
         .zip(text.as_ref().map(|text| text.id()))
         .map(|(body, scope)| quote_reply_action(state, body, scope));
     let review_key = review.target_key().unwrap_or_default().to_owned();
-    let edit = summary
-        .clone()
-        .map(|body| edit_in_card_action(state, review_key.clone(), body, review.viewer_can_update));
+    let edit = summary.as_ref().and_then(|body| {
+        edit_in_card_action(
+            state,
+            review_key.clone(),
+            body.clone(),
+            review.viewer_can_update,
+        )
+    });
     // A review with no summary has nothing to react to; GitHub allows it,
     // but there would be nothing to draw the pills under.
     let react = summary.as_ref().and_then(|_| reactable(&review_key));
@@ -2474,20 +2485,21 @@ pub fn anchored_lines(file: &LoadedFile, anchor: &Anchor, max: usize) -> (Vec<Co
 fn head_rows(file: &LoadedFile, anchor: &Anchor) -> Option<(usize, usize)> {
     let first = anchor.start_line.saturating_sub(1) as usize;
     let last = anchor.line.saturating_sub(1) as usize;
-    let rows = &file.buffer.rows;
-    let from = rows
-        .iter()
+    let from = file
+        .buffer
+        .iter_rows()
         .position(|r| r.head_line().is_some_and(|h| h >= first))?;
-    let to = rows
-        .iter()
+    let to = file
+        .buffer
+        .iter_rows()
         .rposition(|r| r.head_line().is_some_and(|h| h <= last))?;
     (from <= to).then_some((from, to))
 }
 
 /// One of the buffer's rows: a head line, or a removed line between two.
 fn head_row(file: &LoadedFile, text: &[&str], d: usize) -> CodeLine {
-    let (number, tint, spans) = match file.buffer.rows[d] {
-        Row::Head { head_line, status } => (
+    let (number, tint, spans) = match file.buffer.row(d) {
+        Some(Row::Head { head_line, status }) => (
             Some(head_line + 1),
             match status {
                 LineStatus::Unchanged => Tint::Plain,
@@ -2496,11 +2508,12 @@ fn head_row(file: &LoadedFile, text: &[&str], d: usize) -> CodeLine {
             },
             file.head_spans.line(head_line),
         ),
-        Row::Deleted { base_line } => (
+        Some(Row::Deleted { base_line }) => (
             Some(base_line + 1),
             Tint::Removed,
             file.base_spans.line(base_line),
         ),
+        None => (None, Tint::Plain, &[][..]),
     };
     CodeLine {
         number,
@@ -2537,10 +2550,9 @@ fn base_range(anchor: &Anchor, len: usize) -> Range<usize> {
 /// The base lines the change removes or changes.
 fn removed_base_lines(file: &LoadedFile) -> std::collections::HashSet<usize> {
     file.buffer
-        .rows
-        .iter()
+        .iter_rows()
         .filter_map(|row| match row {
-            Row::Deleted { base_line } => Some(*base_line),
+            Row::Deleted { base_line } => Some(base_line),
             Row::Head { .. } => None,
         })
         .collect()
@@ -2677,13 +2689,14 @@ fn code_layout(text: &str, spans: &[perch_syntax::Span]) -> (String, floem::text
         .line_height(LineHeightValue::Pt(theme::CODE_ROW_HEIGHT as f32));
     let mut attrs = AttrsList::new(default.clone());
     for span in spans {
-        let end = span.end.min(text.len());
-        if span.start < end && text.is_char_boundary(span.start) && text.is_char_boundary(end) {
+        let start = span.start_usize();
+        let end = span.end_usize().min(text.len());
+        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
             attrs.add_span(
-                span.start..end,
+                start..end,
                 default
                     .clone()
-                    .color(theme::syntax_color_for(palette, span.capture)),
+                    .color(theme::syntax_color_for(palette, span.capture_usize())),
             );
         }
     }
@@ -2819,7 +2832,9 @@ pub fn event_row(
     let refs = crate::review::code_refs::Refs::of(state);
     // What the line says and where its links go, which changes as the
     // checkout's commits and its file listing land.
-    let parts = Memo::new(move |_| event_parts(state, refs, who.as_ref(), &pieces, &number));
+    let parts_refs = refs.clone();
+    let parts =
+        Memo::new(move |_| event_parts(state, parts_refs.as_ref(), who.as_ref(), &pieces, &number));
     // A card's padding and half an avatar puts the dot under the byline
     // avatars; the text then starts where their logins do.
     let dot_left = theme::CARD_PADDING + theme::CARD_AVATAR / 2.0 - theme::EVENT_DOT / 2.0;
@@ -2835,7 +2850,7 @@ pub fn event_row(
         crate::review::linked_text::passage(
             dyn_container(
                 move || parts.get(),
-                move |parts| event_line(state, refs, parts),
+                move |parts| event_line(state, refs.as_ref(), parts),
             )
             .style(|s| s.min_width(0.0)),
         ),
@@ -2910,7 +2925,7 @@ enum Part {
 /// where the listing has it, so both are read here, tracked.
 fn event_parts(
     state: ReviewState,
-    refs: Option<crate::review::code_refs::Refs>,
+    refs: Option<&crate::review::code_refs::Refs>,
     who: Option<&Name>,
     pieces: &[Piece],
     number: &Option<(u64, String)>,
@@ -3016,7 +3031,7 @@ fn event_parts(
 /// An event's parts, side by side, the text cut short before the chips.
 fn event_line(
     state: ReviewState,
-    refs: Option<crate::review::code_refs::Refs>,
+    refs: Option<&crate::review::code_refs::Refs>,
     parts: Vec<Part>,
 ) -> floem::AnyView {
     Stack::horizontal_from_iter(parts.into_iter().map(|part| {
@@ -3035,7 +3050,7 @@ fn event_line(
 /// that go to the same place, a reference's slug and title, are one link.
 fn event_text(
     state: ReviewState,
-    refs: Option<crate::review::code_refs::Refs>,
+    refs: Option<&crate::review::code_refs::Refs>,
     runs: Vec<Run>,
 ) -> floem::AnyView {
     let mut text = String::new();
@@ -3063,7 +3078,7 @@ fn event_text(
 /// What a click on a run that `goes` somewhere does, and its tip.
 fn event_target(
     state: ReviewState,
-    refs: Option<crate::review::code_refs::Refs>,
+    refs: Option<&crate::review::code_refs::Refs>,
     goes: Goes,
 ) -> crate::review::linked_text::Target {
     use crate::review::linked_text::Target;
@@ -4505,13 +4520,13 @@ fn nested_collapsed_row(
                 app,
                 state,
                 &author,
-                run.as_ref(),
+                run.as_deref(),
                 theme::COLLAPSED_CARD_AVATAR,
             );
             Stack::horizontal((
                 av.style(|s| s.margin_left(6.0).flex_shrink(0.0_f32)),
                 crate::ui::widgets::name_label(
-                    move || threads::author_name(app, &author, run.as_ref()),
+                    move || threads::author_name(app, &author, run.as_deref()),
                     |s| {
                         s.font_size(theme::TEXT_META)
                             .font_weight(theme::weight_strong())

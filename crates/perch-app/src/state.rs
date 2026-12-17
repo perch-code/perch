@@ -4,6 +4,7 @@
 //! view closure without lifetime plumbing. Derived lists are plain functions
 //! over these signals, recomputed by whichever effect reads them.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use crate::ui::agents::model::AgentRunSummary;
 
 /// Signals shared by the window and its review. Repository overrides, owners
 /// and defaults are resolved by the engine and carried in `routes`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForgeRouting {
     legacy_hosts: RwSignal<Vec<String>>,
     summaries: RwSignal<Vec<perch_forge::ForgeSummary>>,
@@ -337,11 +338,21 @@ pub enum ToastOpen {
 
 pub use perch_engine::feedback::Tone;
 
+/// Tracks LRU recency and mounted detail-view pins for `agent_run_events`.
+#[derive(Default)]
+struct TranscriptRetention {
+    /// Run IDs ordered from least-recently used (front) to most-recently used (back).
+    order: VecDeque<String>,
+    /// Refcounts of currently mounted transcript views (`ui::agents::detail::inline`)
+    /// across all windows sharing this environment.
+    pinned: HashMap<String, usize>,
+}
+
 /// Cached avatar image bytes together with whether the owning forge flagged
 /// the face as a bot/app avatar (rounded-square instead of circular).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedAvatar {
-    pub bytes: Arc<Vec<u8>>,
+    pub bytes: Arc<[u8]>,
     pub is_app_avatar: bool,
 }
 
@@ -388,7 +399,9 @@ pub struct AppState {
     /// What Browse's GitHub views have found, by search, until Perch
     /// quits.
     pub browse_revision: RwSignal<u64>,
-    pub browse: RwSignal<HashMap<String, BrowsePage>>,
+    pub browse: RwSignal<HashMap<String, Arc<BrowsePage>>>,
+    /// Non-reactive LRU order for `browse` queries (front = oldest, back = newest).
+    browse_order: RwSignal<RefCell<VecDeque<String>>>,
     /// Rises with every poll that goes through, for the Browse view on
     /// screen to be asked for again.
     pub polls: RwSignal<u64>,
@@ -467,6 +480,8 @@ pub struct AppState {
     /// Per-detail pagination state. Event pages are retained only for runs
     /// the reader has opened, and fetched from newest toward oldest.
     pub agent_run_events_pages: RwSignal<HashMap<String, HistoryPage>>,
+    /// Non-reactive LRU recency and active-viewer pins for `agent_run_events`.
+    agent_run_events_retention: RwSignal<RefCell<TranscriptRetention>>,
     /// The right drawer keeps its contents while it slides shut.
     pub drawer_view: RwSignal<crate::ui::drawer::DrawerView>,
     pub drawer_open: RwSignal<bool>,
@@ -671,6 +686,12 @@ impl AppState {
     }
 
     pub fn new() -> Self {
+        Self::new_shared(None)
+    }
+
+    /// Build a window's state, optionally sharing environment-wide signals
+    /// directly from `env` before any dependent `ReviewState` captures them.
+    pub(crate) fn new_shared(env: Option<&AppState>) -> Self {
         let notifications = RwSignal::new(Vec::<Thread>::new());
         let unread_subjects = Memo::new(move |_| {
             notifications.with(|threads| {
@@ -689,22 +710,26 @@ impl AppState {
             })
         });
         Self {
-            avatars: RwSignal::new(HashMap::new()),
-            avatar_generation: RwSignal::new(None),
-            participants: RwSignal::new(HashMap::new()),
-            repos: RwSignal::new(Vec::new()),
-            repos_known: RwSignal::new(false),
-            github_hosts: RwSignal::new(vec!["github.com".to_string()]),
+            avatars: env.map_or_else(|| RwSignal::new(HashMap::new()), |e| e.avatars),
+            avatar_generation: env.map_or_else(|| RwSignal::new(None), |e| e.avatar_generation),
+            participants: env.map_or_else(|| RwSignal::new(HashMap::new()), |e| e.participants),
+            repos: env.map_or_else(|| RwSignal::new(Vec::new()), |e| e.repos),
+            repos_known: env.map_or_else(|| RwSignal::new(false), |e| e.repos_known),
+            github_hosts: env.map_or_else(
+                || RwSignal::new(vec!["github.com".to_string()]),
+                |e| e.github_hosts,
+            ),
             forges: RwSignal::new(Vec::new()),
             forge_routes: RwSignal::new(None),
             forges_known: RwSignal::new(false),
-            settings_file: RwSignal::new(None),
+            settings_file: env.map_or_else(|| RwSignal::new(None), |e| e.settings_file),
             link: RwSignal::new(None),
-            place: RwSignal::new(Default::default()),
+            place: env.map_or_else(|| RwSignal::new(Default::default()), |e| e.place),
             open_box: crate::ui::open_box::OpenBox::new(),
             settings: crate::ui::settings::SettingsState::new(),
             browse_revision: RwSignal::new(0),
             browse: RwSignal::new(HashMap::new()),
+            browse_order: RwSignal::new(RefCell::new(VecDeque::new())),
             polls: RwSignal::new(0),
             items: RwSignal::new(Vec::new()),
             notifications,
@@ -725,9 +750,17 @@ impl AppState {
             pull_request_drafts: RwSignal::new(HashMap::new()),
             issue_drafts: RwSignal::new(HashMap::new()),
             description_rewrites: RwSignal::new(HashMap::new()),
-            summary_items: RwSignal::new(BTreeSet::new()),
-            agent_run_events: RwSignal::new(HashMap::new()),
-            agent_run_events_pages: RwSignal::new(HashMap::new()),
+            summary_items: env.map_or_else(|| RwSignal::new(BTreeSet::new()), |e| e.summary_items),
+            agent_run_events: env
+                .map_or_else(|| RwSignal::new(HashMap::new()), |e| e.agent_run_events),
+            agent_run_events_pages: env.map_or_else(
+                || RwSignal::new(HashMap::new()),
+                |e| e.agent_run_events_pages,
+            ),
+            agent_run_events_retention: env.map_or_else(
+                || RwSignal::new(RefCell::new(TranscriptRetention::default())),
+                |e| e.agent_run_events_retention,
+            ),
             drawer_view: RwSignal::new(crate::ui::drawer::DrawerView::Files),
             drawer_open: RwSignal::new(false),
             drawer_slide: RwSignal::new(None),
@@ -743,7 +776,7 @@ impl AppState {
             agent_now: RwSignal::new(Timestamp::now()),
             agents_clock_armed: RwSignal::new(false),
             drawer_opener: RwSignal::new(None),
-            item_runs: RwSignal::new(HashMap::new()),
+            item_runs: env.map_or_else(|| RwSignal::new(HashMap::new()), |e| e.item_runs),
             pending_agent_navigation: RwSignal::new(None),
             agent_navigation_token: RwSignal::new(0),
             expected_navigation_id: RwSignal::new(None),
@@ -756,11 +789,14 @@ impl AppState {
             installing_servers: RwSignal::new(HashSet::new()),
             declined_offers: RwSignal::new(HashSet::new()),
             trust_everywhere: RwSignal::new(Vec::new()),
-            trusted_servers: RwSignal::new(Vec::new()),
-            feedback: RwSignal::new(None),
-            recent_problems: RwSignal::new(VecDeque::new()),
-            seen_lsp_warnings: RwSignal::new(HashSet::new()),
-            muted_lsp_warnings: RwSignal::new(BTreeSet::new()),
+            trusted_servers: env.map_or_else(|| RwSignal::new(Vec::new()), |e| e.trusted_servers),
+            feedback: env.map_or_else(|| RwSignal::new(None), |e| e.feedback),
+            recent_problems: env
+                .map_or_else(|| RwSignal::new(VecDeque::new()), |e| e.recent_problems),
+            seen_lsp_warnings: env
+                .map_or_else(|| RwSignal::new(HashSet::new()), |e| e.seen_lsp_warnings),
+            muted_lsp_warnings: env
+                .map_or_else(|| RwSignal::new(BTreeSet::new()), |e| e.muted_lsp_warnings),
             review_capabilities: RwSignal::new(Arc::new(Vec::new())),
             review_preferences: RwSignal::new(Arc::new(Vec::new())),
             review_base_refs: RwSignal::new(HashMap::new()),
@@ -769,10 +805,11 @@ impl AppState {
             review_launch_errors: RwSignal::new(HashMap::new()),
             review_dashboard_loading: RwSignal::new(HashSet::new()),
             review_launching: RwSignal::new(HashMap::new()),
-            agent: RwSignal::new(AgentConfig::default()),
-            work_approvals: RwSignal::new(Default::default()),
-            usage: RwSignal::new(Default::default()),
-            host_checks: RwSignal::new(Vec::new()),
+            agent: env.map_or_else(|| RwSignal::new(AgentConfig::default()), |e| e.agent),
+            work_approvals: env
+                .map_or_else(|| RwSignal::new(Default::default()), |e| e.work_approvals),
+            usage: env.map_or_else(|| RwSignal::new(Default::default()), |e| e.usage),
+            host_checks: env.map_or_else(|| RwSignal::new(Vec::new()), |e| e.host_checks),
             update: RwSignal::new(crate::update::UpdateStatus::Current),
             hovered_item: RwSignal::new(None),
             hovered_row: RwSignal::new(None),
@@ -807,7 +844,9 @@ impl AppState {
     /// them. The backend sends most of it once, at launch.
     pub fn seed_from(&self, data: &AppState, settings: &AppState) {
         fn copy<T: Clone + 'static>(to: RwSignal<T>, from: RwSignal<T>) {
-            to.set(from.get_untracked());
+            if to.id() != from.id() {
+                to.set(from.get_untracked());
+            }
         }
         Effect::batch(|| {
             copy(self.avatars, data.avatars);
@@ -823,6 +862,11 @@ impl AppState {
             copy(self.link, data.link);
             copy(self.host_checks, data.host_checks);
             copy(self.browse, data.browse);
+            if self.browse_order.id() != data.browse_order.id() {
+                let order = data.browse_order.with_untracked(|c| c.borrow().clone());
+                self.browse_order
+                    .with_untracked(|c| *c.borrow_mut() = order);
+            }
             copy(self.browse_revision, data.browse_revision);
             copy(self.items, data.items);
             copy(self.notifications, data.notifications);
@@ -839,21 +883,23 @@ impl AppState {
             copy(self.agent_runs, data.agent_runs);
             copy(self.agent_run_events, data.agent_run_events);
             // A page on its way was asked for by the other window.
-            self.agent_run_events_pages
-                .set(data.agent_run_events_pages.with_untracked(|pages| {
-                    pages
-                        .iter()
-                        .map(|(id, page)| {
-                            (
-                                id.clone(),
-                                HistoryPage {
-                                    loading: false,
-                                    ..*page
-                                },
-                            )
-                        })
-                        .collect()
-                }));
+            if self.agent_run_events_pages.id() != data.agent_run_events_pages.id() {
+                self.agent_run_events_pages
+                    .set(data.agent_run_events_pages.with_untracked(|pages| {
+                        pages
+                            .iter()
+                            .map(|(id, page)| {
+                                (
+                                    id.clone(),
+                                    HistoryPage {
+                                        loading: false,
+                                        ..*page
+                                    },
+                                )
+                            })
+                            .collect()
+                    }));
+            }
             copy(self.item_runs, data.item_runs);
             copy(self.review_capabilities, data.review_capabilities);
             copy(self.review_preferences, data.review_preferences);
@@ -922,15 +968,18 @@ impl AppState {
         has_more: bool,
     ) {
         self.merge_agent_runs(runs);
-        self.item_runs.update(|all| {
-            all.insert(
-                item_id,
-                HistoryPage {
-                    has_more,
-                    loading: false,
-                },
-            );
-        });
+        let page = HistoryPage {
+            has_more,
+            loading: false,
+        };
+        if self
+            .item_runs
+            .with_untracked(|all| all.get(&item_id) != Some(&page))
+        {
+            self.item_runs.update(|all| {
+                all.insert(item_id, page);
+            });
+        }
     }
 
     /// Replace the summaries loaded at startup or by History pagination.
@@ -1752,6 +1801,150 @@ impl AppState {
         };
         self.agent_run_events_pages
             .update(|pages| _ = pages.insert(run.id.clone(), page));
+        self.touch_agent_run_events(&run.id);
+        self.prune_agent_run_events(Some(&run.id));
+    }
+
+    /// Record that `run_id`'s transcript was just inspected so LRU eviction
+    /// retains the most recently used transcripts.
+    pub(crate) fn touch_agent_run_events(&self, run_id: &str) {
+        self.agent_run_events_retention.try_with_untracked(|cell| {
+            if let Some(cell) = cell {
+                let mut retention = cell.borrow_mut();
+                retention.order.retain(|id| id != run_id);
+                retention.order.push_back(run_id.to_string());
+            }
+        });
+    }
+
+    /// Pin `run_id`'s transcript while a detail view is mounted for it so
+    /// another window cannot evict an open transcript.
+    pub(crate) fn pin_agent_run_events(&self, run_id: &str) {
+        self.agent_run_events_retention.try_with_untracked(|cell| {
+            if let Some(cell) = cell {
+                let mut retention = cell.borrow_mut();
+                *retention.pinned.entry(run_id.to_string()).or_insert(0) += 1;
+                retention.order.retain(|id| id != run_id);
+                retention.order.push_back(run_id.to_string());
+            }
+        });
+    }
+
+    /// Release a mounted detail view's pin on `run_id`'s transcript.
+    pub(crate) fn unpin_agent_run_events(&self, run_id: &str) {
+        let mut released = false;
+        self.agent_run_events_retention.try_with_untracked(|cell| {
+            if let Some(cell) = cell {
+                let mut retention = cell.borrow_mut();
+                if let Some(count) = retention.pinned.get_mut(run_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        retention.pinned.remove(run_id);
+                        released = true;
+                    }
+                }
+            }
+        });
+        if released {
+            self.prune_agent_run_events(None);
+        }
+    }
+
+    fn open_agent_outputs(&self) -> HashSet<String> {
+        let mut open: HashSet<String> = crate::windows::open_agent_outputs(*self)
+            .into_iter()
+            .collect();
+        if let Some(id) = self
+            .review
+            .try_get_untracked()
+            .flatten()
+            .and_then(|review| review.agent_output.try_get_untracked().flatten())
+        {
+            open.insert(id);
+        }
+        open
+    }
+
+    /// Keep event transcripts for every active run, every currently open or
+    /// mounted detail panel across windows, and the most recently inspected
+    /// inactive runs, preventing unbounded memory growth after inspecting
+    /// many long agent transcripts in one session.
+    fn prune_agent_run_events(&self, keep_id: Option<&str>) {
+        const MAX_INACTIVE_TRANSCRIPTS: usize = 4;
+        let active: HashSet<String> = self.agent_runs.try_with_untracked(|runs| {
+            runs.map(|runs| {
+                runs.iter()
+                    .filter(|r| r.status.is_active())
+                    .map(|r| r.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+        });
+        let open_outputs = self.open_agent_outputs();
+        let evicted: Vec<String> = self.agent_run_events.try_with_untracked(|all| {
+            let Some(all) = all else {
+                return Vec::new();
+            };
+            self.agent_run_events_retention.try_with_untracked(|cell| {
+                let Some(cell) = cell else {
+                    return Vec::new();
+                };
+                let mut retention = cell.borrow_mut();
+                retention.order.retain(|id| all.contains_key(id));
+                let unpinned_inactive: HashSet<&str> = all
+                    .keys()
+                    .filter(|id| {
+                        !active.contains(*id)
+                            && !open_outputs.contains(*id)
+                            && !retention.pinned.contains_key(*id)
+                    })
+                    .map(String::as_str)
+                    .collect();
+                if unpinned_inactive.len() <= MAX_INACTIVE_TRANSCRIPTS {
+                    return Vec::new();
+                }
+                let drop_count = unpinned_inactive.len() - MAX_INACTIVE_TRANSCRIPTS;
+                let tracked: HashSet<&str> = retention.order.iter().map(String::as_str).collect();
+                // Any untracked key (e.g. seeded directly) is evicted first,
+                // followed by least-recently-used tracked keys.
+                let mut candidates: Vec<String> = unpinned_inactive
+                    .iter()
+                    .copied()
+                    .filter(|id| Some(*id) != keep_id && !tracked.contains(*id))
+                    .map(str::to_string)
+                    .collect();
+                candidates.sort();
+                candidates.extend(
+                    retention
+                        .order
+                        .iter()
+                        .filter(|id| {
+                            unpinned_inactive.contains(id.as_str()) && Some(id.as_str()) != keep_id
+                        })
+                        .cloned(),
+                );
+                let evicted: Vec<String> = candidates.into_iter().take(drop_count).collect();
+                if !evicted.is_empty() {
+                    let evicted_set: HashSet<&str> = evicted.iter().map(String::as_str).collect();
+                    retention
+                        .order
+                        .retain(|id| !evicted_set.contains(id.as_str()));
+                }
+                evicted
+            })
+        });
+        if !evicted.is_empty() {
+            self.agent_run_events.update(|all| {
+                for id in &evicted {
+                    all.remove(id);
+                }
+            });
+            self.agent_run_events_pages.update(|pages| {
+                for id in &evicted {
+                    pages.remove(id);
+                }
+            });
+        }
     }
 
     pub fn merge_agent_run_events(
@@ -1783,6 +1976,8 @@ impl AppState {
         };
         self.agent_run_events_pages
             .update(|pages| _ = pages.insert(run_id.to_string(), page));
+        self.touch_agent_run_events(run_id);
+        self.prune_agent_run_events(Some(run_id));
     }
 
     pub fn set_agent_run_events_loading(&self, run_id: &str) {
@@ -1926,6 +2121,13 @@ impl AppState {
             .update(|events| events.retain(|run_id, _| !removed.contains(run_id)));
         self.agent_run_events_pages
             .update(|pages| pages.retain(|run_id, _| !removed.contains(run_id)));
+        self.agent_run_events_retention.try_with_untracked(|cell| {
+            if let Some(cell) = cell {
+                cell.borrow_mut()
+                    .order
+                    .retain(|run_id| !removed.contains(run_id));
+            }
+        });
         self.drop_toasts(|kind| matches!(kind, ToastKind::AgentRun(id) if removed.contains(id)));
     }
 
@@ -2550,6 +2752,7 @@ impl AppState {
                 owner_changed,
                 summary,
             } => {
+                let summary = *summary;
                 self.update_review_group(item_id.clone(), summary.clone());
                 let selected = self.pending_agent_navigation.get().is_some_and(|pending| {
                     pending.token == self.agent_navigation_token.get_untracked()
@@ -2665,9 +2868,10 @@ impl AppState {
                 }
             }
             Event::ReviewGroupUpdated { item_id, summary } => {
-                self.update_review_group(item_id, summary)
+                self.update_review_group(item_id, *summary)
             }
             Event::ReviewFindingUpdated { item_id, summary } => {
+                let summary = *summary;
                 let was_open = self
                     .review_findings_for(&item_id)
                     .iter()
@@ -3688,7 +3892,9 @@ impl AppState {
             }
             Event::PullRequestReadiness { item_id, readiness } => {
                 if review.is_item(&item_id) {
-                    review.pull_readiness.set(Some(readiness));
+                    review
+                        .pull_readiness
+                        .set(Some(readiness.map(|readiness| *readiness)));
                 }
             }
             Event::PullRequestBases { item_id, bases } => {
@@ -3888,7 +4094,7 @@ impl AppState {
                 bytes,
             } => {
                 let entry = CachedAvatar {
-                    bytes: Arc::new(bytes),
+                    bytes,
                     is_app_avatar,
                 };
                 self.avatars.update(|m| {
@@ -4081,6 +4287,8 @@ impl AppState {
                     self.forges.set(snapshot.summaries);
                     self.forges_known.set(true);
                     self.browse.update(|pages| pages.clear());
+                    self.browse_order
+                        .with_untracked(|cell| cell.borrow_mut().clear());
                     self.browse_revision
                         .update(|revision| *revision = revision.wrapping_add(1));
                 });
@@ -4099,7 +4307,7 @@ impl AppState {
                         }
                     });
                 }
-                self.settings_file.set(Some(file));
+                self.settings_file.set(Some(*file));
             }
             Event::OpenReferenceResolved {
                 navigation_id,
@@ -4124,16 +4332,50 @@ impl AppState {
                 if let Ok(found) = &mut result {
                     self.reconcile_incoming_browse_hits(&mut found.hits);
                 }
+                let active = Effect::untrack(|| self.browse_query());
+                if let Some(active) = active.as_deref() {
+                    if self.browse.with_untracked(|all| all.contains_key(active)) {
+                        self.touch_browse_query(active);
+                    }
+                }
                 self.browse.update(|all| {
-                    let shown = all.entry(query).or_default();
+                    const MAX_BROWSE_QUERIES: usize = 8;
+                    if all.len() >= MAX_BROWSE_QUERIES && !all.contains_key(&query) {
+                        let evict = self.browse_order.with_untracked(|cell| {
+                            let mut order = cell.borrow_mut();
+                            order.retain(|k| all.contains_key(k));
+                            let tracked: HashSet<&str> = order.iter().map(String::as_str).collect();
+                            let mut untracked: Vec<&String> = all
+                                .keys()
+                                .filter(|k| {
+                                    *k != &query
+                                        && active.as_deref() != Some(k.as_str())
+                                        && !tracked.contains(k.as_str())
+                                })
+                                .collect();
+                            untracked.sort();
+                            if let Some(key) = untracked.first() {
+                                return Some((*key).clone());
+                            }
+                            order
+                                .iter()
+                                .position(|k| k != &query && active.as_deref() != Some(k.as_str()))
+                                .and_then(|pos| order.remove(pos))
+                        });
+                        if let Some(evict) = evict {
+                            all.remove(&evict);
+                        }
+                    }
+                    let shown = Arc::make_mut(all.entry(query.clone()).or_default());
                     if page == 1
                         || cursor
                             .as_ref()
                             .is_some_and(|c| Some(c) == shown.next_cursor.as_ref())
                     {
-                        shown.take(page, poll, result)
+                        shown.take(page, poll, result.map(|found| *found))
                     }
                 });
+                self.touch_browse_query(&query);
             }
             Event::Meta { key, value } => self.take_meta(&key, value),
             // An empty notice is the backend saying the last one has been
@@ -4174,7 +4416,7 @@ impl AppState {
                             .iter()
                             .any(|p| p.run_id == view.run_id && p.id == view.id)
                         {
-                            pending.push(view);
+                            pending.push(*view);
                         }
                     });
                 }
@@ -4238,11 +4480,11 @@ impl AppState {
             Event::ConfirmLoss(prompt) => {
                 self.renaming.set(None);
                 self.confirm_delete.set(None);
-                self.confirm_loss.set(Some(prompt));
+                self.confirm_loss.set(Some(*prompt));
             }
-            Event::AgentConfig(agent) => self.agent.set(agent),
-            Event::WorkApprovals(approvals) => self.work_approvals.set(approvals),
-            Event::Usage(board) => self.usage.set(board),
+            Event::AgentConfig(agent) => self.agent.set(*agent),
+            Event::WorkApprovals(approvals) => self.work_approvals.set(*approvals),
+            Event::Usage(board) => self.usage.set(*board),
             Event::HostChecks(checks) => self.host_checks.set(checks),
             Event::Update(status) => self.apply_update(status),
             Event::UpdateChecked(found) => self.apply_update_checked(found),
@@ -4883,6 +5125,18 @@ impl AppState {
         filters
     }
 
+    /// Record that `query` was just viewed or updated so Browse cache eviction
+    /// removes least-recently-used searches first.
+    pub(crate) fn touch_browse_query(&self, query: &str) {
+        self.browse_order.try_with_untracked(|cell| {
+            if let Some(cell) = cell {
+                let mut order = cell.borrow_mut();
+                order.retain(|q| q != query);
+                order.push_back(query.to_string());
+            }
+        });
+    }
+
     /// The search Browse is showing, if it is the tab and has one.
     pub fn browse_query(&self) -> Option<String> {
         self.item_filters.with(|f| {
@@ -4967,7 +5221,7 @@ impl AppState {
         if let Some(query) = floem::reactive::Effect::untrack(|| self.browse_query()) {
             self.browse.update(|all| {
                 if let Some(page) = all.get_mut(&query) {
-                    page.show_held();
+                    Arc::make_mut(page).show_held();
                 }
             });
         } else if self.item_filters.with_untracked(|f| f.tab) == SidebarTab::Inbox {
@@ -5019,7 +5273,7 @@ impl AppState {
         }
         self.browse.update(|all| {
             for page in all.values_mut() {
-                page.reconcile(|hit| hit_key(hit) == *key && update(hit));
+                Arc::make_mut(page).reconcile(|hit| hit_key(hit) == *key && update(hit));
             }
         });
     }
@@ -5073,7 +5327,7 @@ impl AppState {
         }
         self.browse.update(|all| {
             for page in all.values_mut() {
-                page.reconcile(|hit| {
+                Arc::make_mut(page).reconcile(|hit| {
                     let Some(subjects) = matching.get(&hit_key(hit)) else {
                         return false;
                     };
@@ -5136,7 +5390,7 @@ impl AppState {
         }
         self.browse.update(|all| {
             for page in all.values_mut() {
-                page.reconcile(|hit| {
+                Arc::make_mut(page).reconcile(|hit| {
                     let Some(threads) = matching.get(&hit_key(hit)) else {
                         return false;
                     };
@@ -5874,7 +6128,7 @@ mod tests {
             viewer_identity: None,
         };
         let overlay = alone("client.toml".into(), &local);
-        app.apply(Event::Settings(overlay.clone()));
+        app.apply(Event::Settings(Box::new(overlay.clone())));
         app.apply(Event::Forges(perch_forge::ForgeSnapshot::from_summaries(
             vec![account.clone()],
         )));
@@ -5894,7 +6148,7 @@ mod tests {
             client_overlay_only: false,
             ..overlay.clone()
         };
-        app.apply(Event::Settings(merge(broken.clone(), &local)));
+        app.apply(Event::Settings(Box::new(merge(broken.clone(), &local))));
         assert_routed();
         let sibling = ForgeSummary {
             id: perch_core::ForgeId::new("other").unwrap(),
@@ -5921,7 +6175,7 @@ mod tests {
                 error: None,
                 ..broken.clone()
             };
-            app.apply(Event::Settings(merge(engine, &local)));
+            app.apply(Event::Settings(Box::new(merge(engine, &local))));
             app.apply(Event::Forges(perch_forge::ForgeSnapshot::new(
                 vec![account.clone()],
                 Some(routes),
@@ -6087,7 +6341,7 @@ mod tests {
                 account: Some(account.id),
                 is_app_avatar: false,
                 url: "https://avatar/me".into(),
-                bytes: bytes.clone(),
+                bytes: Arc::from(bytes.as_slice()),
             });
             assert_eq!(
                 state.viewer_for_repo(&repo.parse().unwrap()).unwrap().0,
@@ -6099,7 +6353,7 @@ mod tests {
                     .unwrap()
                     .bytes
                     .as_ref(),
-                &bytes
+                bytes.as_slice()
             );
         }
         assert_eq!(
@@ -6107,7 +6361,7 @@ mod tests {
                 .avatar_for_repo(Some("mars/app"), "https://avatar/me")
                 .unwrap()
                 .bytes
-                .as_slice(),
+                .as_ref(),
             &[1]
         );
         assert!(state.avatar_for_repo(None, "https://avatar/me").is_none());
@@ -6117,7 +6371,7 @@ mod tests {
                 .current_viewer_avatar("https://avatar/me")
                 .unwrap()
                 .bytes
-                .as_slice(),
+                .as_ref(),
             &[1]
         );
         assert!(state
@@ -6432,7 +6686,7 @@ mod tests {
             page: 1,
             poll: false,
             cursor: None,
-            result: found(vec![hit(2, "old account")], true),
+            result: found(vec![hit(2, "old account")], true).map(Box::new),
         };
         app.apply(result(0));
         assert_eq!(app.browse.get_untracked().len(), 1);
@@ -6440,7 +6694,7 @@ mod tests {
         app.apply(result(0));
         assert!(app.browse.get_untracked().is_empty());
         app.apply(result(1));
-        let mut shown = app.browse.get_untracked().remove("search").unwrap();
+        let mut shown = (*app.browse.get_untracked().remove("search").unwrap()).clone();
         shown.take(
             2,
             false,
@@ -6465,7 +6719,7 @@ mod tests {
             query: query.clone(),
             page: 1,
             poll,
-            result: found(hits, false),
+            result: found(hits, false).map(Box::new),
         };
         app.apply(result(vec![hit(1, "one")], false));
         assert_eq!(app.held_back_news(), None);
@@ -6492,7 +6746,7 @@ mod tests {
             query: query.clone(),
             page: 1,
             poll,
-            result: found(hits, false),
+            result: found(hits, false).map(Box::new),
         };
 
         // Load page 1 and hold a newer poll that also includes PR #1 as open.
@@ -6593,7 +6847,7 @@ mod tests {
             query: query.clone(),
             page: 1,
             poll: false,
-            result: found(vec![closed_hit], false),
+            result: found(vec![closed_hit], false).map(Box::new),
         });
 
         let state = app.browse.with(|all| all[&query].hits[0].subject_state());
@@ -6616,7 +6870,7 @@ mod tests {
             query: query.clone(),
             page: 1,
             poll: false,
-            result: found(vec![hit(1, "a pr"), issue_hit], false),
+            result: found(vec![hit(1, "a pr"), issue_hit], false).map(Box::new),
         });
 
         let mut thread = notification("t1", false);
@@ -8583,7 +8837,7 @@ mod tests {
                 attempt_id: "attempt-old".into(),
                 request_id: 41,
                 owner_changed: false,
-                summary: historical_summary("group-old"),
+                summary: Box::new(historical_summary("group-old")),
             },
             review,
         );
@@ -8595,7 +8849,7 @@ mod tests {
                 attempt_id: "attempt-new".into(),
                 request_id: 42,
                 owner_changed: false,
-                summary: historical_summary("group-new"),
+                summary: Box::new(historical_summary("group-new")),
             },
             review,
         );
@@ -8625,7 +8879,7 @@ mod tests {
                 attempt_id: "attempt".into(),
                 request_id: 51,
                 owner_changed: true,
-                summary: historical_summary("group"),
+                summary: Box::new(historical_summary("group")),
             },
             review,
         );
@@ -9972,7 +10226,7 @@ mod tests {
         };
         let update = || Event::ReviewFindingUpdated {
             item_id: "wt".into(),
-            summary: dismissed.clone(),
+            summary: Box::new(dismissed.clone()),
         };
 
         review
@@ -10616,5 +10870,116 @@ mod tests {
             review.is_test_thread("gh-31"),
             "kept page restores test-thread flags"
         );
+    }
+
+    #[test]
+    fn agent_run_events_evicts_least_recently_used_and_preserves_open_and_pinned() {
+        let app = AppState::new();
+        let review = ReviewState::new();
+        app.review.set(Some(review));
+        let run = |id: &str| perch_core::RunRecord {
+            id: id.into(),
+            status: perch_core::RunStatus::Completed,
+            ..Default::default()
+        };
+
+        // Open in reverse lexicographic order so sorting by ID would evict the
+        // wrong entry. True LRU must keep the 4 most recently inspected runs.
+        for id in ["r5", "r4", "r3", "r2", "r1", "r0"] {
+            app.set_agent_run_detail(&run(id), Vec::new(), false);
+        }
+        let mut kept: Vec<_> = app
+            .agent_run_events
+            .with_untracked(|a| a.keys().cloned().collect());
+        kept.sort();
+        assert_eq!(kept, vec!["r0", "r1", "r2", "r3"]);
+
+        // Re-inspecting r3 promotes it to MRU; opening r6 then evicts r2.
+        app.touch_agent_run_events("r3");
+        app.set_agent_run_detail(&run("r6"), Vec::new(), false);
+        let mut kept: Vec<_> = app
+            .agent_run_events
+            .with_untracked(|a| a.keys().cloned().collect());
+        kept.sort();
+        assert_eq!(kept, vec!["r0", "r1", "r3", "r6"]);
+
+        // Pinning a mounted detail view (r3) and opening an agent output (r1)
+        // both prevent eviction even when many other runs are loaded.
+        app.pin_agent_run_events("r3");
+        review.agent_output.set(Some("r1".into()));
+        for id in ["r7", "r8", "r9", "r10", "r11"] {
+            app.set_agent_run_detail(&run(id), Vec::new(), false);
+        }
+        app.agent_run_events.with_untracked(|a| {
+            assert!(a.contains_key("r3"), "pinned transcript must stay cached");
+            assert!(
+                a.contains_key("r1"),
+                "open output transcript must stay cached"
+            );
+            assert!(a.contains_key("r11"), "most recent run must stay cached");
+            assert!(
+                !a.contains_key("r7"),
+                "oldest unpinned run should be evicted"
+            );
+        });
+
+        app.unpin_agent_run_events("r3");
+    }
+
+    #[test]
+    fn browse_evicts_least_recently_used_and_never_drops_active_query() {
+        let app = AppState::new();
+        let send = |q: &str| {
+            app.apply(Event::BrowseResults {
+                account_revision: app.browse_revision.get_untracked(),
+                cursor: None,
+                query: q.into(),
+                page: 1,
+                poll: false,
+                result: Ok(Box::new(perch_forge::BrowsePage {
+                    discovery_limited: false,
+                    hits: Vec::new(),
+                    next_cursor: None,
+                })),
+            });
+        };
+
+        // Reproduces random-eviction bug: filling 8 queries, touching q7, then
+        // receiving another query must deterministically evict q0, never q7.
+        for i in 0..8 {
+            send(&format!("q{i}"));
+        }
+        send("q7");
+        send("other-window");
+        app.browse.with_untracked(|all| {
+            assert_eq!(all.len(), 8);
+            assert!(!all.contains_key("q0"), "oldest query should be evicted");
+            assert!(all.contains_key("q7"), "most recent query must stay cached");
+            assert!(all.contains_key("other-window"));
+        });
+
+        // An active query on screen must never be evicted even when many other
+        // queries arrive (for example, from another window).
+        app.repos.set(vec![DeclaredRepo {
+            identity: "github.com/acme/perch".parse().unwrap(),
+            name: "acme/perch".into(),
+        }]);
+        app.item_filters.update(|f| {
+            f.tab = SidebarTab::Browse;
+            f.browse.view = crate::items::BrowseView::All;
+        });
+        let active = app.browse_query().expect("active browse query");
+        send(&active);
+        for i in 0..12 {
+            send(&format!("flood-{i}"));
+        }
+        app.browse.with_untracked(|all| {
+            assert!(
+                all.contains_key(&active),
+                "visible browse query must never be evicted"
+            );
+            assert!(all.contains_key("flood-11"));
+            assert!(!all.contains_key("flood-0"));
+        });
     }
 }

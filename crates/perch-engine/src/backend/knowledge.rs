@@ -42,8 +42,8 @@ enum ExportBatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Place {
     key: RepoKey,
-    repo: PathBuf,
-    item: PathBuf,
+    repo: Arc<Path>,
+    item: Arc<Path>,
 }
 
 impl Place {
@@ -87,18 +87,18 @@ fn item_path(item: &Item) -> Option<PathBuf> {
 fn place(root: &Path, item: &Item) -> Option<Place> {
     Some(Place {
         key: item.repo.clone(),
-        repo: repo_place(root, &item.repo),
-        item: item_path(item)?,
+        repo: Arc::from(repo_place(root, &item.repo)),
+        item: Arc::from(item_path(item)?),
     })
 }
 
-fn history_place(key: &RepoKey, repo: PathBuf, kind: ItemKind, number: u64) -> Place {
+fn history_place(key: &RepoKey, repo: Arc<Path>, kind: ItemKind, number: u64) -> Place {
     let kind = match kind {
         ItemKind::PullRequest => "pulls",
         ItemKind::Issue => "issues",
     };
     let prefix = key.archive_history_dir();
-    let item = Path::new(prefix).join(kind).join(number.to_string());
+    let item = Arc::from(Path::new(prefix).join(kind).join(number.to_string()));
     Place {
         key: key.clone(),
         repo,
@@ -107,10 +107,10 @@ fn history_place(key: &RepoKey, repo: PathBuf, kind: ItemKind, number: u64) -> P
 }
 
 fn stored_places(root: &Path, cache: &Cache) -> Result<Vec<Place>, CacheError> {
-    let mut dirs = HashMap::<RepoKey, PathBuf>::new();
+    let mut dirs = HashMap::<RepoKey, Arc<Path>>::new();
     let mut dir_for = |key: &RepoKey| {
         dirs.entry(key.clone())
-            .or_insert_with(|| repo_place(root, key))
+            .or_insert_with(|| Arc::from(repo_place(root, key)))
             .clone()
     };
     let mut places = Vec::new();
@@ -119,7 +119,7 @@ fn stored_places(root: &Path, cache: &Cache) -> Result<Vec<Place>, CacheError> {
             places.push(Place {
                 key: item.repo.clone(),
                 repo: dir_for(&item.repo),
-                item: path,
+                item: Arc::from(path),
             });
         }
     }
@@ -156,8 +156,8 @@ struct Shared {
 #[derive(Default)]
 struct Catalog {
     places: HashMap<String, Place>,
-    repos: BTreeMap<PathBuf, BTreeMap<PathBuf, Entry>>,
-    changed_repos: BTreeSet<PathBuf>,
+    repos: BTreeMap<Arc<Path>, BTreeMap<Arc<Path>, Entry>>,
+    changed_repos: BTreeSet<Arc<Path>>,
     startup_complete: bool,
 }
 
@@ -194,12 +194,20 @@ impl Entry {
 }
 
 impl Catalog {
+    fn intern_repo(&self, repo: Arc<Path>) -> Arc<Path> {
+        self.repos
+            .get_key_value(&repo)
+            .map(|(k, _)| k.clone())
+            .unwrap_or(repo)
+    }
+
     fn write_entry(
         &mut self,
-        place: Place,
+        mut place: Place,
         entry: Entry,
         files: &BTreeMap<String, String>,
     ) -> io::Result<()> {
+        place.repo = self.intern_repo(place.repo);
         sync(&place.path(), files)?;
         let id = entry.id.clone();
         let entries = self.repos.entry(place.repo.clone()).or_default();
@@ -355,13 +363,21 @@ impl Archive {
         })
         .await
         .map_err(|e| e.to_string())?;
-        cache = returned;
+        let mut cache: Option<Cache> = Some(returned);
         let mut history: BTreeSet<_> = ids.map_err(|e| e.to_string())?.into_iter().collect();
         let mut rebuilding_history = !history.is_empty();
         let mut index_pending = false;
         let mut index_due = tokio::time::Instant::now() + HISTORY_INDEX_INTERVAL;
         loop {
             if history.is_empty() {
+                // Release the read-only SQLite connection and its page cache while idle.
+                if let Some(idle_cache) = cache.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        idle_cache.shrink_memory();
+                        drop(idle_cache);
+                    })
+                    .await;
+                }
                 tokio::select! {
                     _ = self.shared.ready.notified() => {
                         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -374,18 +390,30 @@ impl Archive {
                 .into_iter()
                 .partition(|id| id.starts_with(HISTORY_SUBJECT_ID_PREFIX));
             history.extend(synced);
+            if (!interactive.is_empty() || !history.is_empty()) && cache.is_none() {
+                let db = self.db.clone();
+                let opened = tokio::task::spawn_blocking(move || Cache::open_read_only(&db))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                cache = Some(opened);
+            }
             if !interactive.is_empty() {
-                cache = self
-                    .write_batch(cache, &lifecycle, interactive, ExportBatch::Interactive)
-                    .await?;
+                let c = cache.take().expect("archive cache opened");
+                cache = Some(
+                    self.write_batch(c, &lifecycle, interactive, ExportBatch::Interactive)
+                        .await?,
+                );
             }
             if !history.is_empty() {
                 let batch = (0..HISTORY_EXPORT_BATCH)
                     .map_while(|_| history.pop_first())
                     .collect();
-                cache = self
-                    .write_batch(cache, &lifecycle, batch, ExportBatch::History)
-                    .await?;
+                let c = cache.take().expect("archive cache opened");
+                cache = Some(
+                    self.write_batch(c, &lifecycle, batch, ExportBatch::History)
+                        .await?,
+                );
                 index_pending = true;
             }
             if index_pending
@@ -530,7 +558,7 @@ impl Archive {
         };
         let place = history_place(
             subject.repo(),
-            repo_place(&self.root, subject.repo()),
+            Arc::from(repo_place(&self.root, subject.repo())),
             subject.kind(),
             subject.number(),
         );
@@ -569,7 +597,7 @@ impl Archive {
                 .insert(&place.item);
             let item = place.path();
             if !written.contains(&item) && item.exists() {
-                unrebuilt.insert(place.repo.as_path());
+                unrebuilt.insert(place.repo.as_ref());
             }
             parents.extend(
                 item.ancestors()
@@ -664,8 +692,8 @@ impl Ctx {
         tokio::task::spawn_blocking(move || {
             let place = Place {
                 key: key.clone(),
-                repo: repo_place(&archive.root, &key),
-                item: path,
+                repo: Arc::from(repo_place(&archive.root, &key)),
+                item: Arc::from(path),
             };
             let mut catalog = archive.shared.catalog.lock().expect("archive catalog");
             if !catalog.startup_complete {
@@ -699,7 +727,7 @@ impl Ctx {
                 warn_path(&place.repo, error);
                 return None;
             }
-            Some(place.repo)
+            Some(place.repo.to_path_buf())
         })
         .await
         .ok()
@@ -861,7 +889,7 @@ fn existing_knowledge_dir(
     let expected: HashSet<&Path> = places
         .iter()
         .filter(|place| &place.key == key)
-        .map(|p| p.item.as_path())
+        .map(|p| p.item.as_ref())
         .collect();
     let has_index =
         |dir: &Path| std::fs::symlink_metadata(dir.join("INDEX.md")).is_ok_and(|m| m.is_file());
@@ -882,7 +910,7 @@ fn existing_knowledge_dir(
         perch_knowledge::has_repository_index(repo)
             && expected
                 .iter()
-                .any(|p| own.is_none_or(|o| o.item != **p) && has_index(&repo.join(p)))
+                .any(|p| own.is_none_or(|o| o.item.as_ref() != *p) && has_index(&repo.join(p)))
             && perch_knowledge::contains_only_archive_items(repo, &expected)
             && !other_keys.iter().any(|key| {
                 [
@@ -1078,7 +1106,7 @@ dir = "missing"
         changed.checkout.as_mut().unwrap().branch = "renamed".into();
         assert_ne!(path(&changed), path(&slash));
         changed.subject = Some(ItemSubject::PullRequest(pull_request(7)));
-        assert_eq!(path(&changed).item, Path::new("pulls/7"));
+        assert_eq!(path(&changed).item.as_ref(), Path::new("pulls/7"));
     }
 
     async fn flush(ctx: &Ctx, startup: bool) {
@@ -1398,7 +1426,10 @@ dir = "missing"
         flush(&ctx, true).await;
         assert!(old.iter().all(|dir| !dir.exists()));
         for (i, path) in fresh.iter().enumerate() {
-            assert_eq!(ctx.knowledge_dir(&items[i * 2]).await.as_ref(), Some(path));
+            assert_eq!(
+                ctx.knowledge_dir(&items[i * 2]).await.as_deref(),
+                Some(path.as_ref())
+            );
             for other in fresh.iter().filter(|other| *other != path) {
                 assert!(!other.starts_with(path));
             }
@@ -1484,8 +1515,8 @@ dir = "missing"
         assert!(branch_path.join("INDEX.md").is_file());
         assert!(pull_path.join("private/removed.md").is_file());
         assert_eq!(
-            ctx.knowledge_dir(&branch).await,
-            Some(pull_place.repo.clone())
+            ctx.knowledge_dir(&branch).await.as_deref(),
+            Some(pull_place.repo.as_ref())
         );
 
         ctx.with_cache(|cache| {
@@ -1664,7 +1695,7 @@ dir = "missing"
         assert!(archive.write_history(&cache, &hist_ids[0]).unwrap());
         let hist_place = history_place(
             &gl_item.repo,
-            repo_place(&archive.root, &gl_item.repo),
+            Arc::from(repo_place(&archive.root, &gl_item.repo)),
             ItemKind::PullRequest,
             11,
         );

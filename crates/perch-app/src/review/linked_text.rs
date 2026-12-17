@@ -349,6 +349,10 @@ struct Leaf {
     /// Where the shadow cut a line too long for its width: the bytes of
     /// the text it keeps, before the ellipsis. `None` when it is whole.
     cut: Cell<Option<usize>>,
+    /// The width at which `cut` was last computed (`NaN` before first paint
+    /// or after restyle), so `one_line` leaves don't retain a full shadow
+    /// `TextLayout` just to remember `cut`.
+    cut_width: Cell<f32>,
 }
 
 /// What a card registers for its text scope so right-clicking inside it
@@ -633,9 +637,13 @@ pub fn with_text<T>(id: ViewId, with: impl FnOnce(&str) -> T) -> Option<T> {
 /// at `current` as the one the find bar is on; none clears them.
 pub fn mark_found(id: ViewId, ranges: Vec<Range<usize>>, current: Option<usize>) {
     let Some(leaf) = leaf(id) else { return };
+    let cleared = ranges.is_empty();
     let found = (ranges, current);
     if *leaf.found.borrow() != found {
         *leaf.found.borrow_mut() = found;
+        if cleared {
+            leaf.release_shadow_if_idle(false);
+        }
         id.request_paint();
     }
 }
@@ -702,7 +710,8 @@ pub struct LinkedText {
     pending_tip: Option<(Hit, Point, TimerToken)>,
     tip: Rc<RefCell<Option<ViewId>>>,
     /// The window's app state, captured when built, for GitHub link previews.
-    app_state: Option<AppState>,
+    /// `None` when the view has no links or citations.
+    app_state: Option<Rc<AppState>>,
     selecting: Selecting,
     /// The bytes the press took: the glyph edge it went down by, or the
     /// word or the whole text a double or triple click took. A drag into
@@ -789,14 +798,19 @@ fn linked(
     styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
 ) -> impl IntoView {
     let id = ViewId::new();
-    let (attrs, strikes) = styled();
+    let (attrs, strikes) = if one_line {
+        (AttrsList::new(Attrs::new()), Vec::new())
+    } else {
+        styled()
+    };
     let hovered = RwSignal::new(None);
     let tip = Rc::new(RefCell::new(None));
     let has_citations = !citations.is_empty();
+    let has_interactive = !links.is_empty() || has_citations;
     let leaf = Rc::new(Leaf {
         id,
-        text: text.clone(),
-        attrs: RefCell::new(attrs.clone()),
+        text,
+        attrs: RefCell::new(attrs),
         strikes: RefCell::new(strikes),
         shadow: RefCell::new(None),
         taken: RefCell::new(None),
@@ -806,6 +820,7 @@ fn linked(
         citations,
         one_line,
         cut: Cell::new(None),
+        cut_width: Cell::new(f32::NAN),
     });
     LEAVES.with_borrow_mut(|leaves| {
         leaves.insert(id, Rc::downgrade(&leaf));
@@ -830,11 +845,15 @@ fn linked(
                 *leaf.attrs.borrow_mut() = attrs;
                 *leaf.strikes.borrow_mut() = strikes;
                 *leaf.shadow.borrow_mut() = None;
+                leaf.cut_width.set(f32::NAN);
             }
             (leaf.text.clone(), leaf.attrs.borrow().clone())
         }
     };
-    let child = rich_text(text, attrs, restyle);
+    // `rich_text` immediately evaluates `restyle` via `UpdaterEffect::new`
+    // and ignores its initial `_text`/`_attrs_list` arguments, so pass empty
+    // placeholders to avoid extra String/AttrsList clones on mount.
+    let child = rich_text(String::new(), AttrsList::new(Attrs::new()), restyle);
     let child = if one_line {
         child.text_overflow(TextOverflow::NoWrap(NoWrapOverflow::Ellipsis))
     } else {
@@ -842,6 +861,12 @@ fn linked(
     }
     .style(|s| s.width_full());
     id.set_children([child]);
+    let app_state = if has_interactive {
+        floem::reactive::Context::get::<Rc<AppState>>()
+            .or_else(|| floem::reactive::Context::get::<AppState>().map(Rc::new))
+    } else {
+        None
+    };
     let view = LinkedText {
         id,
         leaf: leaf.clone(),
@@ -855,7 +880,7 @@ fn linked(
         pending_prefetch: None,
         pending_tip: None,
         tip: tip.clone(),
-        app_state: floem::reactive::Context::get(),
+        app_state,
         selecting: Selecting::None,
         origin: 0..0,
         unit: Unit::Glyph,
@@ -917,6 +942,7 @@ impl Leaf {
         if stale {
             let (layout, cut) = self.layout_for(width);
             self.cut.set(cut);
+            self.cut_width.set(width);
             *shadow = Some((width, layout));
         }
         let (_, layout) = shadow.as_ref().expect("just built");
@@ -924,6 +950,37 @@ impl Leaf {
         // child's own origin.
         let origin = child.get_layout_rect().origin();
         Some(with(layout, origin))
+    }
+
+    /// Update `cut` for a single-line ellipsized leaf when its layout width
+    /// changes, without retaining a duplicate shadow `TextLayout` in memory.
+    fn refresh_cut(&self) {
+        let Some(child) = self.id.children().first().copied() else {
+            return;
+        };
+        let Some(width) = text_width(child) else {
+            return;
+        };
+        if width <= 0.0 || width.is_nan() || self.cut_width.get() == width {
+            return;
+        }
+        let (_layout, cut) = self.layout_for(width);
+        self.cut.set(cut);
+        self.cut_width.set(width);
+    }
+
+    /// Release the cached shadow `TextLayout` once nothing active needs it on
+    /// paint (hover, selection, find highlights, strikes, formulas, citations).
+    fn release_shadow_if_idle(&self, has_local_selection: bool) {
+        if !has_local_selection
+            && self.taken.borrow().is_none()
+            && self.found.borrow().0.is_empty()
+            && self.strikes.borrow().is_empty()
+            && self.formulas.is_empty()
+            && self.citations.is_empty()
+        {
+            *self.shadow.borrow_mut() = None;
+        }
     }
 
     /// The text laid out as the wrapped view lays it out at `width`, and
@@ -1392,6 +1449,7 @@ impl LinkedText {
         self.selecting = Selecting::None;
         self.release();
         self.publish();
+        self.leaf.release_shadow_if_idle(false);
         true
     }
 
@@ -1401,6 +1459,8 @@ impl LinkedText {
             let mut taken = leaf.taken.borrow_mut();
             if taken.as_ref().is_some_and(|(owner, _)| *owner == self.id) {
                 *taken = None;
+                drop(taken);
+                leaf.release_shadow_if_idle(false);
             }
         }
     }
@@ -1779,6 +1839,9 @@ impl LinkedText {
                 self.leave_tip();
                 self.pressed = None;
                 self.set_hovered(None);
+                self.leaf.release_shadow_if_idle(
+                    self.selecting != Selecting::None || !self.spread.is_empty(),
+                );
                 EventPropagation::Continue
             }
             PointerEvent::Cancel(_) => {
@@ -1791,6 +1854,9 @@ impl LinkedText {
                     self.publish();
                     cx.window_state.request_paint(self.id);
                 }
+                self.leaf.release_shadow_if_idle(
+                    self.selecting != Selecting::None || !self.spread.is_empty(),
+                );
                 EventPropagation::Continue
             }
             PointerEvent::Scroll(_) | PointerEvent::Gesture(_) => {
@@ -1844,8 +1910,9 @@ impl View for LinkedText {
             }
         } else if self.leaf.one_line {
             // Single-line ellipsized text keeps its cut point current for
-            // ellipsis selection and copy semantics.
-            let _ = self.with_shadow(|_, _| ());
+            // ellipsis selection and copy semantics without pinning a full
+            // duplicate shadow TextLayout.
+            self.leaf.refresh_cut();
         }
         // The selection: this view's own, or what a drag from another
         // took of it.
@@ -2017,7 +2084,12 @@ impl View for LinkedText {
                     return;
                 };
                 let rect = self.hit_rect(hit, point);
-                if link_preview::open_for_target(self.id, rect, &target, self.app_state) {
+                if link_preview::open_for_target(
+                    self.id,
+                    rect,
+                    &target,
+                    self.app_state.as_deref().copied(),
+                ) {
                     return;
                 }
                 let text = target_tip(&target);
@@ -3256,6 +3328,7 @@ mod tests {
                 citations: Vec::new(),
                 one_line: false,
                 cut: Cell::new(None),
+                cut_width: Cell::new(f32::NAN),
             };
             assert_eq!(leaf.copied(0..5), "x is $O(n)$");
             assert_eq!(leaf.copied(0..4), "x is");

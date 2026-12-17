@@ -1448,7 +1448,7 @@ pub fn avatar(
 /// `PartialEq`, so unchanged avatars in memoized views don't memcmp kilobytes
 /// of PNG data whenever an unrelated avatar arrives.
 #[derive(Clone, Debug)]
-pub(crate) struct AvatarBytes(pub Arc<Vec<u8>>);
+pub(crate) struct AvatarBytes(pub Arc<[u8]>);
 
 impl PartialEq for AvatarBytes {
     fn eq(&self, other: &Self) -> bool {
@@ -1463,7 +1463,7 @@ struct DecodedAvatar {
 
 const AVATAR_DECODE_CACHE_LIMIT: usize = 512;
 
-type AvatarPtrEntry = (Weak<Vec<u8>>, Arc<DecodedAvatar>);
+type AvatarPtrEntry = (Weak<[u8]>, Arc<DecodedAvatar>);
 type AvatarContentKey = (u64, u64, usize);
 
 thread_local! {
@@ -1485,8 +1485,8 @@ fn avatar_content_key(bytes: &[u8]) -> AvatarContentKey {
     (h1.finish(), h2.finish(), bytes.len())
 }
 
-fn decode_cached_avatar(bytes: &Arc<Vec<u8>>) -> Arc<DecodedAvatar> {
-    let ptr = Arc::as_ptr(bytes) as usize;
+fn decode_cached_avatar(bytes: &Arc<[u8]>) -> Arc<DecodedAvatar> {
+    let ptr = Arc::as_ptr(bytes) as *const u8 as usize;
     if let Some(hit) = AVATAR_PTR_CACHE.with(|cache| {
         cache.borrow().get(&ptr).and_then(|(weak, decoded)| {
             weak.upgrade()
@@ -1548,7 +1548,7 @@ struct CachedAvatarImg {
 }
 
 impl CachedAvatarImg {
-    fn new(bytes: &Arc<Vec<u8>>) -> Self {
+    fn new(bytes: &Arc<[u8]>) -> Self {
         Self {
             id: ViewId::new(),
             decoded: decode_cached_avatar(bytes),
@@ -1807,6 +1807,8 @@ pub fn news_pill(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{is_browser_url, profile_url, spawn_detached, Name};
 
     /// A program handed off and forgotten is still reaped when it exits,
@@ -1939,7 +1941,7 @@ mod tests {
             repo: None,
             is_app_avatar: false,
             url: "face".into(),
-            bytes: png,
+            bytes: Arc::from(png),
         });
         let view = super::avatar(app, || "face".to_string(), 22.0, "chris".into());
         let mut harness = HeadlessHarness::new_with_size(root, view, 100.0, 100.0);
@@ -1976,21 +1978,21 @@ mod tests {
                 repo: Some(repo.into()),
                 is_app_avatar: false,
                 url: "same".into(),
-                bytes: vec![byte],
+                bytes: Arc::from([byte]),
             });
         }
         assert_eq!(
             app.avatar_for_repo(Some("github.com/Team/App"), "same")
                 .unwrap()
                 .bytes
-                .as_slice(),
+                .as_ref(),
             &[1]
         );
         assert_eq!(
             app.avatar_for_repo(Some("other/app"), "same")
                 .unwrap()
                 .bytes
-                .as_slice(),
+                .as_ref(),
             &[2]
         );
         assert!(app.avatar_for_repo(None, "same").is_none());
@@ -2033,7 +2035,7 @@ mod tests {
             repo: None,
             is_app_avatar: false,
             url: "someone-else".into(),
-            bytes: png(),
+            bytes: Arc::from(png()),
         });
         harness.rebuild();
         assert_eq!(shown(), initial);
@@ -2044,7 +2046,7 @@ mod tests {
             repo: None,
             is_app_avatar: false,
             url: "face".into(),
-            bytes: png(),
+            bytes: Arc::from(png()),
         });
         harness.rebuild();
         let picture = shown();
@@ -2061,7 +2063,7 @@ mod tests {
                 repo: None,
                 is_app_avatar: false,
                 url: format!("other-{n}"),
-                bytes: png(),
+                bytes: Arc::from(png()),
             });
             harness.rebuild();
             assert_eq!(shown(), picture);
@@ -2322,7 +2324,7 @@ mod tests {
             repo: None,
             is_app_avatar: true,
             url: "https://gitlab.example/uploads/bot.png".into(),
-            bytes: vec![1, 2, 3],
+            bytes: Arc::from([1u8, 2, 3]),
         });
         assert!(
             app.avatar_for("https://gitlab.example/uploads/bot.png")
@@ -2336,7 +2338,7 @@ mod tests {
             repo: None,
             is_app_avatar: false,
             url: "https://avatars.githubusercontent.com/in/15368?v=4".into(),
-            bytes: vec![4, 5, 6],
+            bytes: Arc::from([4u8, 5, 6]),
         });
         assert!(
             !app.avatar_for("https://avatars.githubusercontent.com/in/15368?v=4")
