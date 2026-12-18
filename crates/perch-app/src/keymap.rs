@@ -255,13 +255,13 @@ impl Action {
         self as usize
     }
 
-    /// Whether a window action's key runs while a composer has the
-    /// keyboard. The window's keys are caught on the way down, before the
-    /// composer's own, so a composer action on the same key would never
-    /// run. The rest wait while a composer is being typed in, Find and its
-    /// keys among them, or are heard only after the composer has had the
-    /// key. See the window's key handler in `ui/mod.rs`. A composer action
-    /// is never one.
+    /// Whether a window action's key takes precedence over a composer's own
+    /// shortcut while a composer has the keyboard. The window's keys are caught
+    /// on the way down, before the composer's own, so a composer action on the
+    /// same key would never run. The rest wait while a composer is being typed
+    /// in, Find and its keys among them, or yield to any matching composer
+    /// shortcut (such as `ToggleSidebar` on `Cmd-B` yielding to `Bold`). See
+    /// the window's key handler in `ui/mod.rs`. A composer action is never one.
     pub fn heard_in_composer(self) -> bool {
         matches!(
             self,

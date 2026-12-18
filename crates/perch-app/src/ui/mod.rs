@@ -100,7 +100,6 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     });
     let panel_backend = backend.clone();
     let panel_open = open_item.clone();
-    let key_backend = backend.clone();
     let capture_backend = backend.clone();
     let pointer_backend = backend.clone();
     let references_backend = backend.clone();
@@ -596,9 +595,10 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         // clicking in it, so they are caught on the way down to it rather
         // than on the way back up. Target as well, for when nothing has focus
         // and floem hands the key straight to whoever listens. While a text
-        // box has the keyboard, only the keys that don't type and that
-        // `Action::heard_in_composer` names run here; the rest are the
-        // box's. Which keys are which action's is the keymap's to say.
+        // box has the keyboard, only keys that don't type run here, and
+        // actions outside `Action::heard_in_composer` either wait or yield to
+        // any composer shortcut on the same key. Which keys are which action's
+        // is the keymap's to say.
         .on_event_with_config(
             el::KeyDown,
             floem::context::EventCallbackConfig {
@@ -988,7 +988,15 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                         close_item_or_window(state, review, key_backend, root_id);
                         return EventPropagation::Stop;
                     }
-                    return EventPropagation::Continue;
+                    return handle_sidebar_or_back_key(
+                        state,
+                        review,
+                        key_backend,
+                        cx,
+                        root_id,
+                        key,
+                        in_box,
+                    );
                 }
                 // The navigation keys, VS Code's: F12 goes to the definition
                 // of the caret's symbol, Cmd-F12 to its implementations,
@@ -1126,6 +1134,11 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                             review.close_composer();
                             return EventPropagation::Stop;
                         }
+                        // Put away whatever the sidebar has open under a row,
+                        // even while the code editor holds focus.
+                        Code::Escape if dismiss_sidebar_prompt(state) => {
+                            return EventPropagation::Stop;
+                        }
                         _ => {}
                     }
                 }
@@ -1186,12 +1199,13 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     close_item_or_window(state, review, key_backend, root_id);
                     return EventPropagation::Stop;
                 }
-                EventPropagation::Continue
+                handle_sidebar_or_back_key(state, review, key_backend, cx, root_id, key, in_box)
             }),
         )
-        // Window-level shortcuts. Key events bubble from whatever has focus, so
-        // a handler on the root view catches them wherever the reader is.
-        .on_event(el::KeyDown, move |cx, key: &KeyboardEvent| {
+        // Escape puts away whatever the sidebar has open under a row, once
+        // nothing with the keyboard (such as a composer or box's own Escape)
+        // has taken it.
+        .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
             // None of these while Cmd-P's palette, Open…, Start work's
             // confirmation or Settings is up: they are modal.
             if review.go_to.open.get()
@@ -1201,42 +1215,8 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
             {
                 return EventPropagation::Continue;
             }
-            // Escape puts away whatever the sidebar has open under a row.
-            if key.code == Code::Escape && key.modifiers.is_empty() {
-                let had = state.renaming.with(Option::is_some)
-                    || state.confirm_delete.with(Option::is_some)
-                    || state.confirm_loss.with(Option::is_some);
-                if had {
-                    state.renaming.set(None);
-                    state.confirm_delete.set(None);
-                    state.confirm_loss.set(None);
-                    return EventPropagation::Stop;
-                }
-            }
-
-            let in_box = typing_key(state, review, cx, root_id, key);
-            // Show or hide the sidebar drawer.
-            if keymap::pressed(Action::ToggleSidebar, key, in_box) {
-                state.toggle_sidebar();
-                return EventPropagation::Stop;
-            }
-            // Back to the sidebar.
-            if keymap::pressed(Action::Back, key, in_box) && review.is_showing() {
-                let navigation_id = key_backend.close_review();
-                state.begin_close(review, navigation_id);
-                return EventPropagation::Stop;
-            }
-            // With the sidebar shut, its search shortcut opens
-            // the drawer, and the box takes the keyboard once it is built.
-            if keymap::pressed(Action::FocusSearch, key, in_box) {
-                if state.sidebar_open.get() {
-                    if let Some(id) = state.search_box.get() {
-                        id.request_focus();
-                    }
-                } else {
-                    state.focus_search.set(true);
-                    state.show_sidebar(true);
-                }
+            if key.code == Code::Escape && key.modifiers.is_empty() && dismiss_sidebar_prompt(state)
+            {
                 return EventPropagation::Stop;
             }
             EventPropagation::Continue
@@ -1516,6 +1496,91 @@ pub(crate) fn is_text_box(focused: floem::ViewId) -> bool {
     name.contains("Editor View")
         && !std::iter::successors(focused.parent(), floem::ViewId::parent)
             .any(|id| id.debug_name().contains("tinted editor"))
+}
+
+/// Clear any inline prompt open under a sidebar row (rename or delete/loss
+/// confirmation). Returns whether one was open.
+fn dismiss_sidebar_prompt(state: AppState) -> bool {
+    let had = state.renaming.with(Option::is_some)
+        || state.confirm_delete.with(Option::is_some)
+        || state.confirm_loss.with(Option::is_some);
+    if had {
+        state.renaming.set(None);
+        state.confirm_delete.set(None);
+        state.confirm_loss.set(None);
+    }
+    had
+}
+
+/// Window-level sidebar and back shortcuts (`ToggleSidebar`, `Back`,
+/// `FocusSearch`). Caught in the capture phase so they work while the code
+/// editor (or another `TextEditor`) holds focus and stops key bubbling, while
+/// yielding to any matching composer shortcut (such as `Bold` on `Cmd-B`).
+fn handle_sidebar_or_back_key(
+    state: AppState,
+    review: ReviewState,
+    key_backend: &Backend,
+    cx: &floem::context::EventCx<'_>,
+    root_id: floem::ViewId,
+    key: &KeyboardEvent,
+    in_box: bool,
+) -> EventPropagation {
+    if composer_claims_key(cx, root_id, review, key) {
+        return EventPropagation::Continue;
+    }
+    if keymap::pressed(Action::ToggleSidebar, key, in_box) {
+        state.toggle_sidebar();
+        return EventPropagation::Stop;
+    }
+    if keymap::pressed(Action::Back, key, in_box) && review.is_showing() {
+        let navigation_id = key_backend.close_review();
+        state.begin_close(review, navigation_id);
+        return EventPropagation::Stop;
+    }
+    // With the sidebar shut, its search shortcut opens the drawer, and the
+    // box takes the keyboard once it is built.
+    if keymap::pressed(Action::FocusSearch, key, in_box) {
+        if state.sidebar_open.get() {
+            if let Some(id) = state.search_box.get() {
+                id.request_focus();
+            }
+        } else {
+            state.focus_search.set(true);
+            state.show_sidebar(true);
+        }
+        return EventPropagation::Stop;
+    }
+    EventPropagation::Continue
+}
+
+/// Whether `focused` sits inside a composer with a markdown formatting toolbar.
+fn is_composer_box(focused: floem::ViewId) -> bool {
+    std::iter::successors(Some(focused), floem::ViewId::parent).any(|id| {
+        id.debug_name()
+            .contains(crate::review::markdown_toolbar::WRITE_BOX_NAME)
+    })
+}
+
+/// Whether `key` belongs to a focused markdown composer's own shortcuts
+/// (Bold, Italic, Suggest, Toggle Preview, etc.). Menu bar commands routed
+/// to the window root are never claimed by a composer.
+fn composer_claims_key(
+    cx: &floem::context::EventCx<'_>,
+    root: floem::ViewId,
+    review: ReviewState,
+    key: &KeyboardEvent,
+) -> bool {
+    if crate::app_menu::chosen(key).is_some() {
+        return false;
+    }
+    let in_composer = review.composer_focused.get_untracked()
+        || focused_descendant(cx, root).is_some_and(is_composer_box);
+    if !in_composer {
+        return false;
+    }
+    crate::keymap::Action::ALL.iter().any(|&action| {
+        action.context() == crate::keymap::Context::Composer && keymap::pressed(action, key, true)
+    })
 }
 
 /// The main area with nothing open. With no repository in the config,
@@ -4140,5 +4205,220 @@ pub(crate) mod tests {
             state.start_work_confirm.with(Option::is_some),
             "Start work asks"
         );
+    }
+
+    /// Cmd-B toggles the left sidebar, `/` focuses sidebar search, Escape
+    /// dismisses a sidebar row confirmation, and Back closes the item while
+    /// the code editor holds the keyboard. The editor keeps focus and is not
+    /// rebuilt when the sidebar toggles.
+    #[test]
+    fn sidebar_and_back_keys_work_while_the_editor_has_the_keyboard() {
+        let (mut harness, state, review) = window_and_state_with_a_file_open();
+        let code = named(harness.root_id(), "tinted editor").expect("no editor in the window");
+        let rect = code.get_visual_rect_no_clip();
+        let (x, y) = (rect.x0 + 200.0, rect.y0 + 40.0);
+        harness.click(x, y);
+        harness.rebuild();
+        harness.paint();
+        let editor = harness
+            .element_id_at(x, y)
+            .expect("nothing under the click")
+            .owning_id();
+        assert!(harness.is_focused(editor), "the click focused the editor");
+        assert!(state.sidebar_open.get(), "sidebar starts open");
+
+        // Cmd-B hides and reopens the left sidebar without rebuilding or
+        // taking focus from the editor.
+        press(&mut harness, Code::KeyB, "b", OS_MOD);
+        assert!(
+            !state.sidebar_open.get(),
+            "Cmd-B did not close the sidebar from the editor"
+        );
+        assert_eq!(
+            named(harness.root_id(), "tinted editor"),
+            Some(code),
+            "the editor was rebuilt"
+        );
+        assert!(harness.is_focused(editor), "the editor lost focus");
+
+        press(&mut harness, Code::KeyB, "b", OS_MOD);
+        assert!(
+            state.sidebar_open.get(),
+            "Cmd-B did not reopen the sidebar from the editor"
+        );
+        assert!(harness.is_focused(editor), "the editor lost focus");
+
+        // Escape dismisses a sidebar row confirmation even while the editor
+        // has focus.
+        state.confirm_delete.set(Some("wt".into()));
+        harness.rebuild();
+        harness.dispatch_event(key(
+            Code::Escape,
+            Key::Named(NamedKey::Escape),
+            Modifiers::empty(),
+        ));
+        harness.rebuild();
+        harness.paint();
+        assert!(
+            state.confirm_delete.with(Option::is_none),
+            "Escape did not clear the sidebar prompt from the editor"
+        );
+
+        // `/` focuses the sidebar search box from the code editor.
+        press(&mut harness, Code::Slash, "/", Modifiers::empty());
+        assert!(
+            state.search_focused.get(),
+            "`/` did not focus sidebar search from the editor"
+        );
+
+        // While the search TextInput is focused, `/` types into it and
+        // Cmd-B still toggles the sidebar.
+        press(&mut harness, Code::Slash, "/", Modifiers::empty());
+        assert_eq!(state.item_query.get(), "/");
+        press(&mut harness, Code::KeyB, "b", OS_MOD);
+        assert!(
+            !state.sidebar_open.get(),
+            "Cmd-B did not toggle the sidebar from sidebar search"
+        );
+        press(&mut harness, Code::KeyB, "b", OS_MOD);
+        assert!(state.sidebar_open.get());
+
+        // Click back into the code editor and verify a bound Back closes the item.
+        let rect = code.get_visual_rect_no_clip();
+        harness.click(rect.x0 + 200.0, rect.y0 + 40.0);
+        harness.rebuild();
+        harness.paint();
+        assert!(harness.is_focused(editor));
+        let _keymap = crate::keymap::install(crate::keymap::with_bindings("back = 'super+alt+['"));
+        press(
+            &mut harness,
+            Code::BracketLeft,
+            "[",
+            OS_MOD | Modifiers::ALT,
+        );
+        assert!(
+            !review.is_showing(),
+            "Back did not close the item from the editor"
+        );
+    }
+
+    /// Cmd-B in a markdown composer formats bold instead of toggling the
+    /// sidebar, while a sidebar key not claimed by the composer still runs.
+    #[test]
+    fn cmd_b_in_a_composer_formats_bold_and_leaves_the_sidebar_alone() {
+        let (mut harness, state, review) = window_and_state_with_a_file_open();
+        review.composer_autofocus.set(true);
+        let code = named(harness.root_id(), "tinted editor").expect("no editor in the window");
+        let rect = code.get_visual_rect_no_clip();
+        harness.click(rect.x0 + 200.0, rect.y0 + 40.0);
+        harness.rebuild();
+        harness.paint();
+
+        // Open an inline comment composer from the code editor.
+        press(&mut harness, Code::KeyA, "a", Modifiers::empty());
+        harness.rebuild();
+        harness.paint();
+        assert!(
+            review.composer_focused.get(),
+            "the composer did not take focus"
+        );
+        assert!(state.sidebar_open.get());
+
+        press(&mut harness, Code::KeyH, "h", Modifiers::empty());
+        press(&mut harness, Code::KeyI, "i", Modifiers::empty());
+        press(&mut harness, Code::KeyB, "b", OS_MOD);
+        assert!(
+            state.sidebar_open.get(),
+            "Cmd-B toggled the sidebar instead of formatting bold"
+        );
+        assert_eq!(review.composer_draft.get(), "hi****");
+
+        // `/` types into the composer instead of focusing sidebar search.
+        press(&mut harness, Code::Slash, "/", Modifiers::empty());
+        assert!(!state.search_focused.get());
+        assert_eq!(review.composer_draft.get(), "hi**/**");
+
+        // A sidebar shortcut not bound to any composer action still toggles
+        // the sidebar from inside the composer.
+        let _keymap =
+            crate::keymap::install(crate::keymap::with_bindings("toggle_sidebar = 'super+\\'"));
+        press(&mut harness, Code::Backslash, "\\", OS_MOD);
+        assert!(
+            !state.sidebar_open.get(),
+            "unclaimed toggle_sidebar binding did not run from the composer"
+        );
+    }
+
+    /// Secondary markdown composers (such as the Review popover's body, which
+    /// does not set `composer_focused`) still keep Cmd-B for bold instead of
+    /// toggling the sidebar.
+    #[test]
+    fn cmd_b_in_submit_review_editor_formats_bold_instead_of_toggling_sidebar() {
+        use std::sync::Arc;
+        let (mut harness, state, review) = window_and_state_with_a_file_open();
+        let pr = perch_core::PullRequest {
+            number: 42,
+            title: "Test PR".into(),
+            html_url: "https://github.com/slatedb/slatedb/pull/42".into(),
+            author_account: None,
+            author_login: "someone".into(),
+            author_avatar_url: String::new(),
+            head_sha: "h".into(),
+            head_ref: "perch/pr-812".into(),
+            base_sha: "b".into(),
+            base_ref: "main".into(),
+            draft: false,
+            merged: false,
+            state: "open".into(),
+            additions: 1,
+            deletions: 1,
+            changed_files: 1,
+            repo: "slatedb/slatedb".parse().unwrap(),
+            diff_refs: None,
+            head_repo: Some("slatedb/slatedb".parse().unwrap()),
+            updated_at: None,
+            review_requested: true,
+            checks: None,
+            review_decision: None,
+            merged_at: None,
+            merged_by: None,
+            closed_at: None,
+            requested_reviewers: Vec::new(),
+            milestone: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let mut item = (*review.item.get().unwrap()).clone();
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pr.clone()));
+        review.item.set(Some(Arc::new(item)));
+        review.pull_request.set(Some(Arc::new(pr)));
+        review.submit_review_autofocus.set(true);
+        harness.rebuild();
+        harness.paint();
+
+        press(&mut harness, Code::KeyR, "r", OS_MOD | Modifiers::SHIFT);
+        harness.rebuild();
+        harness.paint();
+        assert!(review.review_open.get(), "Review popover did not open");
+        let editor = named(harness.root_id(), "submit-review-editor")
+            .expect("no submit-review-editor in Review popover")
+            .get_visual_rect_no_clip();
+        harness.click(editor.center().x, editor.center().y);
+        harness.rebuild();
+        harness.paint();
+        assert!(
+            !review.composer_focused.get(),
+            "Review popover does not set composer_focused"
+        );
+        assert!(state.sidebar_open.get());
+
+        press(&mut harness, Code::KeyO, "o", Modifiers::empty());
+        press(&mut harness, Code::KeyK, "k", Modifiers::empty());
+        press(&mut harness, Code::KeyB, "b", OS_MOD);
+        assert!(
+            state.sidebar_open.get(),
+            "Cmd-B toggled the sidebar instead of formatting bold in submit-review"
+        );
+        assert_eq!(review.submit_review_draft.get(), "ok****");
     }
 }

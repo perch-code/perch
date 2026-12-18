@@ -502,6 +502,10 @@ pub(crate) fn writing_in(window: floem::window::WindowId) -> Option<Writing> {
     })
 }
 
+/// Debug name on the container wrapping a toolbar's editor box, used by
+/// window key routing to recognize when focus is inside a composer.
+pub(crate) const WRITE_BOX_NAME: &str = "markdown-toolbar-write";
+
 /// Write and Preview over one box: whether it is previewing, and the
 /// editor its styles go into.
 ///
@@ -636,6 +640,7 @@ impl Tabs {
         let refocus = self.refocus.clone();
         let inner = self.editor.editor_view_id;
         let write = Container::new(write)
+            .debug_name(WRITE_BOX_NAME)
             .on_event_cont(floem::event::listener::UpdatePhaseLayout, move |_, _| {
                 if refocus.replace(false) {
                     if let Some(id) = inner.get_untracked() {
