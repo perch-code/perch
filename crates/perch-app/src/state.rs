@@ -513,6 +513,9 @@ pub struct AppState {
     /// The window's height, from its last layout, for a list to know
     /// whether it fits under what it hangs from.
     pub window_height: RwSignal<f64>,
+    /// Whether this window is in native full screen (macOS Spaces), where
+    /// the traffic lights move to AppKit's sliding title bar.
+    pub full_screen: RwSignal<bool>,
     /// The main pane's left and right edges in the window, from its last
     /// layout, for Cmd-P's palette to centre itself over.
     pub main_pane: RwSignal<(f64, f64)>,
@@ -779,6 +782,7 @@ impl AppState {
             shortcut_hints: RwSignal::new(ShortcutHints::Hidden),
             window_width: RwSignal::new(0.0),
             window_height: RwSignal::new(0.0),
+            full_screen: RwSignal::new(false),
             main_pane: RwSignal::new((0.0, 0.0)),
             agent_now: RwSignal::new(Timestamp::now()),
             agents_clock_armed: RwSignal::new(false),

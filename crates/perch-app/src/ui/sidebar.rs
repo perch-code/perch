@@ -95,7 +95,9 @@ fn strip_hints(state: AppState) -> Memo<StripHints> {
     });
     Memo::new(move |_| {
         let (base, tabs, toggle, new_work) = widths.get();
-        let room = state.sidebar_width.get() - theme::lights_lane_width() - base;
+        let room = state.sidebar_width.get()
+            - theme::lights_lane_width_for(state.full_screen.get())
+            - base;
         let tabs_fit = room >= tabs;
         let available = room - if tabs_fit { tabs } else { 0.0 };
         // If only one binding fits, prefer the smaller one, then the toggle.
@@ -168,7 +170,8 @@ fn lights_strip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
 /// takes the pointer.
 fn lights_lane(state: AppState, inset: f64) -> impl IntoView {
     Stack::horizontal((
-        Empty::new().style(move |s| s.width(theme::lights_lane_width() - inset)),
+        Empty::new()
+            .style(move |s| s.width(theme::lights_lane_width_for(state.full_screen.get()) - inset)),
         toggle_button(state),
     ))
     .style(|s| s.items_center().flex_shrink(0.0_f32).pointer_events_none())
@@ -187,7 +190,7 @@ pub fn pane_lights_lane(state: AppState) -> impl IntoView {
         {
             width += shortcut_overhang(Action::ToggleSidebar);
         }
-        theme::lights_lane_width() + width + 8.0 - inset
+        theme::lights_lane_width_for(state.full_screen.get()) + width + 8.0 - inset
     });
     lights_lane(state, inset).style(move |s| {
         let shown = state.sidebar_shown_width();
@@ -2912,6 +2915,33 @@ mod tests {
         assert!(
             !state.sidebar_open.get(),
             "the control did not shut the drawer"
+        );
+    }
+
+    #[test]
+    fn full_screen_collapses_the_lights_lane_to_bar_padding() {
+        let (mut harness, state) = harness();
+
+        state.full_screen.set(true);
+        repaint(&mut harness);
+        let toggle = find(harness.root_id(), "drawer toggle")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert_eq!(
+            toggle.x0,
+            theme::REVIEW_HEADER_PADDING,
+            "full screen drops the traffic-light spacer"
+        );
+
+        state.full_screen.set(false);
+        repaint(&mut harness);
+        let toggle = find(harness.root_id(), "drawer toggle")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert_eq!(
+            toggle.x0,
+            theme::ACTIVITY_RAIL_WIDTH,
+            "leaving full screen restores the traffic-light lane"
         );
     }
 

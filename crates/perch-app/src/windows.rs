@@ -791,6 +791,7 @@ fn view(
     let close_requested = Rc::new(Cell::new(false));
     let window_close = close_requested.clone();
     let destination = RwSignal::new(host);
+    let full_screen = RwSignal::new(false);
     let initial = Cell::new(true);
     let content = floem::views::dyn_container(
         move || destination.get(),
@@ -806,7 +807,8 @@ fn view(
                 section
             };
             let env = environment(host);
-            let (state, review, backend) = window(&env, if initial { from } else { None });
+            let (mut state, review, backend) = window(&env, if initial { from } else { None });
+            state.full_screen = full_screen;
             floem::reactive::Context::provide(state);
             floem::reactive::Context::provide(Rc::new(state));
             floem::reactive::Context::provide(env.pictures.clone());
@@ -882,6 +884,15 @@ fn view(
     };
     let (resized, moved) = (frame.clone(), frame);
     let remember_size = remember.clone();
+    let full_screen_watch = Rc::new(RefCell::new(None::<FullScreenWatch>));
+    let init_watch = full_screen_watch.clone();
+    let init_watch_timer = Rc::new(Cell::new(Some(floem::action::exec_after(
+        Duration::ZERO,
+        move |_| {
+            ensure_full_screen_watch(raise_id, full_screen, &init_watch);
+        },
+    ))));
+    let focus_watch = full_screen_watch.clone();
     Stack::new((content, raise.style(|s| s.absolute())))
         .style(|s| s.size_full())
         .window_title(move || {
@@ -916,7 +927,8 @@ fn view(
                 app.focused.set(Some(raise_id));
                 save_windows();
             }
-            retrack_traffic_lights(raise_id);
+            ensure_full_screen_watch(raise_id, full_screen, &focus_watch);
+            sync_traffic_lights(raise_id, full_screen, &focus_watch);
         })
         .on_event_cont(floem::event::listener::WindowCloseRequested, {
             let requested = close_requested.clone();
@@ -926,6 +938,10 @@ fn view(
             if let Some(timer) = close_timer.take() {
                 timer.cancel();
             }
+            if let Some(timer) = init_watch_timer.take() {
+                timer.cancel();
+            }
+            full_screen_watch.borrow_mut().take();
             // Its signals are still here, until the window's scope goes.
             if let Some(window) = raise_id.window_id() {
                 crate::ui::menu::window_closed(window);
@@ -1679,7 +1695,191 @@ fn can_save_frame(_view: floem::ViewId) -> bool {
     true
 }
 
-/// Have AppKit work out again where the pointer is over the traffic lights.
+/// Observes macOS full-screen transitions for one window so its traffic
+/// lights and top-bar lane follow AppKit's chrome.
+///
+/// floem pins the traffic lights with Auto Layout constraints on
+/// `NSTitlebarView` for Perch's 56pt windowed strip. In native full screen,
+/// AppKit moves that same view into a 28pt opaque title bar that slides down
+/// beneath the menu bar; leaving the windowed offset pushed the buttons across
+/// its bottom border, and Perch's top bar no longer holds them.
+#[cfg(target_os = "macos")]
+struct FullScreenWatch {
+    observers: Vec<
+        objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+    >,
+    transition_started: Rc<Cell<Option<std::time::Instant>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl FullScreenWatch {
+    fn in_transition(&self) -> bool {
+        self.transition_started
+            .get()
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+    }
+
+    fn install(window: &objc2_app_kit::NSWindow, full_screen: RwSignal<bool>) -> Self {
+        use std::ptr::NonNull;
+
+        use block2::RcBlock;
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::{
+            NSWindow, NSWindowDidEnterFullScreenNotification,
+            NSWindowDidExitFullScreenNotification, NSWindowWillEnterFullScreenNotification,
+            NSWindowWillExitFullScreenNotification,
+        };
+        use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
+
+        let center = NSNotificationCenter::defaultCenter();
+        let transition_started = Rc::new(Cell::new(None));
+        let window_obj: &AnyObject = window;
+
+        let observe = |name: &'static NSNotificationName, handler: Box<dyn Fn(&NSWindow)>| {
+            let block = RcBlock::new(move |note: NonNull<NSNotification>| {
+                if objc2::MainThreadMarker::new().is_none() {
+                    return;
+                }
+                // SAFETY: AppKit posts NSWindow full-screen notifications
+                // synchronously on the main thread with a live notification.
+                let Some(window) = (unsafe { note.as_ref() })
+                    .object()
+                    .and_then(|obj| obj.downcast::<NSWindow>().ok())
+                else {
+                    return;
+                };
+                handler(&window);
+            });
+            // SAFETY: scoped to `window_obj`, main-thread NSWindow notifications,
+            // and unregistered in `Drop` when the window closes.
+            unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    Some(window_obj),
+                    None,
+                    &block,
+                )
+            }
+        };
+
+        let will_enter = {
+            let transition = transition_started.clone();
+            observe(
+                unsafe { NSWindowWillEnterFullScreenNotification },
+                Box::new(move |_| {
+                    transition.set(Some(std::time::Instant::now()));
+                    set_full_screen(full_screen, true);
+                }),
+            )
+        };
+        let did_enter = {
+            let transition = transition_started.clone();
+            observe(
+                unsafe { NSWindowDidEnterFullScreenNotification },
+                Box::new(move |window| {
+                    transition.set(None);
+                    set_full_screen(full_screen, true);
+                    apply_traffic_lights(window, true);
+                }),
+            )
+        };
+        let will_exit = {
+            let transition = transition_started.clone();
+            observe(
+                unsafe { NSWindowWillExitFullScreenNotification },
+                Box::new(move |window| {
+                    transition.set(Some(std::time::Instant::now()));
+                    set_full_screen(full_screen, false);
+                    apply_traffic_lights(window, false);
+                }),
+            )
+        };
+        let did_exit = {
+            let transition = transition_started.clone();
+            observe(
+                unsafe { NSWindowDidExitFullScreenNotification },
+                Box::new(move |window| {
+                    transition.set(None);
+                    set_full_screen(full_screen, false);
+                    apply_traffic_lights(window, false);
+                }),
+            )
+        };
+
+        Self {
+            observers: vec![will_enter, did_enter, will_exit, did_exit],
+            transition_started,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FullScreenWatch {
+    fn drop(&mut self) {
+        if objc2::MainThreadMarker::new().is_none() {
+            return;
+        }
+        let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+        for observer in self.observers.drain(..) {
+            // SAFETY: each token was returned by `center` and is removed once here.
+            unsafe {
+                let raw: &objc2::runtime::AnyObject =
+                    &*objc2::rc::Retained::as_ptr(&observer).cast();
+                center.removeObserver(raw);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+struct FullScreenWatch;
+
+#[cfg(target_os = "macos")]
+fn set_full_screen(signal: RwSignal<bool>, value: bool) {
+    if signal.try_get_untracked().is_some_and(|now| now != value) {
+        signal.set(value);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_full_screen_watch(
+    view: floem::ViewId,
+    full_screen: RwSignal<bool>,
+    slot: &RefCell<Option<FullScreenWatch>>,
+) {
+    if slot.borrow().is_some() {
+        return;
+    }
+    let Some(id) = view.window_id() else { return };
+    use floem::window::WindowIdExt;
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
+    use raw_window_handle::RawWindowHandle;
+
+    id.with_window_handle(|handle| {
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        // The borrowed handle keeps its NSView valid for this callback on the UI thread.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        let Some(window) = view.window() else { return };
+        let watch = FullScreenWatch::install(&window, full_screen);
+        let is_full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        set_full_screen(full_screen, is_full);
+        apply_traffic_lights(&window, is_full);
+        *slot.borrow_mut() = Some(watch);
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_full_screen_watch(
+    _view: floem::ViewId,
+    _full_screen: RwSignal<bool>,
+    _slot: &RefCell<Option<FullScreenWatch>>,
+) {
+}
+
+/// Keep the traffic lights' layout constraints and hover tracking rectangles
+/// aligned with whether the window is in full screen.
 ///
 /// floem moves the lights with layout constraints, which take effect at the
 /// title bar's next layout. The rectangle that shows their glyphs under the
@@ -1689,9 +1889,20 @@ fn can_save_frame(_view: floem::ViewId) -> bool {
 /// before that layout, so its glyphs showed up and to the left of the
 /// lights, where macOS would have put them.
 #[cfg(target_os = "macos")]
-fn retrack_traffic_lights(view: floem::ViewId) {
+fn sync_traffic_lights(
+    view: floem::ViewId,
+    full_screen: RwSignal<bool>,
+    watch: &RefCell<Option<FullScreenWatch>>,
+) {
+    if watch
+        .borrow()
+        .as_ref()
+        .is_some_and(FullScreenWatch::in_transition)
+    {
+        return;
+    }
     use floem::window::WindowIdExt;
-    use objc2_app_kit::{NSView, NSWindowButton};
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
     use raw_window_handle::RawWindowHandle;
 
     let Some(id) = view.window_id() else { return };
@@ -1701,27 +1912,211 @@ fn retrack_traffic_lights(view: floem::ViewId) {
         };
         // The borrowed handle keeps its NSView valid for this callback on the UI thread.
         let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let Some(close) = view
-            .window()
-            .and_then(|window| window.standardWindowButton(NSWindowButton::CloseButton))
-        else {
-            return;
-        };
-        // The title bar, then what holds it, up to the window's frame view:
-        // which of them keeps the rectangle is AppKit's own business.
-        let mut above = unsafe { close.superview() };
-        if let Some(bar) = &above {
-            bar.layoutSubtreeIfNeeded();
-        }
-        while let Some(holder) = above {
-            holder.updateTrackingAreas();
-            above = unsafe { holder.superview() };
-        }
+        let Some(window) = view.window() else { return };
+        let is_full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        set_full_screen(full_screen, is_full);
+        apply_traffic_lights(&window, is_full);
     });
 }
 
+#[cfg(target_os = "macos")]
+fn apply_traffic_lights(window: &objc2_app_kit::NSWindow, full_screen: bool) {
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSLayoutAttribute, NSLayoutConstraint, NSLayoutRelation, NSWindowButton};
+
+    let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else {
+        return;
+    };
+    let Some(bar) = (unsafe { close.superview() }) else {
+        return;
+    };
+    let (leading, top) = if full_screen {
+        crate::theme::full_screen_traffic_lights_offset(bar.bounds().size.height)
+    } else {
+        crate::theme::traffic_lights_offset()
+    };
+
+    let close_ptr = std::ptr::from_ref(&*close).cast::<AnyObject>();
+    let bar_ptr = std::ptr::from_ref(&*bar).cast::<AnyObject>();
+    let mut has_leading = false;
+    let mut has_top = false;
+    let mut changed = false;
+
+    let constraints = bar.constraints();
+    for i in 0..constraints.count() {
+        let constraint = constraints.objectAtIndex(i);
+        if constraint.relation() != NSLayoutRelation::Equal {
+            continue;
+        }
+        // SAFETY: `bar` owns the constraint and both views are live on the main thread.
+        let first = unsafe { constraint.firstItem() };
+        let second = unsafe { constraint.secondItem() };
+        if first.as_deref().map(std::ptr::from_ref) != Some(close_ptr)
+            || second.as_deref().map(std::ptr::from_ref) != Some(bar_ptr)
+        {
+            continue;
+        }
+        match (constraint.firstAttribute(), constraint.secondAttribute()) {
+            (NSLayoutAttribute::Leading, NSLayoutAttribute::Leading) => {
+                has_leading = true;
+                if (constraint.constant() - leading).abs() > f64::EPSILON {
+                    constraint.setConstant(leading);
+                    changed = true;
+                }
+            }
+            (NSLayoutAttribute::Top, NSLayoutAttribute::Top) => {
+                has_top = true;
+                if (constraint.constant() - top).abs() > f64::EPSILON {
+                    constraint.setConstant(top);
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if close.translatesAutoresizingMaskIntoConstraints() {
+        if !full_screen {
+            install_traffic_light_constraints(window, &bar, &close, leading, top);
+            changed = true;
+        }
+    } else {
+        if !has_leading {
+            // SAFETY: `close` is a subview of `bar`, both live on the main thread.
+            let c = unsafe {
+                NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
+                    &close,
+                    NSLayoutAttribute::Leading,
+                    NSLayoutRelation::Equal,
+                    Some(&bar),
+                    NSLayoutAttribute::Leading,
+                    1.0,
+                    leading,
+                )
+            };
+            bar.addConstraint(&c);
+            changed = true;
+        }
+        if !has_top {
+            // SAFETY: `close` is a subview of `bar`, both live on the main thread.
+            let c = unsafe {
+                NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
+                    &close,
+                    NSLayoutAttribute::Top,
+                    NSLayoutRelation::Equal,
+                    Some(&bar),
+                    NSLayoutAttribute::Top,
+                    1.0,
+                    top,
+                )
+            };
+            bar.addConstraint(&c);
+            changed = true;
+        }
+    }
+
+    if changed {
+        bar.setNeedsLayout(true);
+    }
+    // The title bar, then what holds it, up to the window's frame view:
+    // which of them keeps the rectangle is AppKit's own business.
+    bar.layoutSubtreeIfNeeded();
+    let mut above = Some(bar);
+    while let Some(holder) = above {
+        holder.updateTrackingAreas();
+        above = unsafe { holder.superview() };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_traffic_light_constraints(
+    window: &objc2_app_kit::NSWindow,
+    bar: &objc2_app_kit::NSView,
+    close: &objc2_app_kit::NSButton,
+    leading: f64,
+    top: f64,
+) {
+    use objc2_app_kit::{NSLayoutAttribute, NSLayoutConstraint, NSLayoutRelation, NSWindowButton};
+    use objc2_foundation::NSArray;
+
+    close.setTranslatesAutoresizingMaskIntoConstraints(false);
+    // SAFETY: the standard window buttons are live subviews of `bar` on the main thread.
+    unsafe {
+        let c_leading = NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
+            close,
+            NSLayoutAttribute::Leading,
+            NSLayoutRelation::Equal,
+            Some(bar),
+            NSLayoutAttribute::Leading,
+            1.0,
+            leading,
+        );
+        let c_top = NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
+            close,
+            NSLayoutAttribute::Top,
+            NSLayoutRelation::Equal,
+            Some(bar),
+            NSLayoutAttribute::Top,
+            1.0,
+            top,
+        );
+        bar.addConstraints(&NSArray::from_slice(&[&*c_leading, &*c_top]));
+
+        if let Some(mini) = window.standardWindowButton(NSWindowButton::MiniaturizeButton) {
+            mini.setTranslatesAutoresizingMaskIntoConstraints(false);
+            let m_leading = NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
+                &mini,
+                NSLayoutAttribute::Leading,
+                NSLayoutRelation::Equal,
+                Some(close),
+                NSLayoutAttribute::Trailing,
+                1.0,
+                6.0,
+            );
+            let m_center = NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
+                &mini,
+                NSLayoutAttribute::CenterY,
+                NSLayoutRelation::Equal,
+                Some(close),
+                NSLayoutAttribute::CenterY,
+                1.0,
+                0.0,
+            );
+            bar.addConstraints(&NSArray::from_slice(&[&*m_leading, &*m_center]));
+
+            if let Some(zoom) = window.standardWindowButton(NSWindowButton::ZoomButton) {
+                zoom.setTranslatesAutoresizingMaskIntoConstraints(false);
+                let z_leading = NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
+                    &zoom,
+                    NSLayoutAttribute::Leading,
+                    NSLayoutRelation::Equal,
+                    Some(&mini),
+                    NSLayoutAttribute::Trailing,
+                    1.0,
+                    6.0,
+                );
+                let z_center = NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
+                    &zoom,
+                    NSLayoutAttribute::CenterY,
+                    NSLayoutRelation::Equal,
+                    Some(&mini),
+                    NSLayoutAttribute::CenterY,
+                    1.0,
+                    0.0,
+                );
+                bar.addConstraints(&NSArray::from_slice(&[&*z_leading, &*z_center]));
+            }
+        }
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
-fn retrack_traffic_lights(_view: floem::ViewId) {}
+fn sync_traffic_lights(
+    _view: floem::ViewId,
+    _full_screen: RwSignal<bool>,
+    _watch: &RefCell<Option<FullScreenWatch>>,
+) {
+}
 
 #[cfg(not(target_os = "macos"))]
 fn screens() -> Vec<Rect> {

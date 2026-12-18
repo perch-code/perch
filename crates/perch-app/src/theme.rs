@@ -687,12 +687,48 @@ pub fn traffic_lights_offset() -> (f64, f64) {
     (16.0 * zoom.max(1.0), TITLEBAR_HEIGHT / 2.0 * zoom - 7.0)
 }
 
+/// The height macOS gives its standard title bar (`NSTitlebarView`) without a
+/// toolbar: in full screen AppKit slides this opaque bar under the menu bar
+/// with the traffic lights inside it.
+#[cfg(any(target_os = "macos", test))]
+pub const NATIVE_TITLEBAR_HEIGHT: f64 = 28.0;
+
+/// Where the red traffic light's top-left corner sits inside macOS's
+/// full-screen title bar of height `bar_height`, in unscaled points.
+///
+/// The full-screen bar is native, does not zoom, and is much shorter than
+/// `TITLEBAR_HEIGHT` (28pt by default); keeping the windowed offset pushed
+/// the 14pt buttons across its bottom border and shadow. Centring vertically
+/// and matching that inset on the leading edge puts the 12pt circles 8pt
+/// from the top, bottom and left edges of a 28pt bar.
+#[cfg(any(target_os = "macos", test))]
+pub fn full_screen_traffic_lights_offset(bar_height: f64) -> (f64, f64) {
+    let height = if bar_height.is_finite() && bar_height >= 14.0 {
+        bar_height
+    } else {
+        NATIVE_TITLEBAR_HEIGHT
+    };
+    let inset = ((height - 14.0) / 2.0).round();
+    (inset, inset)
+}
+
 /// The lane the lights sit in. Under a zoom below 1 the lights stay their
 /// size and 16pt in while the lane shrinks, so it widens back to the
 /// points they need.
 pub fn lights_lane_width() -> f64 {
     let zoom = zoom();
     ACTIVITY_RAIL_WIDTH * zoom.max(1.0) / zoom
+}
+
+/// The lane at the left of the top bar: `lights_lane_width()` while the
+/// traffic lights live inside the window, and only the bar's usual padding
+/// while full screen keeps the lights in macOS's sliding title bar.
+pub fn lights_lane_width_for(full_screen: bool) -> f64 {
+    if full_screen {
+        REVIEW_HEADER_PADDING
+    } else {
+        lights_lane_width()
+    }
 }
 
 /// Code metrics, as Codex sets its diffs: 12px at 1.8, which is 21.6 and
@@ -1482,5 +1518,18 @@ mod tests {
             code_font_size(),
             perch_core::config::DisplayConfig::default().code_font_size
         );
+    }
+
+    #[test]
+    fn full_screen_traffic_lights_centre_in_the_native_bar() {
+        assert_eq!(
+            full_screen_traffic_lights_offset(NATIVE_TITLEBAR_HEIGHT),
+            (7.0, 7.0)
+        );
+        assert_eq!(full_screen_traffic_lights_offset(32.0), (9.0, 9.0));
+        assert_eq!(full_screen_traffic_lights_offset(0.0), (7.0, 7.0));
+        assert_eq!(full_screen_traffic_lights_offset(f64::NAN), (7.0, 7.0));
+        assert_eq!(lights_lane_width_for(true), REVIEW_HEADER_PADDING);
+        assert_eq!(lights_lane_width_for(false), lights_lane_width());
     }
 }

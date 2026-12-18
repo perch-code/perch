@@ -1017,6 +1017,25 @@ pub(crate) mod tests {
         );
         assert_eq!(toggle.x0, theme::ACTIVITY_RAIL_WIDTH, "after the lights");
         assert!(toggle.x1 <= rect(&harness, "item title").x0);
+        // In full screen the lights live in macOS's sliding title bar, so the
+        // collapsed-drawer toggle shifts back to the header's normal padding.
+        app.full_screen.set(true);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(
+            rect(&harness, "drawer toggle").x0,
+            theme::REVIEW_HEADER_PADDING,
+            "full screen collapses the header lights lane"
+        );
+        app.full_screen.set(false);
+        harness.rebuild();
+        harness.paint();
+        let toggle = rect(&harness, "drawer toggle");
+        assert_eq!(
+            toggle.x0,
+            theme::ACTIVITY_RAIL_WIDTH,
+            "restored after full screen"
+        );
         // Beside the lights is the bar's own surface too.
         let hit = harness
             .element_id_at(theme::ACTIVITY_RAIL_WIDTH / 2.0, bar.center().y)
