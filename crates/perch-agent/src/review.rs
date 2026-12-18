@@ -2730,7 +2730,11 @@ fn is_explicit_clean_phrase(paragraph: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         phrase.as_str(),
-        "no findings" | "no issues found" | "no actionable findings" | "no findings to report"
+        "no findings"
+            | "no important findings"
+            | "no issues found"
+            | "no actionable findings"
+            | "no findings to report"
     )
 }
 
@@ -3970,6 +3974,11 @@ mod tests {
         );
         assert!(clean.explicit_clean);
         assert!(!clean.incomplete);
+
+        let no_important =
+            extract_review(Backend::ClaudeCode, "No important findings.", &manifest());
+        assert!(no_important.explicit_clean);
+        assert!(!no_important.incomplete);
 
         let vague = extract_review(
             Backend::ClaudeCode,
