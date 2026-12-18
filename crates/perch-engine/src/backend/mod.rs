@@ -24731,13 +24731,13 @@ fn steer_run(ctx: &Ctx, run_id: &str, text: String) {
     );
     match stored {
         Ok(run) => {
+            let _ = ctx
+                .events
+                .send(Event::AgentRunUpdated { run: Box::new(run) });
             let _ = ctx.events.send(Event::AgentSteer {
                 run_id: run_id.to_string(),
                 text: text.clone(),
             });
-            let _ = ctx
-                .events
-                .send(Event::AgentRunUpdated { run: Box::new(run) });
             ctx.runs.steer(run_id, &text);
         }
         Err(error) => match ctx.runs.load(run_id) {
@@ -43152,7 +43152,7 @@ read eof || true
         assert_eq!(row.pull_request().map(|pr| pr.number), Some(9));
     }
 
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(super) fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .args(args)
             .current_dir(dir)
@@ -49524,7 +49524,7 @@ esac
 
     /// Perch's clone of a/b, on `main` with a `.gitignore` naming `.env`,
     /// where the store keeps it.
-    fn owned_clone(ctx: &Ctx, dir: &Path) -> PathBuf {
+    pub(super) fn owned_clone(ctx: &Ctx, dir: &Path) -> PathBuf {
         let repo = RepoKey::github("a/b").unwrap();
         let source = dir.join("source");
         std::fs::create_dir_all(&source).unwrap();
@@ -49545,7 +49545,7 @@ esac
 
     /// A worktree Perch made in the clone on a new `branch` at `main`,
     /// given to `item`, opened `days` ago, and the item in the cache.
-    fn owned_worktree(
+    pub(super) fn owned_worktree(
         ctx: &Ctx,
         bare: &Path,
         branch: &str,
@@ -50039,7 +50039,7 @@ esac
         );
     }
 
-    fn branch_item(name: &str) -> Item {
+    pub(super) fn branch_item(name: &str) -> Item {
         let mut item = Item::new(&"a/b".parse().unwrap(), Timestamp::now());
         item.id = name.into();
         item

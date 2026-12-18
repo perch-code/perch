@@ -921,4 +921,120 @@ mod tests {
         assert!(!app.agent_monitor_resizing.get());
         assert!(!shown(&h, "agent monitor resize cursor sheet"));
     }
+
+    #[test]
+    fn review_monitor_streams_live_steps_status_changes_and_refreshes_stale_reopens() {
+        let (mut h, app, review, mut commands) = window();
+        let mut live = reviewer("rev-live", "attempt-1", RunStatus::Running, 1);
+        live.last_event_sequence = 3;
+        add(app, &[live.clone()]);
+        settle(&mut h);
+
+        // Open the monitor before AgentRunDetail returns; a live step arriving
+        // while the detail fetch is in flight must survive when the detail lands.
+        click(&mut h, "agent strip");
+        assert!(sent(&mut commands)
+            .iter()
+            .any(|c| matches!(c, Command::LoadAgentRunDetail { run_id } if run_id == "rev-live")));
+
+        live.last_event_sequence = 4;
+        live.latest_activity = Some("Read src/lib.rs".into());
+        app.apply_with_review(
+            crate::backend::Event::AgentRunUpdated {
+                run: Box::new(live.clone()),
+            },
+            review,
+        );
+        app.apply_with_review(
+            crate::backend::Event::AgentStep {
+                run_id: "rev-live".into(),
+                thread_id: String::new(),
+                event: perch_agent::RunEvent::ToolCall {
+                    id: "call-1".into(),
+                    name: "Read".into(),
+                    summary: "Read src/lib.rs".into(),
+                    parent_id: None,
+                },
+            },
+            review,
+        );
+        settle(&mut h);
+
+        let state_event = |sequence: u64, status: RunStatus| perch_core::RunEventRecord {
+            run_id: "rev-live".into(),
+            sequence,
+            event_id: format!("state-{sequence}"),
+            occurred_at: jiff::Timestamp::UNIX_EPOCH,
+            event: perch_core::RunEvent::State { status },
+            truncated: false,
+        };
+        app.apply_with_review(
+            crate::backend::Event::AgentRunDetail {
+                run: Box::new(live.clone()),
+                events: vec![
+                    state_event(1, RunStatus::Queued),
+                    state_event(2, RunStatus::Starting),
+                    state_event(3, RunStatus::Running),
+                ],
+                has_more: false,
+            },
+            review,
+        );
+        settle(&mut h);
+        assert!(named(h.root_id(), "Read src/lib.rs").is_some());
+
+        // Subsequent live review steps appear in both Activity and Full log.
+        click(&mut h, "agent tab Full log");
+        assert!(named(h.root_id(), "Read src/lib.rs").is_some());
+
+        live.last_event_sequence = 5;
+        live.latest_activity = Some("Ran git diff main...HEAD".into());
+        app.apply_with_review(
+            crate::backend::Event::AgentRunUpdated {
+                run: Box::new(live.clone()),
+            },
+            review,
+        );
+        app.apply_with_review(
+            crate::backend::Event::AgentStep {
+                run_id: "rev-live".into(),
+                thread_id: String::new(),
+                event: perch_agent::RunEvent::ToolCall {
+                    id: "call-2".into(),
+                    name: "Bash".into(),
+                    summary: "Ran git diff main...HEAD".into(),
+                    parent_id: None,
+                },
+            },
+            review,
+        );
+        settle(&mut h);
+        assert!(named(h.root_id(), "Ran git diff main...HEAD").is_some());
+
+        // A terminal transition appends live into the open log.
+        live.status = RunStatus::Completed;
+        live.last_event_sequence = 6;
+        app.apply_with_review(
+            crate::backend::Event::AgentRunUpdated {
+                run: Box::new(live.clone()),
+            },
+            review,
+        );
+        settle(&mut h);
+        assert!(named(h.root_id(), "Completed").is_some());
+
+        // Reopening a run whose cached events lag behind last_event_sequence
+        // re-requests LoadAgentRunDetail so stale transcripts catch up.
+        click(&mut h, "agent strip");
+        let mut stale = reviewer("rev-stale", "attempt-2", RunStatus::Running, 2);
+        stale.last_event_sequence = 5;
+        add(app, &[stale.clone()]);
+        app.set_agent_run_detail(&stale, vec![state_event(1, RunStatus::Queued)], false);
+        settle(&mut h);
+        let _ = sent(&mut commands);
+        click(&mut h, "agent strip");
+        assert!(sent(&mut commands)
+            .iter()
+            .any(|c| matches!(c, Command::LoadAgentRunDetail { run_id } if run_id == "rev-stale")));
+    }
 }

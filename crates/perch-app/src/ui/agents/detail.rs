@@ -122,22 +122,17 @@ fn detail_body(
     let result_initial = initial.clone();
     let usage_id = id.clone();
     let usage_initial = initial.clone();
+    let request_empty = initial.request.trim().is_empty();
     let content = Stack::vertical((
-        request_section(initial.request.clone())
-            .style(move |s| s.apply_if(!query.with(String::is_empty), |s| s.hide())),
+        request_section(initial.request.clone()).style(move |s| {
+            s.apply_if(request_empty || !query.with(String::is_empty), |s| s.hide())
+        }),
         activity_section(state, backend, activity_id, activity_initial, query),
-        result_section(state, result_id, result_initial)
-            .style(move |s| s.apply_if(!query.with(String::is_empty), |s| s.hide())),
-        usage_section(state, usage_id, usage_initial)
-            .style(move |s| s.apply_if(!query.with(String::is_empty), |s| s.hide())),
+        result_section(state, result_id, result_initial, query),
+        usage_section(state, usage_id, usage_initial, query),
     ))
-    .style(|s| {
-        s.flex_col()
-            .width_full()
-            .gap(22.0)
-            .padding(16.0)
-            .padding_bottom(28.0)
-    });
+    .debug_name("agent-log-content")
+    .style(|s| s.flex_col().width_full().gap(22.0).padding(16.0));
     let content_id = content.view_id();
     let follow = RwSignal::new(true);
     let revision_id = id.clone();
@@ -169,9 +164,12 @@ fn detail_body(
                 }
             },
         )
+        .debug_name("agent-log-scroll")
         .style(move |s| {
             s.size_full()
                 .min_height(0.0)
+                .border_top(1.0)
+                .border_color(theme::border_muted())
                 .background(theme::canvas_subtle())
         });
     let jump = dyn_container(
@@ -256,6 +254,8 @@ fn activity_section(
                 .collect::<Vec<_>>()
         })
     });
+    let has_more_id = id.clone();
+    let has_more = Memo::new(move |_| state.agent_run_events_page_state(&has_more_id).has_more);
     let page_state_id = id.clone();
     let page_action_id = id.clone();
     let empty_id = id;
@@ -295,7 +295,8 @@ fn activity_section(
                 )
                 .into_any()
             },
-        ),
+        )
+        .style(move |s| s.apply_if(!has_more.get(), |s| s.hide())),
         dyn_stack(
             move || filtered.get(),
             |row| (row.sequence, row.text.clone(), row.ok),
@@ -334,7 +335,11 @@ fn activity_section(
                 .style(|s| s.items_start().width_full().gap(9.0).padding_vert(2.0))
             },
         )
-        .style(|s| s.flex_col().width_full()),
+        .style(move |s| {
+            s.flex_col()
+                .width_full()
+                .apply_if(filtered.with(Vec::is_empty), |s| s.hide())
+        }),
         dyn_container(
             move || {
                 let empty = filtered.with(Vec::is_empty);
@@ -358,7 +363,8 @@ fn activity_section(
                     Empty::new().into_any()
                 }
             },
-        ),
+        )
+        .style(move |s| s.apply_if(!filtered.with(Vec::is_empty), |s| s.hide())),
     ))
     .style(|s| s.flex_col().width_full().gap(9.0))
 }
@@ -719,6 +725,7 @@ fn result_section(
     state: AppState,
     id: Arc<String>,
     initial: Arc<AgentRunSummary>,
+    query: RwSignal<String>,
 ) -> impl IntoView {
     let events_id = id.clone();
     let page_state_id = id.clone();
@@ -735,9 +742,19 @@ fn result_section(
     dyn_container(
         move || snapshot.get(),
         move |(result, incomplete, repository, error, status)| {
+            if error.is_none() && result.trim().is_empty() && incomplete.is_none() {
+                return Empty::new().into_any();
+            }
             result_content(state, result, incomplete, repository, error, status).into_any()
         },
     )
+    .style(move |s| {
+        let hidden = !query.with(String::is_empty)
+            || snapshot.with(|(result, incomplete, _, error, _)| {
+                error.is_none() && result.trim().is_empty() && incomplete.is_none()
+            });
+        s.width_full().apply_if(hidden, |s| s.hide())
+    })
 }
 
 /// The stored response as it is read. A review keeps the findings it filed
@@ -805,7 +822,6 @@ fn result_content(
 ) -> impl IntoView {
     let outcome_color = status_color(status);
     let result_is_empty = result.trim().is_empty();
-    let hidden = error.is_none() && result_is_empty && incomplete.is_none();
     let content = match (
         error.filter(|_| status != AgentRunStatus::Completed),
         result_is_empty,
@@ -881,21 +897,33 @@ fn result_content(
         }),
         content,
     ))
+    .style(|s| s.flex_col().width_full().gap(9.0))
+}
+
+fn usage_section(
+    state: AppState,
+    id: Arc<String>,
+    initial: Arc<AgentRunSummary>,
+    query: RwSignal<String>,
+) -> impl IntoView {
+    let usage = Memo::new(move |_| usage_label(&current_run(state, &id, &initial)));
+    dyn_container(
+        move || usage.get(),
+        |usage| {
+            if usage.is_empty() {
+                Empty::new().into_any()
+            } else {
+                usage_content(usage).into_any()
+            }
+        },
+    )
     .style(move |s| {
-        s.flex_col()
-            .width_full()
-            .gap(9.0)
-            .apply_if(hidden, |s| s.hide())
+        let hidden = !query.with(String::is_empty) || usage.with(String::is_empty);
+        s.width_full().apply_if(hidden, |s| s.hide())
     })
 }
 
-fn usage_section(state: AppState, id: Arc<String>, initial: Arc<AgentRunSummary>) -> impl IntoView {
-    let usage = Memo::new(move |_| usage_label(&current_run(state, &id, &initial)));
-    dyn_container(move || usage.get(), |usage| usage_content(usage).into_any())
-}
-
 fn usage_content(usage: String) -> impl IntoView {
-    let hidden = usage.is_empty();
     Stack::vertical((
         heading("USAGE"),
         Label::new(usage).style(|s| {
@@ -905,9 +933,8 @@ fn usage_content(usage: String) -> impl IntoView {
                 .width_full()
         }),
     ))
-    .style(move |s| {
+    .style(|s| {
         s.flex_col()
-            .apply_if(hidden, |s| s.hide())
             .width_full()
             .gap(7.0)
             .padding_top(14.0)
@@ -1416,6 +1443,91 @@ mod tests {
         assert!(
             h.is_focused(group_btn),
             "streaming into an open group rebuilt the group button and lost focus"
+        );
+    }
+
+    #[test]
+    fn full_log_omits_phantom_gaps_for_empty_sections_and_keeps_short_request_unclipped() {
+        use crate::ui::agents::test_support::{named, settle};
+
+        let root = floem::headless::TestRoot::new();
+        let app = AppState::new();
+        let record = perch_core::RunRecord {
+            id: "run-review".into(),
+            purpose: perch_core::RunPurpose::WorktreeReview,
+            backend: "claude-code".into(),
+            model: "claude-opus-5".into(),
+            effort: "high".into(),
+            original_request: "Review feat against main".into(),
+            status: perch_core::RunStatus::Running,
+            last_event_sequence: 3,
+            queued_at: jiff::Timestamp::UNIX_EPOCH,
+            ..perch_core::RunRecord::default()
+        };
+        app.merge_agent_runs([perch_core::RunSummary::from(&record)]);
+        app.set_agent_run_detail(
+            &record,
+            vec![
+                event(
+                    1,
+                    RunEvent::State {
+                        status: perch_core::RunStatus::Queued,
+                    },
+                ),
+                event(
+                    2,
+                    RunEvent::State {
+                        status: perch_core::RunStatus::Starting,
+                    },
+                ),
+                event(
+                    3,
+                    RunEvent::State {
+                        status: perch_core::RunStatus::Running,
+                    },
+                ),
+            ],
+            false,
+        );
+        let run = app.agent_run("run-review").unwrap();
+        // Default expanded drawer body height (~250px -> ~216px scroller viewport).
+        let mut h = floem::headless::HeadlessHarness::new_with_size(
+            root,
+            inline(app, Rc::new(Backend::detached()), run, || {}),
+            900.0,
+            250.0,
+        );
+        settle(&mut h);
+
+        let scroll = named(h.root_id(), "agent-log-scroll").unwrap();
+        let content = named(h.root_id(), "agent-log-content").unwrap();
+        let request_heading = text_holding(h.root_id(), "REQUEST").unwrap();
+        let request_text = text_holding(h.root_id(), "Review feat against main").unwrap();
+        let activity_heading = text_holding(h.root_id(), "ACTIVITY").unwrap();
+        let queued = text_holding(h.root_id(), "queued").unwrap();
+        let running = text_holding(h.root_id(), "running").unwrap();
+
+        let scroll_rect = scroll.get_visual_rect_no_clip();
+        let content_rect = content.get_visual_rect_no_clip();
+        let req_head_rect = request_heading.get_visual_rect_no_clip();
+        let req_text_rect = request_text.get_visual_rect_no_clip();
+        let act_head_rect = activity_heading.get_visual_rect_no_clip();
+        let queued_rect = queued.get_visual_rect_no_clip();
+        let running_rect = running.get_visual_rect_no_clip();
+
+        assert!(
+            req_head_rect.y0 >= scroll_rect.y0 && req_text_rect.y0 >= scroll_rect.y0,
+            "short request should fit unclipped inside the viewport: req_head={req_head_rect:?}, req_text={req_text_rect:?}, scroll={scroll_rect:?}"
+        );
+        assert!(
+            queued_rect.y0 - act_head_rect.y1 < 14.0,
+            "ACTIVITY heading should have a single gap before the first row, got {}",
+            queued_rect.y0 - act_head_rect.y1
+        );
+        assert!(
+            content_rect.y1 - running_rect.y1 <= 22.0,
+            "hidden empty/result/usage sections must not add phantom bottom gaps: tail={}",
+            content_rect.y1 - running_rect.y1
         );
     }
 }

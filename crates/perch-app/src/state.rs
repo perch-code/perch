@@ -16,7 +16,7 @@ use perch_core::{AgentConfig, DeclaredRepo, Item, ItemSubject, Thread};
 
 use crate::backend::{Event, Status};
 use crate::items::{InboxView, SidebarTab};
-use crate::ui::agents::model::AgentRunSummary;
+use crate::ui::agents::model::{AgentRunStatus, AgentRunSummary};
 
 /// Signals shared by the window and its review. Repository overrides, owners
 /// and defaults are resolved by the engine and carried in `routes`.
@@ -1310,7 +1310,8 @@ impl AppState {
     }
 
     /// Apply one authoritative record after an event was persisted.
-    pub fn update_agent_run(&self, run: &perch_core::RunRecord) {
+    /// Returns `true` when the record replaced or inserted a run entry.
+    pub fn update_agent_run(&self, run: &perch_core::RunRecord) -> bool {
         let summary = AgentRunSummary::from_record(run);
         // Where it goes and whether it just finished, or nothing for an
         // older snapshot or the same one again.
@@ -1325,7 +1326,7 @@ impl AppState {
             })
         });
         let Some((index, completed_now)) = found else {
-            return;
+            return false;
         };
         let completed_id = completed_now.then(|| summary.id.clone());
         self.agent_runs.update(|current| {
@@ -1338,6 +1339,7 @@ impl AppState {
         if let Some(id) = completed_id {
             self.show_agent_completion(id);
         }
+        true
     }
 
     /// A new release ready says so once, and the footer keeps the restart
@@ -1796,11 +1798,11 @@ impl AppState {
     ) {
         self.update_agent_run(run);
         self.agent_run_events.update(|all| {
+            let max_loaded = events.iter().map(|event| event.sequence).max();
             if let Some(live) = all.get(&run.id) {
-                let loaded: HashSet<_> = events.iter().map(|event| event.sequence).collect();
                 events.extend(
                     live.iter()
-                        .filter(|event| !loaded.contains(&event.sequence))
+                        .filter(|event| max_loaded.is_none_or(|max| event.sequence > max))
                         .cloned(),
                 );
             }
@@ -2063,18 +2065,81 @@ impl AppState {
         self.append_open_agent_record(run_id, event);
     }
 
-    /// Add `event` to the open detail of run `run_id`, if it is open, at
-    /// the sequence its summary has reached.
-    fn append_open_agent_record(&self, run_id: &str, event: perch_core::RunEvent) {
-        if !self
-            .agent_run_events
-            .with_untracked(|events| events.contains_key(run_id))
-        {
+    /// Record a live state or terminal transition in an open detail view,
+    /// without overwriting any process event already recorded at that sequence.
+    fn append_open_agent_status_change(
+        &self,
+        run: &perch_core::RunRecord,
+        previous_status: Option<AgentRunStatus>,
+    ) {
+        let new_status = AgentRunStatus::parse(run.status.name());
+        if !previous_status.is_some_and(|prev| prev != new_status) || run.last_event_sequence == 0 {
             return;
         }
-        let Some(sequence) = self.agent_run(run_id).map(|run| run.last_event_sequence) else {
+        let already_recorded = self.agent_run_events.with_untracked(|all| {
+            all.get(&run.id).is_some_and(|events| {
+                let pos = events.partition_point(|e| e.sequence < run.last_event_sequence);
+                events
+                    .get(pos)
+                    .is_some_and(|e| e.sequence == run.last_event_sequence)
+            })
+        });
+        if already_recorded {
+            return;
+        }
+        let event = match run.status {
+            perch_core::RunStatus::Completed => perch_core::RunEvent::Completed {
+                session_id: run.session_id.clone(),
+                result: String::new(),
+                cost_usd: run.cost_usd,
+                duration_ms: run.duration_ms,
+                usage: run.usage.clone(),
+            },
+            status if status.is_terminal() => perch_core::RunEvent::Terminated {
+                status,
+                reason: run
+                    .terminal_reason
+                    .unwrap_or(perch_core::TerminalReason::Other),
+                message: run.error.clone().unwrap_or_default(),
+            },
+            status => perch_core::RunEvent::State { status },
+        };
+        self.append_open_agent_record(&run.id, event);
+    }
+
+    /// Add `event` to the open detail of run `run_id`, if it is open or
+    /// currently loading, at the sequence its summary has reached.
+    fn append_open_agent_record(&self, run_id: &str, event: perch_core::RunEvent) {
+        let tracked = self
+            .agent_run_events
+            .with_untracked(|events| events.contains_key(run_id))
+            || self
+                .agent_run_events_pages
+                .with_untracked(|pages| pages.get(run_id).is_some_and(|page| page.loading));
+        if !tracked {
+            return;
+        }
+        let Some(sequence) = self.agent_runs.with_untracked(|runs| {
+            runs.iter()
+                .find(|run| run.id == run_id)
+                .map(|run| run.last_event_sequence)
+        }) else {
             return;
         };
+        if sequence == 0 {
+            return;
+        }
+        let already_same = self.agent_run_events.with_untracked(|all| {
+            all.get(run_id).is_some_and(|events| {
+                let pos = events.partition_point(|e| e.sequence < sequence);
+                events
+                    .get(pos)
+                    .is_some_and(|e| e.sequence == sequence && e.event == event)
+            })
+        });
+        if already_same {
+            return;
+        }
         let record = perch_core::RunEventRecord {
             run_id: run_id.to_string(),
             sequence,
@@ -2084,9 +2149,9 @@ impl AppState {
             truncated: false,
         };
         self.agent_run_events.update(|all| {
-            let Some(entry) = all.get_mut(run_id) else {
-                return;
-            };
+            let entry = all
+                .entry(run_id.to_string())
+                .or_insert_with(|| Arc::new(Vec::new()));
             let events = Arc::make_mut(entry);
             match events.last() {
                 Some(last) if last.sequence < sequence => {
@@ -2759,9 +2824,16 @@ impl AppState {
                 has_more,
             } => self.merge_item_runs(item_id, runs, has_more),
             Event::AgentRunUpdated { run } => {
+                let previous_status = self.agent_runs.with_untracked(|runs| {
+                    runs.iter()
+                        .find(|existing| existing.id == run.id)
+                        .map(|existing| existing.status)
+                });
                 review.apply_queue_activity(&run);
                 review.apply_stopping(&run);
-                self.update_agent_run(&run);
+                if self.update_agent_run(&run) {
+                    self.append_open_agent_status_change(&run, previous_status);
+                }
             }
             Event::AgentRunDetail {
                 run,
@@ -11313,6 +11385,59 @@ mod tests {
         });
 
         app.unpin_agent_run_events("r3");
+    }
+
+    #[test]
+    fn stale_agent_run_update_does_not_overwrite_open_transcript_events() {
+        let app = AppState::new();
+        let review = ReviewState::new();
+        app.review.set(Some(review));
+
+        let completed = perch_core::RunRecord {
+            id: "r-done".into(),
+            status: perch_core::RunStatus::Completed,
+            last_event_sequence: 5,
+            ..Default::default()
+        };
+        app.set_agent_run_detail(
+            &completed,
+            vec![perch_core::comments::RunEventRecord {
+                run_id: "r-done".into(),
+                sequence: 5,
+                event_id: "terminal".into(),
+                occurred_at: Timestamp::UNIX_EPOCH,
+                event: perch_core::RunEvent::Completed {
+                    session_id: None,
+                    result: String::new(),
+                    cost_usd: None,
+                    duration_ms: None,
+                    usage: None,
+                },
+                truncated: false,
+            }],
+            false,
+        );
+
+        let stale = perch_core::RunRecord {
+            id: "r-done".into(),
+            status: perch_core::RunStatus::Running,
+            last_event_sequence: 3,
+            ..Default::default()
+        };
+        app.apply_with_review(
+            Event::AgentRunUpdated {
+                run: Box::new(stale),
+            },
+            review,
+        );
+        app.agent_run_events.with_untracked(|all| {
+            let events = all.get("r-done").unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(matches!(
+                events[0].event,
+                perch_core::RunEvent::Completed { .. }
+            ));
+        });
     }
 
     #[test]

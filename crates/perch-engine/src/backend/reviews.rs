@@ -1801,12 +1801,17 @@ async fn execute_attempt(
         if let Some(stored) = stored {
             match append_stored_event(ctx, &run.id, &format!("review-{event_index}"), stored) {
                 Ok(updated) => {
-                    if let perch_agent::RunEvent::Text(text) = event {
-                        raw.push(text);
+                    if let perch_agent::RunEvent::Text(text) = &event {
+                        raw.push(text.clone());
                     }
                     run = updated;
                     let _ = ctx.events.send(Event::AgentRunUpdated {
                         run: Box::new(run.clone()),
+                    });
+                    let _ = ctx.events.send(Event::AgentStep {
+                        run_id: run.id.clone(),
+                        thread_id: String::new(),
+                        event,
                     });
                 }
                 Err(error) => {
@@ -2744,12 +2749,17 @@ async fn run_verification(
                         cached_input_tokens: *cached_input_tokens,
                     });
                 }
-                if let perch_agent::RunEvent::Text(chunk) = event {
-                    text.push(chunk);
+                if let perch_agent::RunEvent::Text(chunk) = &event {
+                    text.push(chunk.clone());
                 }
                 run = updated;
                 let _ = ctx.events.send(Event::AgentRunUpdated {
                     run: Box::new(run.clone()),
+                });
+                let _ = ctx.events.send(Event::AgentStep {
+                    run_id: run.id.clone(),
+                    thread_id: String::new(),
+                    event,
                 });
             }
             Err(error) => {
@@ -6036,5 +6046,128 @@ mod tests {
         assert_eq!(f2.other_reviews[1].kind, AlternateReviewKind::NotVerified);
         assert_eq!(f2.other_reviews[1].review_number, Some(2));
         assert!(!f2.other_reviews[1].can_unlink);
+    }
+
+    #[tokio::test]
+    async fn reviewer_attempt_streams_live_agent_steps_for_tool_calls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, rx) = super::super::tests::ctx(dir.path(), &super::super::tests::nowhere(), &[]);
+        let bare = super::super::tests::owned_clone(&ctx, dir.path());
+        let (item, worktree) = super::super::tests::owned_worktree(
+            &ctx,
+            &bare,
+            "chris/live-review",
+            super::super::tests::branch_item("live-review"),
+            15,
+        );
+        std::fs::write(
+            worktree.join("change.rs"),
+            "pub fn answer() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        super::super::tests::git(&worktree, &["add", "."]);
+        super::super::tests::git(
+            &worktree,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "add change",
+            ],
+        );
+
+        let fake_claude = dir.path().join("fake-claude");
+        std::fs::write(
+            &fake_claude,
+            concat!(
+                "#!/bin/sh\n",
+                "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-rev\",\"model\":\"claude-opus-5\"}'\n",
+                "echo '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"file_path\":\"change.rs\"}}]},\"session_id\":\"s-rev\"}'\n",
+                "echo '{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"pub fn answer() -> u32 { 42 }\",\"is_error\":false}]},\"session_id\":\"s-rev\"}'\n",
+                "echo '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Bash\",\"input\":{\"command\":\"git diff main...HEAD\"}}]},\"session_id\":\"s-rev\"}'\n",
+                "echo '{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"\",\"is_error\":false}]},\"session_id\":\"s-rev\"}'\n",
+                "echo '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"No findings.\"}]},\"session_id\":\"s-rev\"}'\n",
+                "echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"No findings.\",\"session_id\":\"s-rev\"}'\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = (*ctx.config()).clone();
+        config.agent.binary = fake_claude.to_string_lossy().into_owned();
+        config.agent.models = vec!["claude-opus-5".into()];
+        config.agent.sandbox = false;
+        ctx.replace_config(config);
+        ctx.set_review_capabilities(vec![perch_agent::ReviewCapability {
+            backend: AgentBackend::ClaudeCode,
+            version: Some(perch_agent::CliVersion::new(2, 1, 223)),
+            available: true,
+            efforts: perch_agent::ReviewEffort::ALL.to_vec(),
+            reason: None,
+            adapter_version: perch_agent::REVIEW_ADAPTER_VERSION,
+        }]);
+
+        start(
+            &ctx,
+            ReviewLaunchRequest {
+                item_id: item.id.clone(),
+                base_ref: "main".into(),
+                reviewers: vec![ReviewLaunchChoice {
+                    backend: AgentBackend::ClaudeCode,
+                    model: "claude-opus-5".into(),
+                    effort: Some(perch_agent::ReviewEffort::High),
+                }],
+                instructions: None,
+                include_uncommitted: false,
+            },
+        )
+        .await;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut saw_tool_calls = Vec::new();
+        let mut completed = false;
+        let mut failures = Vec::new();
+        while std::time::Instant::now() < deadline && !completed {
+            match rx.try_recv() {
+                Ok(Event::AgentStep { event, .. }) => {
+                    if let perch_agent::RunEvent::ToolCall { summary, .. } = event {
+                        saw_tool_calls.push(summary);
+                    }
+                }
+                Ok(Event::ReviewGroupUpdated { summary, .. })
+                    if summary.group.status == ReviewGroupStatus::Completed =>
+                {
+                    completed = true;
+                }
+                Ok(Event::ReviewLaunchFailed { message, .. }) => {
+                    failures.push(message);
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(
+            completed,
+            "review group should finish (launch failures={failures:?}, tool_calls={saw_tool_calls:?})"
+        );
+        assert!(
+            saw_tool_calls.iter().any(|s| s == "Read change.rs"),
+            "expected live Read tool call in AgentStep stream, got {saw_tool_calls:?}"
+        );
+        assert!(
+            saw_tool_calls
+                .iter()
+                .any(|s| s == "Ran git diff main...HEAD"),
+            "expected live Bash tool call in AgentStep stream, got {saw_tool_calls:?}"
+        );
     }
 }

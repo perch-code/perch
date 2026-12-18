@@ -150,9 +150,21 @@ pub(crate) fn show_output(app: AppState, review: ReviewState, backend: &Backend,
 
 fn expand(app: AppState, review: ReviewState, backend: &Backend, run_id: &str, full: bool) {
     app.touch_agent_run_events(run_id);
-    if app
+    let latest_seq = app
+        .agent_runs
+        .with_untracked(|runs| {
+            runs.iter()
+                .find(|run| run.id == run_id)
+                .map(|run| run.last_event_sequence)
+        })
+        .unwrap_or(0);
+    let needs_load = app
         .agent_run_events
-        .with_untracked(|all| !all.contains_key(run_id))
+        .with_untracked(|all| match all.get(run_id) {
+            None => true,
+            Some(events) => latest_seq > events.last().map_or(0, |event| event.sequence),
+        });
+    if needs_load
         && !app
             .agent_run_events_pages
             .with_untracked(|pages| pages.get(run_id).is_some_and(|page| page.loading))
