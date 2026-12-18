@@ -2440,6 +2440,9 @@ impl AppState {
                 // The item's pane comes back unless it is the one open
                 // already, whose pane is still on screen.
                 let fresh = !review.is_item(&item.id);
+                if fresh {
+                    self.reset_drawer_to_files();
+                }
                 review.prepare_ready_for(&item.id);
                 // Whatever began this open, an offer about another item
                 // goes with it.
@@ -2517,6 +2520,9 @@ impl AppState {
                     return;
                 }
                 let fresh = !review.is_item(&item.id);
+                if fresh {
+                    self.reset_drawer_to_files();
+                }
                 review.prepare_ready_for(&item.id);
                 self.drop_trust_offers(Some(item.id.as_str()));
                 self.open_expectation
@@ -2577,6 +2583,9 @@ impl AppState {
                     return;
                 }
                 let fresh = !review.is_item(&item.id);
+                if fresh {
+                    self.reset_drawer_to_files();
+                }
                 review.prepare_ready_for(&item.id);
                 self.drop_trust_offers(Some(item.id.as_str()));
                 self.open_expectation
@@ -4678,11 +4687,23 @@ impl AppState {
     // The review view
     // -----------------------------------------------------------------
 
+    /// Return the Code drawer from Find in Files to Files when switching
+    /// items so another item never opens into an empty search box.
+    fn reset_drawer_to_files(&self) {
+        if self.drawer_view.get_untracked() != crate::ui::drawer::DrawerView::Files {
+            if let Some(review) = self.review.get_untracked() {
+                review.search.release_keyboard();
+            }
+            self.drawer_view.set(crate::ui::drawer::DrawerView::Files);
+        }
+    }
+
     /// Put the progress card up with `message` until the backend says what
     /// it opened.
     pub fn begin_review(&self, review: crate::review::model::ReviewState, message: &str) {
         self.pending_restore.set(None);
         self.drop_trust_offers(None);
+        self.reset_drawer_to_files();
         // Begun under new work, so Back from what opens comes to it.
         review.begin(message);
         self.new_work.open.set(false);
@@ -4699,6 +4720,7 @@ impl AppState {
     ) {
         self.expect_item_navigation(item_id, navigation_id);
         self.open_item.set(Some(item_id.to_string()));
+        self.reset_drawer_to_files();
         // Begun under new work, so Back from the item comes to it.
         review.begin_item(item_id, message);
         self.new_work.open.set(false);
@@ -4714,6 +4736,7 @@ impl AppState {
         self.agent_archived_owner.set(None);
         self.open_expectation.set(OpenExpectation::Any);
         self.open_item.set(None);
+        self.reset_drawer_to_files();
         // Begun under new work, so Back from what opens comes to it.
         if let Some(review) = self.review.get_untracked() {
             review.begin(message);
@@ -4811,6 +4834,7 @@ impl AppState {
         self.agent_archived_owner.set(None);
         self.open_expectation.set(OpenExpectation::Closed);
         self.open_item.set(None);
+        self.reset_drawer_to_files();
         review.close();
     }
 
@@ -11342,5 +11366,39 @@ mod tests {
             assert!(all.contains_key("flood-11"));
             assert!(!all.contains_key("flood-0"));
         });
+    }
+
+    #[test]
+    fn drawer_view_resets_to_files_on_item_switch_and_survives_same_item_reconnect() {
+        use crate::ui::drawer::DrawerView;
+
+        let app = AppState::new();
+        let review = ReviewState::new();
+        app.review.set(Some(review));
+        app.begin_item_review(review, "Opening", "wt-a", 1);
+        app.apply_with_review(review_ready("wt-a", 1), review);
+        app.drawer_view.set(DrawerView::Search);
+        app.drawer_open.set(true);
+
+        // Reconnecting to the same open item keeps active Find in Files.
+        app.expect_item_navigation("wt-a", 2);
+        app.apply_with_review(review_ready("wt-a", 2), review);
+        assert_eq!(
+            app.drawer_view.get(),
+            DrawerView::Search,
+            "reconnecting to the same item keeps Find in Files"
+        );
+
+        // Switching to another item returns the drawer view to Files.
+        app.begin_item_review(review, "Opening", "wt-b", 3);
+        assert_eq!(app.drawer_view.get(), DrawerView::Files);
+        app.apply_with_review(review_ready("wt-b", 3), review);
+        assert_eq!(app.drawer_view.get(), DrawerView::Files);
+
+        // Even a direct cross-item Ready event resets Search back to Files.
+        app.drawer_view.set(DrawerView::Search);
+        app.expect_item_navigation("wt-c", 4);
+        app.apply_with_review(review_ready("wt-c", 4), review);
+        assert_eq!(app.drawer_view.get(), DrawerView::Files);
     }
 }

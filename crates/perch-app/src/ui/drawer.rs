@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use floem::event::DragConfig;
 use floem::prelude::*;
-use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate};
+use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate};
 use floem::style::{CursorStyle, Position, Style};
 use floem::taffy::Overflow;
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
@@ -105,7 +105,12 @@ pub fn show(state: AppState, backend: &Backend, view: DrawerView, opener: Option
     if state.drawer_open.get_untracked() && state.drawer_view.get_untracked() == view {
         return;
     }
-    floem::reactive::Effect::batch(|| {
+    if view != DrawerView::Search {
+        if let Some(review) = state.review.get_untracked() {
+            review.search.release_keyboard();
+        }
+    }
+    Effect::batch(|| {
         state.drawer_view.set(view);
         state.show_drawer(true);
     });
@@ -113,7 +118,7 @@ pub fn show(state: AppState, backend: &Backend, view: DrawerView, opener: Option
 }
 
 pub fn toggle_files(state: AppState, backend: &Backend, opener: Option<floem::ViewId>) {
-    if floem::reactive::Effect::untrack(|| state.drawer_shows(DrawerView::Files)) {
+    if Effect::untrack(|| state.drawer_shows(DrawerView::Files)) {
         close(state, backend, true);
     } else {
         show(state, backend, DrawerView::Files, opener);
@@ -127,8 +132,9 @@ pub fn find_in_files(
     backend: &Backend,
     opener: Option<floem::ViewId>,
 ) {
-    floem::reactive::Effect::batch(|| {
+    Effect::batch(|| {
         review.show_tab(crate::review::model::ItemTab::Code);
+        review.tree_wanted.set(false);
         show(state, backend, DrawerView::Search, opener);
     });
     // The text input must receive the new query before its Select All event.
@@ -174,6 +180,17 @@ pub(super) fn clip_slide(s: Style) -> Style {
 /// the tree keeps its width with the rest off the box's right, and the
 /// body follows the box's left edge.
 pub fn panel(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+    // An item's first visit to Code always opens the file tree beside it,
+    // open files or not, replacing Find in Files if it was left open. Only
+    // then, so a drawer the reader shuts on the item stays shut.
+    let tree_backend = backend.clone();
+    Effect::new(move |_| {
+        if state.drawer_available() && review.tree_wanted.get() {
+            review.tree_wanted.set(false);
+            show(state, &tree_backend, DrawerView::Files, None);
+        }
+    });
+
     let present = Memo::new(move |_| state.drawer_present());
     let placement = Memo::new(move |_| current_placement(state));
 

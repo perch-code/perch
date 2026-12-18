@@ -1336,7 +1336,7 @@ pub struct ReviewState {
     /// the first time only.
     pub code_seen: RwSignal<bool>,
     /// The tree asked for by the item's first visit to Code, taken by the
-    /// editor pane, which holds the backend handle to save it as open.
+    /// right drawer, which holds the backend handle to save it as open.
     pub tree_wanted: RwSignal<bool>,
     /// A run to bring into view once it and its item are here: a
     /// question's thread on Conversation, or a reviewer's review open in

@@ -724,6 +724,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     } else {
                         floem::reactive::Effect::batch(|| {
                             review.show_tab(crate::review::model::ItemTab::Code);
+                            review.tree_wanted.set(false);
                             drawer::show(state, key_backend, drawer::DrawerView::Files, opener);
                         });
                     }
@@ -2367,6 +2368,204 @@ pub(crate) mod tests {
             review.search.query.get(),
             "z",
             "typing must replace the entire seed"
+        );
+    }
+
+    #[test]
+    fn first_code_visit_replaces_search_with_files_even_while_checkout_is_pending() {
+        use crate::review::model::{ItemTab, Phase, Preparing};
+        use drawer::DrawerView;
+        use perch_core::{Item, ItemCheckout};
+        use std::sync::Arc;
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let review = ReviewState::new();
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
+        item.id = "pr-2345".into();
+        review.item.set(Some(Arc::new(item.clone())));
+        review.files_pending.set(Some(Preparing::Working {
+            message: "Checking out the files".into(),
+            percent: None,
+        }));
+        review.ready.set(true);
+        review.set_phase(Phase::Ready);
+        review.tab.set(ItemTab::Conversation);
+        review.composer_autofocus.set(false);
+        app.drawer_view.set(DrawerView::Search);
+        app.drawer_open.set(true);
+
+        let backend = Rc::new(Backend::detached());
+        let view = app_view(app, review, backend.clone());
+        let mut harness = HeadlessHarness::new_with_size(root, view, 1400.0, 900.0);
+        harness.rebuild();
+        harness.paint();
+
+        review.show_tab(ItemTab::Code);
+        harness.rebuild();
+        harness.paint();
+        assert!(
+            app.drawer_shows(DrawerView::Files),
+            "first visit to Code must show Files even while checkout is preparing"
+        );
+        assert!(!app.drawer_shows(DrawerView::Search));
+        assert!(named(harness.root_id(), "files-panel").is_some());
+
+        item.checkout = Some(ItemCheckout {
+            branch: "perch/pr-2345".into(),
+            base_ref: "main".into(),
+            head_sha: "abc123".into(),
+            path: std::path::PathBuf::from("/tmp/pr-2345"),
+            owned: true,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            divergence: None,
+            source: None,
+        });
+        review.item.set(Some(Arc::new(item)));
+        review.files_pending.set(None);
+        harness.rebuild();
+        harness.paint();
+        assert!(app.drawer_shows(DrawerView::Files));
+        assert!(named(harness.root_id(), "files-panel").is_some());
+
+        // Shutting the drawer on this item keeps it shut on later Code visits.
+        drawer::close(app, &backend, false);
+        review.show_tab(ItemTab::Conversation);
+        review.show_tab(ItemTab::Code);
+        harness.rebuild();
+        harness.paint();
+        assert!(!app.drawer_open.get());
+    }
+
+    #[test]
+    fn opening_a_new_pr_or_issue_after_find_in_files_defaults_to_files_on_code() {
+        use crate::backend::{Event, HomeCode};
+        use crate::review::model::ItemTab;
+        use drawer::DrawerView;
+        use perch_core::{Issue, Item, ItemCheckout, PullRequest};
+        use std::sync::Arc;
+
+        let (mut harness, app, review) = window_and_state_with_a_file_open();
+        let chord = OS_MOD | Modifiers::SHIFT;
+        press(&mut harness, Code::KeyF, "F", chord);
+        assert!(app.drawer_shows(DrawerView::Search));
+
+        let now = "2026-09-18T09:59:00Z".parse().unwrap();
+        let repo = "slatedb/slatedb".parse().unwrap();
+
+        // Open a brand-new PR for the first time and switch to Code.
+        let mut pr_item = Item::new(&repo, now);
+        pr_item.id = "pr-new".into();
+        pr_item.checkout = Some(ItemCheckout {
+            branch: "perch/pr-2345".into(),
+            base_ref: "main".into(),
+            head_sha: "abc123".into(),
+            path: std::path::PathBuf::from("/tmp/pr-new"),
+            owned: true,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            divergence: None,
+            source: None,
+        });
+        app.begin_item_review(review, "Opening PR", "pr-new", 2);
+        app.apply_with_review(
+            Event::ReviewReady {
+                navigation_id: 2,
+                scope_gen: 1,
+                item: Arc::new(pr_item),
+                pull_request: Some(Arc::new(
+                    serde_json::from_value::<PullRequest>(serde_json::json!({
+                        "repo": "github.com/slatedb/slatedb",
+                        "number": 2345,
+                        "title": "Encode writer_epoch",
+                        "html_url": "https://github.com/slatedb/slatedb/pull/2345",
+                        "author_login": "alice",
+                        "author_avatar_url": "",
+                        "head_sha": "abc123",
+                        "head_ref": "writer-epoch",
+                        "base_sha": "base",
+                        "base_ref": "main",
+                        "draft": true,
+                        "merged": false,
+                        "state": "open",
+                        "additions": 0,
+                        "deletions": 0,
+                        "changed_files": 0
+                    }))
+                    .unwrap(),
+                )),
+                scope: perch_git::Scope::Branch,
+                files: Arc::default(),
+                tree: Arc::default(),
+                stale_head: None,
+                offline: false,
+                shown_early: false,
+            },
+            review,
+        );
+        harness.rebuild();
+        press(&mut harness, Code::Digit2, "2", OS_MOD);
+        assert_eq!(review.tab.get(), ItemTab::Code);
+        assert!(
+            app.drawer_shows(DrawerView::Files),
+            "new PR must open on Files, not Find in Files"
+        );
+
+        // Use Find in Files on the PR, then open a brand-new issue and switch to Code.
+        press(&mut harness, Code::KeyF, "F", chord);
+        assert!(app.drawer_shows(DrawerView::Search));
+
+        let mut issue_item = Item::new(&repo, now);
+        issue_item.id = "issue-new".into();
+        app.begin_item_review(review, "Opening issue", "issue-new", 3);
+        app.apply_with_review(
+            Event::IssueReady {
+                navigation_id: 3,
+                scope_gen: 1,
+                item: Arc::new(issue_item),
+                issue: Arc::new(
+                    serde_json::from_value::<Issue>(serde_json::json!({
+                        "repo": "github.com/slatedb/slatedb",
+                        "number": 99,
+                        "state": "open",
+                        "title": "Investigate",
+                        "updated_at": "2026-09-18T09:59:00Z"
+                    }))
+                    .unwrap(),
+                ),
+                comments: Arc::default(),
+                events: Arc::default(),
+                offline: false,
+                fetched_at: None,
+            },
+            review,
+        );
+        app.apply_with_review(
+            Event::IssueHome {
+                navigation_id: 3,
+                item_id: "issue-new".into(),
+                home: Arc::new(HomeCode {
+                    path: std::path::PathBuf::from("/tmp/home"),
+                    branch: "main".into(),
+                    head_sha: "def456".into(),
+                    fetched_at: None,
+                }),
+                tree: Arc::default(),
+            },
+            review,
+        );
+        harness.rebuild();
+        press(&mut harness, Code::Digit2, "2", OS_MOD);
+        assert_eq!(review.tab.get(), ItemTab::Code);
+        assert!(
+            app.drawer_shows(DrawerView::Files),
+            "new issue must open on Files, not Find in Files"
         );
     }
 
