@@ -79,6 +79,9 @@ mermaid-svg = "0.7"
 # CJK character or an emoji takes two. Already in the tree through
 # codespan-reporting.
 unicode-width = "0.1"
+# Wadler-Lindig pretty-printer for wrapping long LSP hover signatures across
+# all languages to the tooltip's column width.
+pretty = "0.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle = "0.6"

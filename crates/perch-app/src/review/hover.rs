@@ -13,6 +13,8 @@
 //! it. The content is rust-analyzer's markdown, the signature in the code
 //! font and the doc comment under it, cut so the tip stays a glance.
 
+mod format;
+
 use floem::prelude::*;
 use floem::style::{
     BorderBottomLeftRadius, BorderBottomRightRadius, BorderTopLeftRadius, BorderTopRightRadius,
@@ -23,6 +25,7 @@ use crate::review::doc::Doc;
 use crate::review::markdown::{self, Block};
 use crate::review::model::Symbol;
 use crate::review::references::{self, identifier_at};
+use crate::review::wrap;
 use crate::theme;
 
 /// How long the pointer rests before the tooltip opens.
@@ -118,27 +121,28 @@ pub fn symbol_at(doc: &Doc, path: &str, offset: usize) -> Option<Symbol> {
 /// lands inside is closed first, so the ellipsis is not swallowed by it.
 /// Runs of blank lines are collapsed on the way.
 pub fn cut(markdown: &str, max_lines: usize) -> String {
-    let mut out: Vec<&str> = Vec::new();
+    use std::borrow::Cow;
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
     let mut lines = markdown.lines().peekable();
 
     // The leading fenced blocks, and the rule after them.
-    let mut in_fence = false;
+    let mut in_fence: Option<usize> = None;
     while let Some(line) = lines.peek() {
         let trimmed = line.trim();
-        if in_fence {
-            out.push(line);
+        if let Some(open) = in_fence {
+            out.push(Cow::Borrowed(line));
             lines.next();
-            if trimmed.starts_with("```") {
-                in_fence = false;
+            if is_closing_fence(trimmed, open) {
+                in_fence = None;
             }
             continue;
         }
-        if trimmed.starts_with("```") {
-            in_fence = true;
-            out.push(line);
+        if let Some(open) = fence_ticks(trimmed) {
+            in_fence = Some(open);
+            out.push(Cow::Borrowed(line));
             lines.next();
         } else if trimmed.is_empty() || trimmed == "---" {
-            out.push(line);
+            out.push(Cow::Borrowed(line));
             lines.next();
         } else {
             break;
@@ -152,7 +156,7 @@ pub fn cut(markdown: &str, max_lines: usize) -> String {
     let rest: Vec<&str> = lines.collect();
     let mut kept = 0usize;
     let mut blank_run = 0usize;
-    let mut in_fence = false;
+    let mut in_fence: Option<usize> = None;
     for (i, line) in rest.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -162,26 +166,34 @@ pub fn cut(markdown: &str, max_lines: usize) -> String {
             }
         } else {
             blank_run = 0;
-            if trimmed.starts_with("```") {
-                in_fence = !in_fence;
+            if let Some(open) = in_fence {
+                if is_closing_fence(trimmed, open) {
+                    in_fence = None;
+                }
+            } else if let Some(open) = fence_ticks(trimmed) {
+                in_fence = Some(open);
             }
         }
-        out.push(line);
+        out.push(Cow::Borrowed(line));
         kept += 1;
         if kept >= max_lines && rest[i + 1..].iter().any(|l| !l.trim().is_empty()) {
-            if in_fence {
+            if let Some(open) = in_fence {
                 // A fence with nothing in it yet is dropped rather than
                 // closed empty.
-                if out.last().is_some_and(|l| l.trim().starts_with("```")) {
+                if out
+                    .last()
+                    .and_then(|l| fence_ticks(l.trim()))
+                    .is_some_and(|t| t == open)
+                {
                     out.pop();
                 } else {
-                    out.push("```");
+                    out.push(Cow::Owned("`".repeat(open)));
                 }
             }
             while out.last().is_some_and(|l| l.trim().is_empty()) {
                 out.pop();
             }
-            out.push("\u{2026}");
+            out.push(Cow::Borrowed("\u{2026}"));
             break;
         }
     }
@@ -192,6 +204,15 @@ pub fn cut(markdown: &str, max_lines: usize) -> String {
     out.join("\n")
 }
 
+fn fence_ticks(trimmed: &str) -> Option<usize> {
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    (ticks >= 3).then_some(ticks)
+}
+
+fn is_closing_fence(trimmed: &str, open: usize) -> bool {
+    fence_ticks(trimmed).is_some_and(|t| t >= open && trimmed[t..].trim().is_empty())
+}
+
 /// The card inside the tooltip: the signature in the code font, and the
 /// doc comment under it. Nothing but the card carries chrome, so a tip
 /// with nothing to say draws nothing at all.
@@ -199,7 +220,7 @@ pub fn card(markdown: &str, fit: Fit) -> impl IntoView {
     let (signature, doc) = split(markdown::parse(&cut(markdown, DOC_LINES)));
     let alone = doc.is_empty();
     Stack::vertical((
-        signature_view(signature, alone),
+        signature_view(signature, alone, fit),
         if doc.is_empty() {
             Empty::new().into_any()
         } else {
@@ -261,32 +282,78 @@ fn split(blocks: Vec<Block>) -> (Vec<String>, Vec<Block>) {
     (signature, doc)
 }
 
-fn signature_view(blocks: Vec<String>, alone: bool) -> impl IntoView {
+/// How wide one column of the signature font is at the current code size
+/// and weight, measured once per size.
+fn signature_column_width() -> f64 {
+    thread_local! {
+        static WIDTH: std::cell::Cell<Option<(u32, f64)>> = const { std::cell::Cell::new(None) };
+    }
+    let size = theme::code_font_size();
+    let key = size.to_bits();
+    WIDTH.with(|cell| {
+        if let Some((cached, width)) = cell.get() {
+            if cached == key {
+                return width;
+            }
+        }
+        use floem::text::{Attrs, AttrsList, TextLayout};
+        let mut layout = TextLayout::new();
+        layout.set_text(
+            "0123456789",
+            AttrsList::new(
+                Attrs::new()
+                    .family(theme::code_font_families())
+                    .font_size(size)
+                    .weight(theme::weight_emphasis()),
+            ),
+            None,
+        );
+        let width = layout.size().width / 10.0;
+        cell.set(Some((key, width)));
+        width
+    })
+}
+
+/// How many columns of signature code fit inside a card with `fit`.
+fn signature_columns(fit: Fit) -> usize {
+    // Card border (1px * 2) + signature padding (12px * 2) + 2px slack so
+    // shaped glyphs do not soft-wrap right at the edge.
+    const CHROME: f64 = 2.0 + 24.0 + 2.0;
+    wrap::columns_for(fit.width, signature_column_width(), CHROME).unwrap_or(60)
+}
+
+fn signature_view(blocks: Vec<String>, alone: bool, fit: Fit) -> impl IntoView {
     let count = blocks.len();
     let children: Vec<_> = blocks
         .into_iter()
         .enumerate()
         .map(|(i, code)| {
             let is_path = count > 1 && i + 1 < count;
-            Label::derived(move || code.clone())
-                .style(move |s| {
-                    let s = s
-                        .font_family(theme::CODE_FONT_STACK.to_string())
-                        .width_full()
-                        .text_wrap()
-                        .selectable(false);
-                    if is_path {
-                        s.font_size(theme::TEXT_SECTION)
-                            .color(theme::fg_subtle())
-                            .margin_bottom(4.0)
-                    } else {
-                        s.font_size(theme::code_font_size())
-                            .font_weight(theme::weight_emphasis())
-                            .color(theme::fg())
-                            .line_height(theme::PROSE_LINE_HEIGHT)
-                    }
-                })
-                .into_any()
+            Label::derived(move || {
+                if is_path {
+                    code.clone()
+                } else {
+                    format::signature(&code, signature_columns(fit))
+                }
+            })
+            .style(move |s| {
+                let s = s
+                    .font_family(theme::CODE_FONT_STACK.to_string())
+                    .width_full()
+                    .text_wrap()
+                    .selectable(false);
+                if is_path {
+                    s.font_size(theme::TEXT_SECTION)
+                        .color(theme::fg_subtle())
+                        .margin_bottom(4.0)
+                } else {
+                    s.font_size(theme::code_font_size())
+                        .font_weight(theme::weight_emphasis())
+                        .color(theme::fg())
+                        .line_height(theme::PROSE_LINE_HEIGHT)
+                }
+            })
+            .into_any()
         })
         .collect();
     Stack::vertical_from_iter(children).style(move |s| {
@@ -615,6 +682,45 @@ mod tests {
             rect.height() < 3.0 * theme::code_line_height() as f64,
             "{} tall",
             rect.height()
+        );
+    }
+
+    #[test]
+    fn four_backtick_fences_in_signature_are_kept_whole_by_cut() {
+        let md = "````rust\nconst MD: &str = \"```\";\n````\n\nDocs.\nMore.\n";
+        let short = cut(md, 1);
+        assert_eq!(
+            short,
+            "````rust\nconst MD: &str = \"```\";\n````\n\nDocs.\n\u{2026}"
+        );
+    }
+
+    #[test]
+    fn jdtls_language_string_hover_splits_into_formatted_signature_and_doc() {
+        use perch_lsp::lsp_types::{Hover, HoverContents, LanguageString, MarkedString};
+        let hover = Hover {
+            contents: HoverContents::Array(vec![
+                MarkedString::LanguageString(LanguageString {
+                    language: "java".into(),
+                    value: "<?, Exception> Map<String, List<?>> Main.startNew(List<?> closedResultReader, Map<String, Integer> recorder, long lastFlushedWalId) throws IOException".into(),
+                }),
+                MarkedString::String("Start a new writer.".into()),
+            ]),
+            range: None,
+        };
+        let md = perch_lsp::render_hover(&hover);
+        let (signature, doc) = split(markdown::parse(&cut(&md, DOC_LINES)));
+        assert_eq!(signature.len(), 1);
+        assert!(!doc.is_empty());
+        let formatted = format::signature(&signature[0], 65);
+        assert_eq!(
+            formatted,
+            "\
+<?, Exception> Map<String, List<?>> Main.startNew(
+    List<?> closedResultReader,
+    Map<String, Integer> recorder,
+    long lastFlushedWalId
+) throws IOException"
         );
     }
 }

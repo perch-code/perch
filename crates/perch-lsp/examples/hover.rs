@@ -343,18 +343,5 @@ fn place(root: &Path, location: &Location) -> String {
 }
 
 fn render(hover: &lsp_types::Hover) -> String {
-    use lsp_types::{HoverContents, MarkedString};
-    match &hover.contents {
-        HoverContents::Scalar(MarkedString::String(s)) => s.clone(),
-        HoverContents::Scalar(MarkedString::LanguageString(s)) => s.value.clone(),
-        HoverContents::Markup(m) => m.value.clone(),
-        HoverContents::Array(items) => items
-            .iter()
-            .map(|i| match i {
-                MarkedString::String(s) => s.clone(),
-                MarkedString::LanguageString(s) => s.value.clone(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    }
+    perch_lsp::render_hover(hover)
 }
