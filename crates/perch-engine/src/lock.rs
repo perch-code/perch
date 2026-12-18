@@ -136,15 +136,25 @@ impl EngineLock {
     /// none does.
     pub fn holder(home: &Path) -> Option<Option<u32>> {
         let mut file = File::open(path(home)).ok()?;
-        // A shared lock is refused only while an engine has its own.
-        // SAFETY: the descriptor is the open file's, alive for the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            // Closing the file lets the shared lock go.
-            return None;
-        }
-        let error = std::io::Error::last_os_error();
-        (error.kind() == std::io::ErrorKind::WouldBlock).then(|| holder(&mut file))
+        holder_of(&mut file)
     }
+}
+
+/// Probe `file`'s flock without leaving a shared lock behind if a
+/// concurrently forked child holds a copy of the open file description.
+fn holder_of(file: &mut File) -> Option<Option<u32>> {
+    // A shared lock is refused only while an engine has its own.
+    // SAFETY: the descriptor is the open file's, alive for the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        // Let go by name rather than waiting on `file` closing: a child
+        // forked concurrently still has a copy of the open file until it
+        // execs, which would keep the shared lock and refuse `take`.
+        // SAFETY: the descriptor is the open file's, alive for the call.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    (error.kind() == std::io::ErrorKind::WouldBlock).then(|| holder(file))
 }
 
 /// Whether `error` says the file system has no locks to give.
@@ -210,6 +220,20 @@ mod tests {
         let copy = held.file.try_clone().unwrap();
         drop(held);
         assert_eq!(EngineLock::holder(home.path()), None);
+        EngineLock::take(home.path()).unwrap();
+        drop(copy);
+    }
+
+    /// A child forked during `holder` has the probed file open until it
+    /// execs, as a copy of the descriptor does here.
+    #[test]
+    fn holder_lets_go_of_its_shared_lock_while_a_copy_of_the_file_is_open() {
+        let home = tempfile::tempdir().unwrap();
+        drop(EngineLock::take(home.path()).unwrap());
+        let mut probed = File::open(path(home.path())).unwrap();
+        let copy = probed.try_clone().unwrap();
+        assert_eq!(holder_of(&mut probed), None);
+        drop(probed);
         EngineLock::take(home.path()).unwrap();
         drop(copy);
     }

@@ -1283,14 +1283,39 @@ mod tests {
         assert_eq!(back, checks(&all_there()));
     }
 
-    /// A fake program in a temporary directory, printing `stdout`.
+    /// Writes a fake program in `dir/name`, and returns once it can be run.
+    ///
+    /// On Linux a file open for writing can't be executed ("Text file busy"),
+    /// and a process another test forks while the script is being written
+    /// holds the write handle until it execs. `output` swallows a failed
+    /// spawn, so a busy script would quietly read as missing. So the script is
+    /// run once with `PERCH_FAKE_PROBE` set, which ends it at once, until that
+    /// works.
     #[cfg(unix)]
     fn fake(dir: &Path, name: &str, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ -n \"$PERCH_FAKE_PROBE\" ] && exit 0\n{script}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        for _ in 0..200 {
+            match std::process::Command::new(&path)
+                .env("PERCH_FAKE_PROBE", "1")
+                .status()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => {
+                    assert!(result.unwrap().success());
+                    return path;
+                }
+            }
+        }
+        panic!("{} stayed busy", path.display());
     }
 
     #[cfg(unix)]
