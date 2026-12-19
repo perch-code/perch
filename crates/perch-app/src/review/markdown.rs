@@ -3532,7 +3532,9 @@ fn task_box(checked: bool, size: f32) -> AnyView {
     // Centred on the first line of the item's text.
     let lift = ((size * theme::PROSE_LINE_HEIGHT) as f64 - side) / 2.0;
     let glyph: AnyView = if checked {
-        sidebar_glyph(SidebarIcon::Check, theme::canvas).into_any()
+        sidebar_glyph(SidebarIcon::Check, theme::canvas)
+            .style(|s| s.size_full())
+            .into_any()
     } else {
         Empty::new().into_any()
     };
@@ -6806,6 +6808,7 @@ mod tests {
             let empty = rect(&h, "task:empty");
             let checked = rect(&h, "task:checked");
             assert!((empty.width() - 14.0).abs() < 0.5, "{empty:?}");
+            assert_eq!(rect(&h, "Svg"), checked.inset(-2.0));
             assert!(checked.y0 > empty.y1, "{empty:?} {checked:?}");
             let bodies = rects(&h, "item-body:0");
             assert_eq!(bodies.len(), 2);

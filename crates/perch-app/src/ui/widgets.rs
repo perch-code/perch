@@ -1040,7 +1040,9 @@ pub fn checkbox(
             move || checked_memo.get(),
             |checked| match checked {
                 Checked::Empty => Empty::new().into_any(),
-                Checked::Full => sidebar_glyph(SidebarIcon::Check, theme::canvas).into_any(),
+                Checked::Full => sidebar_glyph(SidebarIcon::Check, theme::canvas)
+                    .style(|s| s.size_full())
+                    .into_any(),
             },
         )
         .style(|s| s.size(12.0, 12.0).items_center().justify_center()),

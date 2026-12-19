@@ -1761,6 +1761,13 @@ mod tests {
         assert!(head.x1 < base.x0, "{head:?} {base:?}");
         assert_eq!(reviewers(), vec![perch_agent::Backend::ClaudeCode]);
 
+        // Vger draws a square SVG at the top of a taller view, so the
+        // check needs a square view even when the view is centred.
+        let take = named(harness.root_id(), "review-take:claude-code").unwrap();
+        let mark = named(take, "Svg").unwrap().get_visual_rect_no_clip();
+        assert_eq!(mark.center(), take.get_visual_rect_no_clip().center());
+        assert_eq!((mark.width(), mark.height()), (12.0, 12.0));
+
         // Codex has no models yet.
         assert!(named(harness.root_id(), "review-model:codex").is_none());
         let codex = named(harness.root_id(), "reviewer-row:codex").unwrap();
