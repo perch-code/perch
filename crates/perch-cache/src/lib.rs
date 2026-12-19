@@ -2538,6 +2538,14 @@ fn apply_event_to_run(
             run.final_result_truncated |= source_truncated || projection_truncated;
             run.latest_activity = Some("Responding".into());
         }
+        RunEvent::Progress {
+            text,
+            before_tool_id,
+        } => {
+            if before_tool_id.is_none() {
+                run.latest_activity = Some(text.clone());
+            }
+        }
         RunEvent::ToolCall { summary, .. } => run.latest_activity = Some(summary.clone()),
         // What the reader said is theirs, not what the agent is doing.
         RunEvent::Steer { .. } | RunEvent::SteerLanded { .. } => {}
@@ -2693,7 +2701,9 @@ fn serialize_and_truncate_event(event: &mut NewRunEvent) -> Result<String, Cache
         return Ok(json);
     }
     match &mut event.event {
-        RunEvent::Text { text } => truncate_string(text, 60 * 1024),
+        RunEvent::Text { text } | RunEvent::Progress { text, .. } => {
+            truncate_string(text, 60 * 1024)
+        }
         RunEvent::ToolCall { summary, .. }
         | RunEvent::ToolResult { summary, .. }
         | RunEvent::LegacyStep { summary, .. } => truncate_string(summary, 60 * 1024),
@@ -2728,6 +2738,15 @@ fn truncate_event_strings(event: &mut RunEvent, max: usize) {
         }
         RunEvent::Text { text } | RunEvent::Steer { text } | RunEvent::SteerLanded { text } => {
             truncate_string(text, max)
+        }
+        RunEvent::Progress {
+            text,
+            before_tool_id,
+        } => {
+            truncate_string(text, max);
+            if let Some(id) = before_tool_id {
+                truncate_string(id, max);
+            }
         }
         RunEvent::ToolCall {
             id,

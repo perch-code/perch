@@ -1,5 +1,6 @@
 //! Compact activity and a searchable transcript for the expanded agent panel.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -45,7 +46,7 @@ pub(super) fn inline(
     let name =
         crate::review::threads::agent_name(&initial.backend, &initial.model, &initial.effort);
     let filter = TextInput::new(query)
-        .placeholder("Filter commands and files")
+        .placeholder("Filter commands, files, and narration")
         .debug_name("agent log filter")
         .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
             if key.code == Code::Escape && key.modifiers.is_empty() {
@@ -243,7 +244,11 @@ fn activity_section(
     let rows_id = id.clone();
     let rows = Memo::new(move |_| {
         let run = current_run(state, &rows_id, &initial);
-        activity_rows(&run, &current_events(state, &rows_id))
+        full_log_rows(
+            &run,
+            &current_events(state, &rows_id),
+            !query.with(String::is_empty),
+        )
     });
     let filtered = Memo::new(move |_| {
         let needle = query.get().trim().to_lowercase();
@@ -299,7 +304,7 @@ fn activity_section(
         .style(move |s| s.apply_if(!has_more.get(), |s| s.hide())),
         dyn_stack(
             move || filtered.get(),
-            |row| (row.sequence, row.text.clone(), row.ok),
+            |row| row.clone(),
             |row| {
                 Stack::horizontal((
                     Empty::new().style(move |s| {
@@ -312,24 +317,32 @@ fn activity_section(
                             })
                             .margin_top(6.0)
                             .flex_shrink(0.0_f32)
+                            .apply_if(row.prose, |s| s.hide())
                     }),
                     Label::derived(move || row.text.clone()).style(move |s| {
-                        s.font_size(theme::TEXT_BADGE)
-                            .font_family(theme::CODE_FONT_STACK.to_string())
-                            .color(if row.ok {
-                                theme::fg_muted()
-                            } else {
-                                theme::closed()
-                            })
-                            .line_height(theme::PROSE_LINE_HEIGHT)
-                            // A hash or a path in a command breaks at the
-                            // column's edge rather than running past it.
-                            .text_overflow(TextOverflow::Wrap {
-                                overflow_wrap: OverflowWrap::Anywhere,
-                                word_break: WordBreakStrength::Normal,
-                            })
-                            .min_width(0.0)
-                            .flex_grow(1.0_f32)
+                        s.apply_if(row.prose, |s| {
+                            s.font_size(theme::TEXT_META)
+                                .color(theme::fg())
+                                .padding_vert(3.0)
+                        })
+                        .apply_if(!row.prose, |s| {
+                            s.font_size(theme::TEXT_BADGE)
+                                .font_family(theme::CODE_FONT_STACK.to_string())
+                                .color(if row.ok {
+                                    theme::fg_muted()
+                                } else {
+                                    theme::closed()
+                                })
+                        })
+                        .line_height(theme::PROSE_LINE_HEIGHT)
+                        // A hash or a path in a command breaks at the
+                        // column's edge rather than running past it.
+                        .text_overflow(TextOverflow::Wrap {
+                            overflow_wrap: OverflowWrap::Anywhere,
+                            word_break: WordBreakStrength::Normal,
+                        })
+                        .min_width(0.0)
+                        .flex_grow(1.0_f32)
                     }),
                 ))
                 .style(|s| s.items_start().width_full().gap(9.0).padding_vert(2.0))
@@ -352,7 +365,7 @@ fn activity_section(
                         if loading {
                             "Loading activity…".to_string()
                         } else if !query.with(String::is_empty) {
-                            "No matching commands or files.".to_string()
+                            "No matching activity.".to_string()
                         } else {
                             "No tool activity reported.".to_string()
                         }
@@ -374,9 +387,100 @@ struct ActivityRow {
     sequence: u64,
     text: String,
     ok: bool,
+    prose: bool,
+}
+
+/// Narration precedes the last tool or steer. While the run is live,
+/// every message stays where it was spoken. The prior-finding verifier
+/// has its own structured answer, separate from the reviewer's prose.
+fn split_messages<'a>(
+    run: &AgentRunSummary,
+    events: &'a [RunEventRecord],
+) -> (&'a [RunEventRecord], &'a [RunEventRecord]) {
+    let mut messages = events;
+    let mut reply_at = 0;
+    let mut started = false;
+    for (index, record) in events.iter().enumerate() {
+        // Saved events identify the pass. Live events have temporary IDs,
+        // but each process sends exactly one Started event.
+        if run.purpose == AgentRunPurpose::Review
+            && (record.event_id.starts_with("verify-")
+                || (started && matches!(record.event, RunEvent::Started { .. })))
+        {
+            messages = &events[..index];
+            break;
+        }
+        match record.event {
+            RunEvent::Started { .. } => started = true,
+            RunEvent::ToolCall { .. } | RunEvent::SteerLanded { .. } => reply_at = index + 1,
+            _ => {}
+        }
+    }
+    if run.status.is_active() {
+        reply_at = messages.len();
+    }
+    messages.split_at(reply_at)
+}
+
+fn full_log_rows(
+    run: &AgentRunSummary,
+    events: &[RunEventRecord],
+    filtering: bool,
+) -> Vec<ActivityRow> {
+    let (notes, reply) = split_messages(run, events);
+    let show_text = notes.len() + if filtering { reply.len() } else { 0 };
+    let mut rows = log_rows(run, events, Some(show_text));
+    // In a buffered review even "init" can arrive after the tools. Show
+    // session metadata at the beginning, and replayed narration alongside
+    // the calls it preceded. Keep sequence numbers intact for paging.
+    let mut positions = HashMap::new();
+    let mut calls = HashMap::new();
+    let mut started = false;
+    for record in events {
+        match &record.event {
+            RunEvent::Started { .. } if !started => {
+                started = true;
+                if !calls.is_empty() && !record.event_id.starts_with("verify-") {
+                    if let Some(first) = events
+                        .iter()
+                        .find(|r| !matches!(r.event, RunEvent::State { .. }))
+                    {
+                        positions.insert(record.sequence, first.sequence);
+                    }
+                }
+            }
+            RunEvent::ToolCall { id, .. } => {
+                calls.insert(id, record.sequence);
+            }
+            RunEvent::Progress {
+                before_tool_id: Some(id),
+                ..
+            } => {
+                if let Some(target) = calls.get(id) {
+                    positions.insert(record.sequence, *target);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !positions.is_empty() {
+        rows.sort_by_key(|row| {
+            let target = positions.get(&row.sequence);
+            (target.copied().unwrap_or(row.sequence), target.is_none())
+        });
+    }
+    rows
 }
 
 fn activity_rows(run: &AgentRunSummary, events: &[RunEventRecord]) -> Vec<ActivityRow> {
+    log_rows(run, events, None)
+}
+
+fn log_rows(
+    run: &AgentRunSummary,
+    events: &[RunEventRecord],
+    show_text_before: Option<usize>,
+) -> Vec<ActivityRow> {
     if events.is_empty() {
         return run
             .steps
@@ -389,12 +493,14 @@ fn activity_rows(run: &AgentRunSummary, events: &[RunEventRecord]) -> Vec<Activi
                 sequence: step.sequence,
                 text: step.summary.clone(),
                 ok: step.ok,
+                prose: false,
             })
             .collect();
     }
     events
         .iter()
-        .filter_map(|record| {
+        .enumerate()
+        .filter_map(|(index, record)| {
             let (text, ok) = match &record.event {
                 RunEvent::State { status } => (status.name().to_string(), true),
                 RunEvent::Started { model, .. } => (
@@ -446,14 +552,27 @@ fn activity_rows(run: &AgentRunSummary, events: &[RunEventRecord]) -> Vec<Activi
                 RunEvent::Completed { .. } => ("Completed".into(), true),
                 RunEvent::Terminated { message, .. } => (message.clone(), false),
                 RunEvent::LegacyStep { summary, ok } => (summary.clone(), *ok),
-                RunEvent::Text { .. } | RunEvent::SteerLanded { .. } | RunEvent::Usage { .. } => {
-                    return None
+                RunEvent::Progress { text, .. } | RunEvent::Text { text } => {
+                    let limit = show_text_before?;
+                    if text.trim().is_empty()
+                        || (index >= limit && matches!(record.event, RunEvent::Text { .. }))
+                    {
+                        return None;
+                    }
+                    return Some(ActivityRow {
+                        sequence: record.sequence,
+                        text: text.clone(),
+                        ok: true,
+                        prose: true,
+                    });
                 }
+                RunEvent::SteerLanded { .. } | RunEvent::Usage { .. } => return None,
             };
             Some(ActivityRow {
                 sequence: record.sequence,
                 text,
                 ok,
+                prose: false,
             })
         })
         .collect()
@@ -488,7 +607,7 @@ fn activity_kind(row: &ActivityRow) -> StepKind {
     if !row.ok {
         return StepKind::Other;
     }
-    let line = brief_action(&row.text);
+    let line = brief_action(row.text.strip_prefix("└ ").unwrap_or(&row.text));
     if ["Ran rg ", "Ran grep ", "Ran git grep "]
         .iter()
         .any(|prefix| line.starts_with(prefix))
@@ -773,15 +892,31 @@ fn response_text(
     has_more: bool,
 ) -> (String, Option<&'static str>) {
     let response = answer(run);
-    let streamed = events
-        .iter()
-        .filter_map(|record| match &record.event {
-            RunEvent::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    // The live projection collects all messages so far. They are already
+    // shown at their positions in the log, including while verifying.
+    if run.status.is_active() && !events.is_empty() {
+        return (String::new(), None);
+    }
+    let (notes, reply) = split_messages(run, events);
+    let text = |events: &[RunEventRecord]| {
+        events
+            .iter()
+            .filter_map(|record| match &record.event {
+                RunEvent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let streamed = text(reply);
+    let notes = text(notes);
     if run.response_truncated {
+        if streamed.is_empty() && !notes.is_empty() {
+            return (
+                String::new(),
+                has_more.then_some("Load earlier activity to see the beginning of the response."),
+            );
+        }
         if streamed.trim().is_empty() {
             return (
                 response.to_string(),
@@ -794,7 +929,7 @@ fn response_text(
                 Some("This response is incomplete. Load earlier activity to reconstruct the missing beginning."),
             );
         }
-        if events
+        if reply
             .iter()
             .any(|record| record.truncated && matches!(&record.event, RunEvent::Text { .. }))
         {
@@ -808,7 +943,22 @@ fn response_text(
     if response.trim().is_empty() {
         (streamed, None)
     } else {
-        (response.to_string(), None)
+        // A native review or interrupted run can include every
+        // earlier message. Only remove whole messages, never a prefix
+        // that happens to match the first words of a different answer.
+        let includes_notes = !notes.is_empty()
+            && (response == notes
+                || response
+                    .strip_suffix(&streamed)
+                    .and_then(|s| s.strip_suffix("\n\n"))
+                    .is_some_and(|prefix| {
+                        prefix == notes || (has_more && prefix.ends_with(&notes))
+                    }));
+        if includes_notes {
+            (streamed, None)
+        } else {
+            (response.to_string(), None)
+        }
     }
 }
 
@@ -1195,6 +1345,134 @@ mod tests {
     }
 
     #[test]
+    fn the_full_log_interleaves_narration_and_keeps_the_answer_once() {
+        let mut run = summary();
+        run.status = AgentRunStatus::Running;
+        run.response = "Checking the parser.".into();
+        let mut events = vec![
+            event(
+                1,
+                RunEvent::Text {
+                    text: run.response.clone(),
+                },
+            ),
+            event(
+                2,
+                RunEvent::ToolCall {
+                    id: "read".into(),
+                    name: "Read".into(),
+                    summary: "Read parser.rs".into(),
+                    parent_id: None,
+                },
+            ),
+            event(
+                3,
+                RunEvent::Progress {
+                    text: "Looking up callers.".into(),
+                    before_tool_id: None,
+                },
+            ),
+        ];
+        let rows = full_log_rows(&run, &events, false);
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            [
+                "Checking the parser.",
+                "Read parser.rs",
+                "Looking up callers."
+            ]
+        );
+        assert_eq!(activity_rows(&run, &events).len(), 1);
+        assert_eq!(response_text(&run, &events, false), (String::new(), None));
+
+        run.status = AgentRunStatus::Completed;
+        let answer = "Checking the parser. All clear.";
+        events.push(event(
+            4,
+            RunEvent::Text {
+                text: answer.into(),
+            },
+        ));
+        // A question stores only its closing words. Reviews can include
+        // every top-level message, including earlier pages.
+        for response in [
+            answer.to_owned(),
+            format!("Checking the parser.\n\n{answer}"),
+            format!("Earlier.\n\nChecking the parser.\n\n{answer}"),
+        ] {
+            run.response = response;
+            assert_eq!(response_text(&run, &events, true).0, answer);
+            assert_eq!(full_log_rows(&run, &events, false).len(), 3);
+            assert_eq!(
+                full_log_rows(&run, &events, true).last().unwrap().text,
+                answer
+            );
+        }
+    }
+
+    #[test]
+    fn replayed_narration_moves_beside_its_call_when_the_earlier_page_loads() {
+        let mut run = summary();
+        run.purpose = AgentRunPurpose::Review;
+        run.status = AgentRunStatus::Completed;
+        let events = [
+            event(
+                1,
+                RunEvent::ToolCall {
+                    id: "read".into(),
+                    name: "Read".into(),
+                    summary: "Read lib.rs".into(),
+                    parent_id: Some("reviewer".into()),
+                },
+            ),
+            event(
+                2,
+                RunEvent::ToolCall {
+                    id: "diff".into(),
+                    name: "Bash".into(),
+                    summary: "Ran git diff".into(),
+                    parent_id: Some("reviewer".into()),
+                },
+            ),
+            event(
+                3,
+                RunEvent::Started {
+                    session_id: "s".into(),
+                    model: Some("opus".into()),
+                },
+            ),
+            event(
+                4,
+                RunEvent::Progress {
+                    text: "Checking the change.".into(),
+                    before_tool_id: Some("diff".into()),
+                },
+            ),
+            event(
+                5,
+                RunEvent::Text {
+                    text: "No findings.".into(),
+                },
+            ),
+        ];
+        assert_eq!(
+            full_log_rows(&run, &events[2..], false)[1].text,
+            "Checking the change."
+        );
+        let rows = full_log_rows(&run, &events, false);
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            [
+                "Started opus",
+                "└ Read lib.rs",
+                "Checking the change.",
+                "└ Ran git diff"
+            ]
+        );
+        assert_eq!(response_text(&run, &events, false).0, "No findings.");
+    }
+
+    #[test]
     fn filtering_the_full_log_finds_paths_and_clears_without_losing_the_result() {
         use crate::ui::agents::test_support::{click, named, settle};
         let events = vec![
@@ -1210,6 +1488,13 @@ mod tests {
                 RunEvent::LegacyStep {
                     summary: "Ran cargo test".into(),
                     ok: true,
+                },
+            ),
+            event(
+                3,
+                RunEvent::Progress {
+                    text: "Checking the reader's callers.".into(),
+                    before_tool_id: None,
                 },
             ),
         ];
@@ -1229,10 +1514,11 @@ mod tests {
         h.dispatch_event(key(Code::KeyR, Key::Character("READER".into())));
         settle(&mut h);
         assert!(named(h.root_id(), "Read src/db_reader.rs").is_some());
+        assert!(named(h.root_id(), "Checking the reader's callers.").is_some());
         assert!(named(h.root_id(), "Ran cargo test").is_none());
         h.dispatch_event(key(Code::KeyX, Key::Character("x".into())));
         settle(&mut h);
-        assert!(named(h.root_id(), "No matching commands or files").is_some());
+        assert!(named(h.root_id(), "No matching activity").is_some());
         h.dispatch_event(key(Code::Escape, Key::Named(NamedKey::Escape)));
         settle(&mut h);
         assert!(named(h.root_id(), "Ran cargo test").is_some());
@@ -1322,8 +1608,66 @@ mod tests {
     }
 
     #[test]
+    fn the_verification_pass_shows_its_tools_without_adding_json_to_the_review() {
+        let mut run = summary();
+        run.purpose = AgentRunPurpose::Review;
+        run.status = AgentRunStatus::Running;
+        let start = |id: &str| RunEvent::Started {
+            session_id: id.into(),
+            model: None,
+        };
+        let mut events = [
+            event(1, start("review")),
+            event(
+                2,
+                RunEvent::Text {
+                    text: "All clear.".into(),
+                },
+            ),
+            event(3, start("verify")),
+            event(
+                4,
+                RunEvent::ToolCall {
+                    id: "a".into(),
+                    name: "Read".into(),
+                    summary: "Read main.rs".into(),
+                    parent_id: None,
+                },
+            ),
+            event(
+                5,
+                RunEvent::Text {
+                    text: r#"{"verifications":[]}"#.into(),
+                },
+            ),
+        ];
+        run.response = "All clear.\n\n{\"verifications\":[]}".into();
+        assert_eq!(response_text(&run, &events, false).0, "");
+        let labels = |run: &AgentRunSummary, events: &[RunEventRecord]| {
+            full_log_rows(run, events, false)
+                .into_iter()
+                .map(|row| row.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(&run, &events),
+            ["Started", "All clear.", "Started", "Read main.rs"]
+        );
+        run.status = AgentRunStatus::Completed;
+        run.response = "All clear.".into();
+        assert_eq!(
+            labels(&run, &events),
+            ["Started", "Started", "Read main.rs"]
+        );
+        assert_eq!(response_text(&run, &events, false).0, "All clear.");
+        events[2].event_id = "verify-1".into();
+        assert_eq!(labels(&run, &events[1..]), ["Started", "Read main.rs"]);
+    }
+
+    #[test]
     fn truncated_final_result_uses_loaded_text_and_marks_missing_pages() {
         let mut run = summary();
+        run.status = AgentRunStatus::Completed;
         run.response = "bounded prefix".into();
         run.response_truncated = true;
         let events = [event(

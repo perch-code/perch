@@ -1,4 +1,4 @@
-//! Conversations with a CLI over its stdin, for every run but a review.
+//! Conversations with a CLI over its stdin.
 //!
 //! A Work run started in print mode can only be refused at its sandbox's
 //! edge. Started this way it asks, and Perch answers. A question never
@@ -87,6 +87,7 @@ pub(crate) struct Reply {
 
 pub(crate) enum Conversation {
     Claude(ClaudeHost),
+    ClaudeReview(Box<crate::claude_review::ClaudeReview>),
     Codex(Box<CodexServer>),
     /// Gemini in print mode, for a question.
     Gemini(crate::gemini::GeminiHost),
@@ -99,6 +100,7 @@ impl Conversation {
     pub fn opening(&mut self) -> Vec<String> {
         match self {
             Conversation::Claude(c) => c.opening(),
+            Conversation::ClaudeReview(c) => c.opening(),
             Conversation::Codex(c) => c.opening(),
             Conversation::Gemini(c) => c.opening(),
             Conversation::Acp(c) => c.opening(),
@@ -108,6 +110,7 @@ impl Conversation {
     pub fn after_line(&mut self, value: &Value) -> Reply {
         match self {
             Conversation::Claude(c) => c.after_line(value),
+            Conversation::ClaudeReview(c) => c.after_line(value),
             Conversation::Codex(c) => c.after_line(value),
             Conversation::Gemini(c) => c.after_line(value),
             Conversation::Acp(c) => c.after_line(value),
@@ -121,7 +124,7 @@ impl Conversation {
             Conversation::Claude(c) => c.answer(id, decision),
             Conversation::Codex(c) => c.answer(id, decision),
             // A question in print mode never asks.
-            Conversation::Gemini(_) => None,
+            Conversation::ClaudeReview(_) | Conversation::Gemini(_) => None,
             Conversation::Acp(c) => c.answer(id, decision),
         }
     }
@@ -131,6 +134,7 @@ impl Conversation {
     pub fn steer(&mut self, text: &str) -> Vec<String> {
         match self {
             Conversation::Claude(c) => c.steer(text),
+            Conversation::ClaudeReview(_) => Vec::new(),
             Conversation::Codex(c) => c.steer(text),
             Conversation::Gemini(c) => c.steer(text),
             Conversation::Acp(c) => c.steer(text),
@@ -280,7 +284,7 @@ impl ClaudeHost {
     }
 }
 
-fn claude_user(text: &str) -> String {
+pub(crate) fn claude_user(text: &str) -> String {
     json!({
         "type": "user",
         "message": {"role": "user", "content": text},

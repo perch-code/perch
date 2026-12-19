@@ -1178,9 +1178,14 @@ While an agent runs on the open item, an activity strip sits beneath the
 document on both Conversation and Code without disturbing the Files or Search
 drawer. Click it to expand grouped **Activity** (reads and searches collapsed
 into expandable rows, with errors surfaced immediately) or switch to **Full
-log** to filter commands and files, load earlier activity, or inspect the
-request, response, and usage. An expanded log stays open after the run finishes
-until you fold it; a collapsed strip disappears once the item is idle. Use the
+log** to see individual tool calls and the agent’s narration alongside the
+request, response, and usage. Claude reviews show commands as they run. Some
+narration arrives when Claude finishes and appears beside the relevant call.
+The filter searches loaded commands, paths, and messages. Choose **Load earlier
+activity** to include older entries.
+
+An expanded log stays open after the run finishes
+until you fold it. A collapsed strip disappears once the item is idle. Use the
 picker on the bar to switch among concurrent or queued runs, and stop or cancel
 runs directly from the panel.
 

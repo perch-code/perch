@@ -2439,6 +2439,13 @@ pub(super) fn stored_process_event(event: &perch_agent::RunEvent) -> Option<Stor
             model: Some(model.clone()),
         }),
         perch_agent::RunEvent::Text(text) => Some(StoredRunEvent::Text { text: text.clone() }),
+        perch_agent::RunEvent::Progress {
+            text,
+            before_tool_id,
+        } => Some(StoredRunEvent::Progress {
+            text: text.clone(),
+            before_tool_id: before_tool_id.clone(),
+        }),
         perch_agent::RunEvent::Steered(text) => {
             Some(StoredRunEvent::SteerLanded { text: text.clone() })
         }
@@ -6173,18 +6180,42 @@ mod tests {
         );
 
         let fake_claude = dir.path().join("fake-claude");
+        // /code-review emits callbacks immediately but can withhold even
+        // init until the task finishes. Only release that replay once the
+        // client has actually received the first call.
         std::fs::write(
             &fake_claude,
-            concat!(
-                "#!/bin/sh\n",
-                "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-rev\",\"model\":\"claude-opus-5\"}'\n",
-                "echo '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"file_path\":\"change.rs\"}}]},\"session_id\":\"s-rev\"}'\n",
-                "echo '{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"pub fn answer() -> u32 { 42 }\",\"is_error\":false}]},\"session_id\":\"s-rev\"}'\n",
-                "echo '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Bash\",\"input\":{\"command\":\"git diff main...HEAD\"}}]},\"session_id\":\"s-rev\"}'\n",
-                "echo '{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"\",\"is_error\":false}]},\"session_id\":\"s-rev\"}'\n",
-                "echo '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"No findings.\"}]},\"session_id\":\"s-rev\"}'\n",
-                "echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"No findings.\",\"session_id\":\"s-rev\"}'\n",
-            ),
+            r#"#!/bin/sh
+set -e
+read -r init
+read -r prompt
+case "$init" in *PreToolUse*perch-review-tool*) ;; *) exit 1 ;; esac
+case "$prompt" in *"/code-review high "*) ;; *) exit 1 ;; esac
+echo '{"type":"system","subtype":"task_started","task_id":"a","description":"/code-review","prompt":"private instructions"}'
+echo '{"type":"control_request","request_id":"before","request":{"subtype":"hook_callback","callback_id":"perch-review-tool","input":{"hook_event_name":"PreToolUse","agent_id":"a","tool_use_id":"t1","tool_name":"Read","tool_input":{"file_path":"change.rs"}}}}'
+read -r response
+case "$response" in *success*) ;; *) exit 1 ;; esac
+waits=0
+while [ ! -f "$0.seen" ]; do
+  waits=$((waits + 1))
+  [ "$waits" -lt 500 ] || exit 1
+  sleep 0.01
+done
+echo '{"type":"control_request","request_id":"after","request":{"subtype":"hook_callback","callback_id":"perch-review-tool","input":{"hook_event_name":"PostToolUse","agent_id":"a","tool_use_id":"t1","tool_name":"Read"}}}'
+read -r response
+cat <<'REPLAY'
+{"type":"system","subtype":"task_notification","task_id":"a","status":"completed","summary":"/code-review"}
+{"type":"system","subtype":"init","session_id":"s-rev","model":"claude-opus-5"}
+{"type":"assistant","agent_id":"a","parent_tool_use_id":"forked-command-code-review","message":{"content":[{"type":"text","text":"Checking the new function."}]}}
+{"type":"assistant","agent_id":"a","parent_tool_use_id":"forked-command-code-review","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"change.rs"}}]}}
+{"type":"user","parent_tool_use_id":"forked-command-code-review","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"pub fn answer() -> u32 { 42 }"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"git diff main...HEAD"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":""}]}}
+{"type":"assistant","agent_id":"a","parent_tool_use_id":"forked-command-code-review","message":{"content":[{"type":"text","text":"No findings."}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"No findings."}]}}
+{"type":"result","subtype":"success","result":"No findings.","session_id":"s-rev"}
+REPLAY
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -6221,15 +6252,24 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut saw_tool_calls = Vec::new();
+        let mut progress = Vec::new();
+        let mut review_run = None;
         let mut completed = false;
         let mut failures = Vec::new();
         while std::time::Instant::now() < deadline && !completed {
             match rx.try_recv() {
-                Ok(Event::AgentStep { event, .. }) => {
-                    if let perch_agent::RunEvent::ToolCall { summary, .. } = event {
+                Ok(Event::AgentStep { run_id, event, .. }) => match event {
+                    perch_agent::RunEvent::ToolCall { id, summary, .. } => {
+                        if id == "t1" {
+                            assert_eq!(ctx.runs.load(&run_id).unwrap().status, RunStatus::Running);
+                            std::fs::write(fake_claude.with_extension("seen"), "").unwrap();
+                            review_run = Some(run_id);
+                        }
                         saw_tool_calls.push(summary);
                     }
-                }
+                    perch_agent::RunEvent::Progress { text, .. } => progress.push(text),
+                    _ => {}
+                },
                 Ok(Event::ReviewGroupUpdated { summary, .. })
                     if summary.group.status == ReviewGroupStatus::Completed =>
                 {
@@ -6249,15 +6289,39 @@ mod tests {
             completed,
             "review group should finish (launch failures={failures:?}, tool_calls={saw_tool_calls:?})"
         );
-        assert!(
-            saw_tool_calls.iter().any(|s| s == "Read change.rs"),
-            "expected live Read tool call in AgentStep stream, got {saw_tool_calls:?}"
+        assert_eq!(
+            saw_tool_calls,
+            ["Read change.rs", "Ran git diff main...HEAD"]
         );
-        assert!(
-            saw_tool_calls
+        assert_eq!(
+            progress,
+            [
+                "Started /code-review",
+                "/code-review completed",
+                "Checking the new function."
+            ]
+        );
+        let id = review_run.unwrap();
+        let events = ctx
+            .with_cache(|cache| cache.load_run_events(&id, None, 100))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            events
                 .iter()
-                .any(|s| s == "Ran git diff main...HEAD"),
-            "expected live Bash tool call in AgentStep stream, got {saw_tool_calls:?}"
+                .filter(|r| matches!(r.event, StoredRunEvent::ToolResult { .. }))
+                .count(),
+            2
+        );
+        assert!(events
+            .iter()
+            .any(|r| matches!(&r.event, StoredRunEvent::Progress {
+            text, before_tool_id: Some(id)
+        } if text == "Checking the new function." && id == "t1")));
+        let run = ctx.runs.load(&id).unwrap();
+        assert_eq!(
+            reviewer_prose(run.final_result.as_deref().unwrap()),
+            "No findings."
         );
     }
 }

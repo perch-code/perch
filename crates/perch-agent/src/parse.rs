@@ -1,6 +1,8 @@
 //! From a line of the agent's stdout to events, and from a tool call to
 //! the one line the UI shows for it. Both pure, both pinned by fixtures.
 
+use std::path::Path;
+
 use serde_json::Value;
 
 use crate::RunEvent;
@@ -15,10 +17,14 @@ pub fn parse_line(line: &str) -> Vec<RunEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
     };
+    parse_value(&v, None)
+}
+
+pub(crate) fn parse_value(v: &Value, review_dir: Option<&Path>) -> Vec<RunEvent> {
     let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
     let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
-    // A subagent's lines name the parent's tool call. What it says is its
-    // report to the parent, not part of the answer; what it does still is.
+    // A subagent's lines name the parent's tool call. Reviews can display
+    // its messages as progress. They never form part of the parent's answer.
     let parent_id = v
         .get("parent_tool_use_id")
         .and_then(Value::as_str)
@@ -27,35 +33,42 @@ pub fn parse_line(line: &str) -> Vec<RunEvent> {
 
     match (kind, subtype) {
         ("system", "init") => vec![RunEvent::Started {
-            session_id: str_of(&v, "session_id"),
-            model: str_of(&v, "model"),
+            session_id: str_of(v, "session_id"),
+            model: str_of(v, "model"),
         }],
-        ("assistant", _) => blocks(&v)
+        ("assistant", _) => blocks(v)
             .iter()
             .flat_map(|b| match b.get("type").and_then(Value::as_str) {
-                Some("text") if delegated => Vec::new(),
+                Some("text") if delegated && review_dir.is_none() => Vec::new(),
                 Some("text") => {
                     let text = str_of(b, "text");
-                    (!text.trim().is_empty())
-                        .then_some(RunEvent::Text(text))
-                        .into_iter()
-                        .collect()
+                    if text.trim().is_empty() {
+                        Vec::new()
+                    } else if delegated {
+                        vec![RunEvent::Progress {
+                            text,
+                            before_tool_id: None,
+                        }]
+                    } else {
+                        vec![RunEvent::Text(text)]
+                    }
                 }
                 Some("tool_use") => {
                     let name = str_of(b, "name");
-                    let input = b.get("input").cloned().unwrap_or(Value::Null);
-                    let mut events = vec![RunEvent::ToolCall {
-                        id: str_of(b, "id"),
-                        summary: summarize_tool_call(&name, &input),
-                        name: name.clone(),
-                        parent_id: parent_id.clone(),
-                    }];
+                    let input = &b["input"];
+                    let mut events = tool_call_events(
+                        str_of(b, "id"),
+                        name.clone(),
+                        input,
+                        parent_id.clone(),
+                        review_dir,
+                    );
                     // The call is the report: its input is the findings,
                     // and the prose that follows is only a summary.
                     if name == REPORT_TOOL {
                         events.push(RunEvent::Report {
                             tool: name,
-                            input,
+                            input: input.clone(),
                             parent_id: parent_id.clone(),
                         });
                     }
@@ -64,24 +77,27 @@ pub fn parse_line(line: &str) -> Vec<RunEvent> {
                 _ => Vec::new(),
             })
             .collect(),
-        ("user", _) => blocks(&v)
+        ("user", _) => blocks(v)
             .iter()
             .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
             .map(|b| {
                 let error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                let content = result_text(b.get("content"));
                 RunEvent::ToolResult {
                     id: str_of(b, "tool_use_id"),
                     ok: !error,
-                    summary: summarize_result(error, &content),
+                    summary: if error {
+                        summarize_error(&result_text(b.get("content")))
+                    } else {
+                        String::new()
+                    },
                 }
             })
             .collect(),
-        ("system", "permission_denied") => vec![permission_denied_event(&v)],
+        ("system", "permission_denied") => vec![permission_denied_event(v)],
         ("result", _) => {
             let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             if is_error || (subtype != "success" && !subtype.is_empty()) {
-                let text = str_of(&v, "result");
+                let text = str_of(v, "result");
                 let message = if text.trim().is_empty() {
                     subtype.replace('_', " ")
                 } else {
@@ -92,14 +108,14 @@ pub fn parse_line(line: &str) -> Vec<RunEvent> {
                     .and_then(Value::as_array)
                     .is_some_and(|denials| !denials.is_empty())
                 {
-                    events.push(permission_denied_event(&v));
+                    events.push(permission_denied_event(v));
                 }
                 events.push(RunEvent::Failed { message });
                 events
             } else {
-                let mut events = usage_event(&v).into_iter().collect::<Vec<_>>();
+                let mut events = usage_event(v).into_iter().collect::<Vec<_>>();
                 events.push(RunEvent::Finished {
-                    session_id: str_of(&v, "session_id"),
+                    session_id: str_of(v, "session_id"),
                     cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
                     duration_ms: v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
                 });
@@ -147,10 +163,7 @@ fn permission_denied_event(v: &Value) -> RunEvent {
 /// terminal by itself: an agent can recover and finish after a denied tool.
 /// The runner remembers it only so a later failed result can be classified
 /// without inspecting human-readable text.
-pub(crate) fn is_explicit_permission_denial(line: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
+pub(crate) fn is_explicit_permission_denial(v: &Value) -> bool {
     let system_event = v.get("type").and_then(Value::as_str) == Some("system")
         && v.get("subtype").and_then(Value::as_str) == Some("permission_denied");
     let result_denials = v.get("type").and_then(Value::as_str) == Some("result")
@@ -179,10 +192,10 @@ fn usage_event(v: &Value) -> Option<RunEvent> {
     )
 }
 
-fn blocks(v: &Value) -> Vec<Value> {
+fn blocks(v: &Value) -> &[Value] {
     v.pointer("/message/content")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default()
 }
 
@@ -203,12 +216,9 @@ fn result_text(content: Option<&Value>) -> String {
     }
 }
 
-fn summarize_result(error: bool, content: &str) -> String {
-    if error && content.starts_with("Claude requested permissions") {
+pub(crate) fn summarize_error(content: &str) -> String {
+    if content.starts_with("Claude requested permissions") {
         return "not allowed".to_string();
-    }
-    if !error {
-        return String::new();
     }
     one_line(content, 100)
 }
@@ -216,25 +226,70 @@ fn summarize_result(error: bool, content: &str) -> String {
 /// The one line the thread shows for a tool call: "Read src/x.rs",
 /// "Ran git log -5", "Searched for foo".
 pub fn summarize_tool_call(name: &str, input: &Value) -> String {
+    tool_summary(name, input, None)
+}
+
+/// Both the live callback and the assistant transcript describe the same
+/// call. Keep the explanation separate so a command remains copyable.
+pub(crate) fn tool_call_events(
+    id: String,
+    name: String,
+    input: &Value,
+    parent_id: Option<String>,
+    review_dir: Option<&Path>,
+) -> Vec<RunEvent> {
+    let mut events = Vec::new();
+    if review_dir.is_some() && name == "Bash" {
+        if let Some(description) = input["description"]
+            .as_str()
+            .filter(|d| !d.trim().is_empty())
+        {
+            events.push(RunEvent::Progress {
+                text: description.to_owned(),
+                before_tool_id: Some(id.clone()),
+            });
+        }
+    }
+    events.push(RunEvent::ToolCall {
+        summary: tool_summary(&name, input, review_dir),
+        name,
+        id,
+        parent_id,
+    });
+    events
+}
+
+/// The full review log keeps multi-line commands and checkout-relative paths.
+/// Regular thread steps are short, single-line summaries.
+fn tool_summary(name: &str, input: &Value, review_dir: Option<&Path>) -> String {
     let field = |k: &str| input.get(k).and_then(Value::as_str).map(|s| s.to_string());
-    let summary = match name {
-        "Read" => format!(
-            "Read {}",
-            field("file_path")
-                .map(|p| short_path(&p))
-                .unwrap_or_default()
-        ),
+    let path = |p: String| match review_dir {
+        Some(dir) => match Path::new(&p).strip_prefix(dir) {
+            Ok(relative) if relative.as_os_str().is_empty() => ".".into(),
+            Ok(relative) => relative.display().to_string(),
+            Err(_) => p,
+        },
+        None => short_path(&p),
+    };
+    let command = || {
+        let command = field("command").unwrap_or_default();
+        if review_dir.is_some() {
+            command
+        } else {
+            strip_cd(&command)
+        }
+    };
+    let mut summary = match name {
+        "Read" => format!("Read {}", field("file_path").map(path).unwrap_or_default()),
         "Glob" => format!("Listed {}", field("pattern").unwrap_or_default()),
         "LS" => format!(
             "Listed {}",
-            field("path")
-                .map(|p| short_path(&p))
-                .unwrap_or_else(|| ".".into())
+            field("path").map(path).unwrap_or_else(|| ".".into())
         ),
         "Grep" => {
             let pattern = field("pattern").unwrap_or_default();
             match field("path") {
-                Some(p) => format!("Searched for {pattern} in {}", short_path(&p)),
+                Some(p) => format!("Searched for {pattern} in {}", path(p)),
                 None => format!("Searched for {pattern}"),
             }
         }
@@ -247,15 +302,12 @@ pub fn summarize_tool_call(name: &str, input: &Value) -> String {
                 .and_then(Value::as_bool)
                 == Some(true) =>
         {
-            format!(
-                "Ran outside the sandbox: {}",
-                strip_cd(&field("command").unwrap_or_default())
-            )
+            format!("Ran outside the sandbox: {}", command())
         }
         // In auto mode a command can name the hosts it needs, which the
         // classifier reviews with it; the step says which.
         "Bash" => {
-            let command = strip_cd(&field("command").unwrap_or_default());
+            let command = command();
             let hosts: Vec<&str> = input
                 .get("allowed_domains")
                 .and_then(Value::as_array)
@@ -268,9 +320,7 @@ pub fn summarize_tool_call(name: &str, input: &Value) -> String {
             }
         }
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
-            let path = field("file_path")
-                .map(|p| short_path(&p))
-                .unwrap_or_default();
+            let path = field("file_path").map(path).unwrap_or_default();
             match edit_counts(name, input) {
                 Some((added, removed)) => {
                     format!("Asked to edit {path} {}", counts_suffix(added, removed))
@@ -298,11 +348,36 @@ pub fn summarize_tool_call(name: &str, input: &Value) -> String {
             .or_else(|| field("path"))
             .or_else(|| field("pattern"))
         {
-            Some(arg) => format!("{other} {}", short_path(&arg)),
+            Some(arg) => format!("{other} {}", path(arg)),
             None => other.to_string(),
         },
     };
-    one_line(&summary, 120)
+    if review_dir.is_none() {
+        return one_line(&summary, 120);
+    }
+    // Repeated reads of different slices of one file and searches in
+    // different scopes should be distinguishable in the log.
+    match name {
+        "Read" => {
+            for key in ["offset", "limit"] {
+                if let Some(value) = input[key].as_u64() {
+                    summary.push_str(&format!(" · {key} {value}"));
+                }
+            }
+        }
+        "Grep" => {
+            if let Some(glob) = field("glob") {
+                summary.push_str(&format!(" · {glob}"));
+            }
+        }
+        "Glob" => {
+            if let Some(dir) = field("path") {
+                summary.push_str(&format!(" in {}", path(dir)));
+            }
+        }
+        _ => {}
+    }
+    summary
 }
 
 /// The lines an edit adds and removes, from what it replaces and what it
@@ -656,16 +731,16 @@ mod tests {
 
     #[test]
     fn only_the_structured_system_event_is_a_permission_denial() {
-        assert!(is_explicit_permission_denial(
-            r#"{"type":"system","subtype":"permission_denied","message":"anything"}"#
-        ));
-        assert!(is_explicit_permission_denial(
-            r#"{"type":"result","subtype":"error_during_execution","permission_denials":[{"tool_name":"Write"}]}"#
-        ));
-        assert!(!is_explicit_permission_denial(
-            r#"{"type":"result","subtype":"error_during_execution","result":"permission denied"}"#
-        ));
-        assert!(!is_explicit_permission_denial("permission denied"));
+        assert!(is_explicit_permission_denial(&json!({
+            "type":"system","subtype":"permission_denied","message":"anything"
+        })));
+        assert!(is_explicit_permission_denial(&json!({
+            "type":"result","subtype":"error_during_execution","permission_denials":[{"tool_name":"Write"}]
+        })));
+        assert!(!is_explicit_permission_denial(&json!({
+            "type":"result","subtype":"error_during_execution","result":"permission denied"
+        })));
+        assert!(!is_explicit_permission_denial(&json!("permission denied")));
     }
 
     #[test]

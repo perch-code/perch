@@ -312,6 +312,7 @@ async fn ask(
         match event {
             perch_agent::RunEvent::Text(t) => answer.push(t),
             perch_agent::RunEvent::Started { .. }
+            | perch_agent::RunEvent::Progress { .. }
             | perch_agent::RunEvent::Steered(_)
             | perch_agent::RunEvent::ToolCall { .. }
             | perch_agent::RunEvent::ToolResult { .. }

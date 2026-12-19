@@ -196,7 +196,7 @@ pub fn apply_run_event(
             }
         }
         // The tool call that carried it is already a step.
-        RunEvent::Report { .. } | RunEvent::Approval { .. } => {}
+        RunEvent::Progress { .. } | RunEvent::Report { .. } | RunEvent::Approval { .. } => {}
     }
     if run.status.is_terminal() {
         live_tool_steps()

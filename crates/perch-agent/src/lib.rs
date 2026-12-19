@@ -4,6 +4,7 @@
 //! Antigravity CLI, and OpenCode its ACP server. Each adapter translates
 //! the installed CLI's stdout into the same stream of run events.
 
+mod claude_review;
 mod codex;
 mod discover;
 mod env;
@@ -2072,12 +2073,15 @@ impl Parser {
                 pending_permission_denial,
                 terminal_permission_denial,
             } => {
-                let mut events = parse_line(line);
+                let mut events = match &mut self.conversation {
+                    Some(Conversation::ClaudeReview(review)) => review.parse(value),
+                    _ => parse::parse_value(value, None),
+                };
                 if more {
                     events.retain(|event| !matches!(event, RunEvent::Finished { .. }));
                 }
                 if terminal_permission_denial.is_none() {
-                    if parse::is_explicit_permission_denial(line) {
+                    if parse::is_explicit_permission_denial(value) {
                         *pending_permission_denial = true;
                     } else if value.get("type").and_then(serde_json::Value::as_str)
                         == Some("assistant")
@@ -2137,6 +2141,12 @@ pub enum RunEvent {
     },
     /// Something the agent said. One per message, not per token.
     Text(String),
+    /// Activity only. A delegated review can replay its narration after
+    /// the corresponding tool call has already been shown live.
+    Progress {
+        text: String,
+        before_tool_id: Option<String>,
+    },
     /// The agent read a message the reader sent while it worked, by
     /// `Run::steer`, as it was sent. It comes where the message landed
     /// among the steps.
@@ -2594,6 +2604,9 @@ impl Run {
             Vec::new()
         };
         let conversation = match spec.backend {
+            Backend::ClaudeCode => Some(Conversation::ClaudeReview(Box::new(
+                claude_review::ClaudeReview::new(spec.claude_prompt(), spec.cwd.clone()),
+            ))),
             Backend::Gemini => Some(Conversation::Gemini(gemini::GeminiHost::new(
                 spec.gemini_prompt(),
             ))),
@@ -2606,7 +2619,7 @@ impl Run {
                 Vec::new(),
                 Vec::new(),
             )),
-            Backend::ClaudeCode | Backend::Codex => None,
+            Backend::Codex => None,
         };
         let mut run = Self::spawn_process(
             spec.backend,
@@ -2619,8 +2632,7 @@ impl Run {
             env_cfg,
             events,
         )?;
-        // The transport needs stdin (ACP for OpenCode, stream-json for Gemini),
-        // but a review has no interactive inputs.
+        // Keep the protocol on stdin, without accepting steers or approvals.
         run.inputs = None;
         Ok(run)
     }

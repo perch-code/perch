@@ -91,7 +91,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// active draft and `Finding` carries `primary_observation_id`.
 /// 34: `AlternateReview` carries `kind` so verification comments appear in
 /// `other_reviews` distinct from independent reports.
-pub const PROTOCOL: u32 = 34;
+/// 35: live agent steps and saved run events carry review progress separately
+/// from the response.
+pub const PROTOCOL: u32 = 35;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

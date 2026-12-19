@@ -242,7 +242,9 @@ pub fn assess_review_capability(
             MIN_CLAUDE_VERSION,
             &[
                 "--print",
+                "--input-format",
                 "--output-format",
+                "--forward-subagent-text",
                 "--effort",
                 "--allowedTools",
                 "--disallowedTools",
@@ -591,7 +593,7 @@ impl ReviewSpec {
         })
     }
 
-    fn claude_args(&self, env: &crate::ResolvedAgentEnv) -> Vec<String> {
+    pub(crate) fn claude_prompt(&self) -> String {
         let target = format!("{}...{}", self.merge_base_sha, self.head_sha);
         let mut prompt = match self.effort {
             Some(effort) => format!("/code-review {} {target}", effort.name()),
@@ -599,11 +601,15 @@ impl ReviewSpec {
         };
         prompt.push_str("\n\n");
         prompt.push_str(&self.review_instructions());
+        prompt
+    }
+
+    fn claude_args(&self, env: &crate::ResolvedAgentEnv) -> Vec<String> {
         // The discussion is outside the checkout, and Claude Code refuses
         // a shell command that reads there unless it is added. Refused, it
         // took the `git diff` chained before it down too.
         let dirs = self.read_dirs();
-        claude_isolation_args(
+        let mut args = claude_isolation_args(
             env,
             &self.cwd,
             &dirs,
@@ -611,8 +617,13 @@ impl ReviewSpec {
             &self.model,
             self.effort,
             ORCHESTRATION_TOOLS,
-            prompt,
-        )
+        );
+        args.extend([
+            "--input-format".into(),
+            "stream-json".into(),
+            "--forward-subagent-text".into(),
+        ]);
+        args
     }
 }
 
@@ -765,7 +776,7 @@ impl ReviewVerificationSpec {
     }
 
     fn claude_args(&self, env: &crate::ResolvedAgentEnv) -> Vec<String> {
-        claude_isolation_args(
+        let mut args = claude_isolation_args(
             env,
             &self.cwd,
             &[],
@@ -773,8 +784,9 @@ impl ReviewVerificationSpec {
             &self.model,
             self.effort,
             &[],
-            self.prompt.clone(),
-        )
+        );
+        args.extend(["--".into(), self.prompt.clone()]);
+        args
     }
 }
 
@@ -866,12 +878,11 @@ fn codex_isolation_args(
     args
 }
 
-/// The whole Claude Code argv for a native review or a verifier: read-only
-/// tools, plus `extra_tools`, then the prompt. `dirs` are readable beside
+/// Claude Code flags shared by a native review and a verifier: read-only
+/// tools, plus `extra_tools`. `dirs` are readable beside
 /// `cwd`, and no more writable than it. Without the sandbox (`sandbox`
 /// false, from `[agent] sandbox`), the git commands lose `--output`
 /// instead (see [`crate::UNSANDBOXED_READ_DENIED`]).
-#[allow(clippy::too_many_arguments)]
 fn claude_isolation_args(
     env: &crate::ResolvedAgentEnv,
     cwd: &Path,
@@ -880,7 +891,6 @@ fn claude_isolation_args(
     model: &str,
     effort: Option<ReviewEffort>,
     extra_tools: &[&str],
-    prompt: String,
 ) -> Vec<String> {
     let (model, speed) = crate::ModelSpeed::split(model);
     let mut args = vec![
@@ -953,8 +963,6 @@ fn claude_isolation_args(
     args.push("--disallowedTools".into());
     args.extend(read_only_denied(sandbox));
     args.extend(private_read_rules(&private_dirs(cwd, dirs)));
-    args.push("--".into());
-    args.push(prompt);
     args
 }
 
@@ -3205,7 +3213,7 @@ mod tests {
         assert!(!cap.available);
         assert!(cap.reason.unwrap().contains("--ignore-rules"));
 
-        let claude_help = "--print --output-format --effort --allowedTools --disallowedTools --permission-prompts --safe-mode --setting-sources --strict-mcp-config --no-session-persistence";
+        let claude_help = "--print --input-format --forward-subagent-text --output-format --effort --allowedTools --disallowedTools --permission-prompts --safe-mode --setting-sources --strict-mcp-config --no-session-persistence";
         assert!(
             assess_review_capability(Backend::ClaudeCode, "2.1.269 (Claude Code)", claude_help)
                 .available
@@ -3238,8 +3246,10 @@ mod tests {
             assert!(!capability.available, "missing {required} must fail closed");
         }
 
-        let claude_help = "--print --output-format --effort --allowedTools --disallowedTools --permission-prompts --safe-mode --setting-sources --strict-mcp-config --no-session-persistence";
+        let claude_help = "--print --input-format --forward-subagent-text --output-format --effort --allowedTools --disallowedTools --permission-prompts --safe-mode --setting-sources --strict-mcp-config --no-session-persistence";
         for required in [
+            "--input-format",
+            "--forward-subagent-text",
             "--allowedTools",
             "--disallowedTools",
             "--permission-prompts",
@@ -3568,20 +3578,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut spec = review_spec(Backend::ClaudeCode, dir.path().into());
         spec.instructions = Some(" --fix\nOnly rfc.md ".into());
-        let args = spec.args();
-        let prompt = args.last().unwrap();
+        let prompt = spec.claude_prompt();
         assert_eq!(
             prompt.lines().next(),
             Some("/code-review high 1111111...2222222")
         );
         assert!(prompt.contains("\n\nInstructions from"));
         assert!(prompt.ends_with(":\n\n--fix\nOnly rfc.md"));
-        assert_eq!(args[args.len() - 2], "--");
+        assert!(!spec.args().iter().any(|arg| arg.contains("--fix")));
 
         spec.instructions = Some("   ".into());
         assert_eq!(
-            spec.args().last().unwrap(),
-            &format!("/code-review high 1111111...2222222\n\n{FINDING_CITATIONS} {CLAUDE_FINDING_CITATIONS}")
+            spec.claude_prompt(),
+            format!("/code-review high 1111111...2222222\n\n{FINDING_CITATIONS} {CLAUDE_FINDING_CITATIONS}")
         );
     }
 
@@ -3591,7 +3600,7 @@ mod tests {
         let mut spec = review_spec(Backend::ClaudeCode, dir.path().into());
         spec.discussion_dir = Some("/perch/context/review-g1".into());
         spec.instructions = Some("Only rfc.md".into());
-        let prompt = spec.args().last().unwrap().clone();
+        let prompt = spec.claude_prompt();
         assert!(prompt.contains(
             "\n\nThe pull request's discussion so far is in /perch/context/review-g1/, INDEX.md first."
         ));
@@ -3601,9 +3610,7 @@ mod tests {
 
         spec.instructions = None;
         assert!(spec
-            .args()
-            .last()
-            .unwrap()
+            .claude_prompt()
             .ends_with("the thread file it was asked in."));
 
         let mut codex = review_spec(Backend::Codex, dir.path().into());
@@ -3639,7 +3646,8 @@ mod tests {
             let prompt = match backend {
                 Backend::OpenCode => spec.opencode_prompt(),
                 Backend::Gemini => spec.gemini_prompt(),
-                Backend::ClaudeCode | Backend::Codex => args.join("\n"),
+                Backend::ClaudeCode => spec.claude_prompt(),
+                Backend::Codex => args.join("\n"),
             };
             assert!(prompt.contains(&clue));
             assert!(prompt.contains("`[^1]: [Title](url)`"));
@@ -3671,7 +3679,8 @@ mod tests {
             let prompt = match backend {
                 Backend::OpenCode => spec.opencode_prompt(),
                 Backend::Gemini => spec.gemini_prompt(),
-                Backend::ClaudeCode | Backend::Codex => args.join("\n"),
+                Backend::ClaudeCode => spec.claude_prompt(),
+                Backend::Codex => args.join("\n"),
             };
             assert!(prompt.contains(&format!("`{shown}/`")));
             assert!(prompt.contains("Search them when relevant"));
@@ -3743,8 +3752,13 @@ mod tests {
     #[test]
     fn claude_uses_local_native_review_and_never_ultra() {
         let dir = tempfile::tempdir().unwrap();
-        let args = review_spec(Backend::ClaudeCode, dir.path().into()).args();
+        let spec = review_spec(Backend::ClaudeCode, dir.path().into());
+        let args = spec.args();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--input-format", "stream-json"]));
         for flag in [
+            "--forward-subagent-text",
             "--safe-mode",
             "--setting-sources",
             "--strict-mcp-config",
@@ -3759,7 +3773,7 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "Task"));
         assert!(args.iter().any(|arg| arg == "Write"));
         assert_eq!(
-            args.last().unwrap().lines().next(),
+            spec.claude_prompt().lines().next(),
             Some("/code-review high 1111111...2222222")
         );
         assert!(!args

@@ -2016,6 +2016,13 @@ impl AppState {
                 model: Some(model.clone()),
             },
             perch_agent::RunEvent::Text(text) => perch_core::RunEvent::Text { text: text.clone() },
+            perch_agent::RunEvent::Progress {
+                text,
+                before_tool_id,
+            } => perch_core::RunEvent::Progress {
+                text: text.clone(),
+                before_tool_id: before_tool_id.clone(),
+            },
             perch_agent::RunEvent::Steered(text) => {
                 perch_core::RunEvent::SteerLanded { text: text.clone() }
             }

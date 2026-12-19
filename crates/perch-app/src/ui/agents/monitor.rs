@@ -1057,9 +1057,34 @@ mod tests {
         settle(&mut h);
         assert!(named(h.root_id(), "Ran git diff main...HEAD").is_some());
 
+        // The review command may replay its words after sending the tools.
+        live.last_event_sequence = 6;
+        app.apply_with_review(
+            crate::backend::Event::AgentRunUpdated {
+                run: Box::new(live.clone()),
+            },
+            review,
+        );
+        app.apply_with_review(
+            crate::backend::Event::AgentStep {
+                run_id: "rev-live".into(),
+                thread_id: String::new(),
+                event: perch_agent::RunEvent::Progress {
+                    text: "Comparing revisions.".into(),
+                    before_tool_id: Some("call-2".into()),
+                },
+            },
+            review,
+        );
+        settle(&mut h);
+        let note = rect(&h, "Comparing revisions.");
+        assert!(note.height() > 0.0);
+        assert!(note.y0 >= rect(&h, "Read src/lib.rs").y1);
+        assert!(note.y1 <= rect(&h, "Ran git diff main...HEAD").y0);
+
         // A terminal transition appends live into the open log.
         live.status = RunStatus::Completed;
-        live.last_event_sequence = 6;
+        live.last_event_sequence = 7;
         app.apply_with_review(
             crate::backend::Event::AgentRunUpdated {
                 run: Box::new(live.clone()),

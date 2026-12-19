@@ -1053,6 +1053,12 @@ pub enum RunEvent {
     Text {
         text: String,
     },
+    /// A task update or narration that does not belong in the answer.
+    /// Late narration may refer to a tool call already in the log.
+    Progress {
+        text: String,
+        before_tool_id: Option<String>,
+    },
     /// The reader told the agent something while it worked.
     Steer {
         text: String,
@@ -1110,6 +1116,7 @@ impl RunEvent {
             Self::State { .. } => "state",
             Self::Started { .. } => "started",
             Self::Text { .. } => "text",
+            Self::Progress { .. } => "progress",
             Self::Steer { .. } => "steer",
             Self::SteerLanded { .. } => "steer_landed",
             Self::ToolCall { .. } => "tool_call",
