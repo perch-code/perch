@@ -1048,9 +1048,8 @@ pub fn close() {
     }
 }
 
-/// Put away the menu `window` has up, as `window` closes. floem disposes
-/// a closing window's signals without removing its views, so the menu's
-/// own cleanup never runs; left open, it would count as up app-wide.
+/// Put the menu away while its close callback can still use the window's
+/// signals. An open menu counts as up across the whole app.
 pub fn window_closed(window: floem::window::WindowId) {
     let host = OPEN.with(|open| open.borrow().clone());
     let Some(host) = host.filter(|h| h.overlay.get().and_then(|o| o.window_id()) == Some(window))
@@ -2233,8 +2232,7 @@ mod tests {
         settle(harness);
     }
 
-    /// A window that closes with a menu up puts it away, since floem runs
-    /// no view cleanups for a closing window.
+    /// A closing window puts its menu away before view cleanup runs.
     #[test]
     fn closing_the_window_puts_its_menu_away() {
         let (mut harness, _) = window_with((20.0, 20.0), (400.0, 300.0), sample);

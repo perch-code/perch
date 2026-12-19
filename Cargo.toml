@@ -263,6 +263,9 @@ incremental = true
 # per-device `Vger`, `MemoryHints::MemoryUsage`, COW `Arc` text layouts, and
 # bounded glyph/SVG caches; and shrunk `ViewState`/`StyleStack`/`StyleReason`,
 # disposal leak fixes, and a 512-line editor `TextLayoutCache` cap.
+# Then a fix for closing a window with a text editor open. View cleanup
+# runs while the window's signals are still live, and the editor skips
+# cleanup if its owner already disposed it.
 # Drop a patch from the branch once upstream merges it; `cargo update -p floem`
 # takes the branch's new head. `floem_renderer` is patched too so that
 # perch-app's own dependency on it resolves to the checkout floem's does,

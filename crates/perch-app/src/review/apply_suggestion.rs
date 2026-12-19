@@ -223,10 +223,8 @@ fn remove() {
     }
 }
 
-/// Let go of the popover when `window`, which has it up, closes. floem
-/// disposes a closing window's signals without removing its views, so the
-/// popover's own cleanup never runs; left here, the next popover would
-/// remove it from another window and reach the closed window's review.
+/// Let go of the popover before the window's review goes away. Otherwise
+/// the next popover could reach the closed window's review.
 pub fn window_closed(window: floem::window::WindowId) {
     let open = OPEN.with(|open| {
         let mut open = open.borrow_mut();
@@ -909,13 +907,12 @@ mod tests {
         settle(&mut harness);
         click(&mut harness, "apply-suggestion");
         assert!(is_open());
+        let editor = named(harness.root_id(), "apply-suggestion-description").unwrap();
         window_closed(harness.window_id());
         assert!(!is_open());
+        drop(harness);
+        assert!(!editor.is_valid());
         close();
-        // A real window closes without removing its views; dropping the
-        // harness would remove them, running the editor's cleanup on the
-        // popover's disposed signals.
-        std::mem::forget(harness);
     }
 
     /// No change, or a thread resolved, leaves the button off; a closed

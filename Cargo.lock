@@ -1078,7 +1078,7 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 [[package]]
 name = "floem"
 version = "0.2.0"
-source = "git+https://github.com/perch-code/floem?branch=perch#7c28e1720d3559e8fcda0e05a727ba196c9ceafd"
+source = "git+https://github.com/perch-code/floem?branch=perch#73cadafc54f956774f66fa7749a0b4cecaf0095b"
 dependencies = [
  "bitflags 2.13.2",
  "clipboard-win",
@@ -1132,7 +1132,7 @@ dependencies = [
 [[package]]
 name = "floem-editor-core"
 version = "0.2.0"
-source = "git+https://github.com/perch-code/floem?branch=perch#7c28e1720d3559e8fcda0e05a727ba196c9ceafd"
+source = "git+https://github.com/perch-code/floem?branch=perch#73cadafc54f956774f66fa7749a0b4cecaf0095b"
 dependencies = [
  "bitflags 2.13.2",
  "itertools",
@@ -1375,7 +1375,7 @@ dependencies = [
 [[package]]
 name = "floem_reactive"
 version = "0.2.0"
-source = "git+https://github.com/perch-code/floem?branch=perch#7c28e1720d3559e8fcda0e05a727ba196c9ceafd"
+source = "git+https://github.com/perch-code/floem?branch=perch#73cadafc54f956774f66fa7749a0b4cecaf0095b"
 dependencies = [
  "parking_lot",
  "rustc-hash 2.1.3",
@@ -1385,7 +1385,7 @@ dependencies = [
 [[package]]
 name = "floem_renderer"
 version = "0.2.0"
-source = "git+https://github.com/perch-code/floem?branch=perch#7c28e1720d3559e8fcda0e05a727ba196c9ceafd"
+source = "git+https://github.com/perch-code/floem?branch=perch#73cadafc54f956774f66fa7749a0b4cecaf0095b"
 dependencies = [
  "floem-winit",
  "fontique",
@@ -1401,7 +1401,7 @@ dependencies = [
 [[package]]
 name = "floem_tiny_skia_renderer"
 version = "0.2.0"
-source = "git+https://github.com/perch-code/floem?branch=perch#7c28e1720d3559e8fcda0e05a727ba196c9ceafd"
+source = "git+https://github.com/perch-code/floem?branch=perch#73cadafc54f956774f66fa7749a0b4cecaf0095b"
 dependencies = [
  "anyhow",
  "floem_renderer",
@@ -1417,7 +1417,7 @@ dependencies = [
 [[package]]
 name = "floem_vger_renderer"
 version = "0.2.0"
-source = "git+https://github.com/perch-code/floem?branch=perch#7c28e1720d3559e8fcda0e05a727ba196c9ceafd"
+source = "git+https://github.com/perch-code/floem?branch=perch#73cadafc54f956774f66fa7749a0b4cecaf0095b"
 dependencies = [
  "anyhow",
  "floem-vger",
@@ -5899,7 +5899,7 @@ dependencies = [
 [[package]]
 name = "ui-events-floem-winit"
 version = "0.2.0"
-source = "git+https://github.com/perch-code/floem?branch=perch#7c28e1720d3559e8fcda0e05a727ba196c9ceafd"
+source = "git+https://github.com/perch-code/floem?branch=perch#73cadafc54f956774f66fa7749a0b4cecaf0095b"
 dependencies = [
  "dpi 0.1.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "floem-winit",
