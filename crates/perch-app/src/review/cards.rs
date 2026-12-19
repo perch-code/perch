@@ -36,6 +36,7 @@ use floem::views::{
     dyn_container, dyn_stack, Container, Decorators, Empty, Label, Overlay, Stack, Tooltip,
     TooltipClass, TooltipExt,
 };
+use perch_core::stored_severity_label as finding_severity_label;
 use perch_core::{
     Anchor, CommentThread, IssueComment, PullEvent, PullEventKind, ReactionGroup, ReactionKind,
     Review,
@@ -5521,17 +5522,6 @@ fn thread_action(label: &'static str, action: impl Fn() + 'static) -> floem::Any
     )
     .style(|s| s.height(24.0).padding_horiz(8.0))
     .into_any()
-}
-
-pub(crate) fn finding_severity_label(severity: perch_core::FindingSeverity) -> &'static str {
-    match severity {
-        perch_core::FindingSeverity::Unknown => "Finding",
-        perch_core::FindingSeverity::Note => "Note",
-        perch_core::FindingSeverity::Low => "Low",
-        perch_core::FindingSeverity::Medium => "Medium",
-        perch_core::FindingSeverity::High => "High",
-        perch_core::FindingSeverity::Critical => "Critical",
-    }
 }
 
 fn short_finding(value: &str) -> String {

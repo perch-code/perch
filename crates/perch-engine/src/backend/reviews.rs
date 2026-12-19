@@ -3082,6 +3082,9 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
     let mut mappings = MappingCache::new(snapshot, &attempt.id).await?;
     let mut claimed = HashSet::new();
     let mut reconciled = Vec::new();
+    // A newer adapter can recover a finished attempt long after the
+    // review's history cutoff. Its findings belong to the original run.
+    let observed_at = || attempt.ended_at.unwrap_or_else(Timestamp::now);
     for reported in &extraction.findings {
         let anchor = review_anchor(snapshot, reported);
         let association = choose_association(
@@ -3095,7 +3098,6 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
         )
         .await?;
         let evidence = finding_evidence(reported, association.note());
-        let now = Timestamp::now();
         let (target, kind, additional_message) = match association {
             Association::Existing { candidate, .. } => {
                 claimed.insert(candidate.finding.id.clone());
@@ -3159,7 +3161,7 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
                 anchor,
                 evidence,
                 additional_message,
-                created_at: now,
+                created_at: observed_at(),
             },
         });
     }
@@ -3222,7 +3224,7 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
                 anchor,
                 evidence,
                 additional_message: None,
-                created_at: Timestamp::now(),
+                created_at: observed_at(),
             },
         });
     }
@@ -4302,6 +4304,7 @@ fn stored_severity(severity: ReviewSeverity) -> perch_core::FindingSeverity {
         ReviewSeverity::Medium => perch_core::FindingSeverity::Medium,
         ReviewSeverity::Low => perch_core::FindingSeverity::Low,
         ReviewSeverity::Info => perch_core::FindingSeverity::Note,
+        ReviewSeverity::Ungraded => perch_core::FindingSeverity::Unknown,
     }
 }
 
@@ -5293,6 +5296,93 @@ mod tests {
             combine_review_instructions(Some("Focus on locks."), Some("Only src/a.rs.")),
             Some("Focus on locks.\n\nOnly src/a.rs.".into())
         );
+    }
+
+    #[tokio::test]
+    async fn recovery_adds_ungraded_findings_to_the_original_review_once() {
+        use super::super::tests::{ctx, nowhere, one_hunk_repo, store_pull};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _rx) = ctx(dir.path(), &nowhere(), &[]);
+        let item = store_pull(&ctx, 77);
+        let repo = dir.path().join("repo");
+        one_hunk_repo(&repo);
+        let CaptureOutcome::Captured(snapshot) = ctx
+            .review_snapshots
+            .capture(SnapshotCapture {
+                snapshot_id: "saved".into(),
+                source_checkout: repo,
+                source_repository: item.repo.to_string(),
+                branch_label: "feature".into(),
+                requested_base: "main".into(),
+                base_rev: "main".into(),
+                include_worktree: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected a snapshot");
+        };
+        let at = snapshot.manifest.captured_at;
+        let choice = ReviewLaunchChoice {
+            backend: AgentBackend::ClaudeCode,
+            model: "test".into(),
+            effort: Some(perch_agent::ReviewEffort::High),
+        };
+        let mut attempt = new_attempt(&ctx, &choice, None, at);
+        attempt.adapter_version = "6".into();
+        let id = attempt.id.clone();
+        let raw = "Second look didn't finish. Showing first-pass findings.\n\n\
+                   1. Ungraded `code.rs:10`: Missing check.\n\n\
+                   2. Ungraded `same.rs:1`: A caller now leaks.";
+        cache(&ctx, |c| {
+            c.admit_review_group(&ReviewAdmission {
+                group_id: "g".into(),
+                snapshot: stored_snapshot(&item.id, &snapshot),
+                attempts: vec![attempt],
+                admitted_at: at,
+                instructions: None,
+            })?;
+            c.transition_reviewer_attempt(&id, ReviewerPhase::Reviewing, at)?;
+            c.save_reviewer_output(&StoredReviewerOutput {
+                attempt_id: id.clone(),
+                output_id: "output".into(),
+                raw_result: raw.into(),
+                diagnostics: Some("unrecognized format".into()),
+                verification_input: Default::default(),
+                saved_at: at,
+            })?;
+            c.ingest_review_output(&ReviewIngestion {
+                attempt_id: id.clone(),
+                output_id: "output".into(),
+                result_kind: ReviewResultKind::Incomplete,
+                observations: vec![],
+                anchor_mappings: vec![],
+                completed_at: at,
+            })?;
+            c.finish_review_group("g", ReviewGroupStatus::Completed, at)
+        })
+        .unwrap();
+
+        recover(&ctx).await;
+        recover(&ctx).await;
+        let group = cache(&ctx, |c| c.load_review_group("g")).unwrap().unwrap();
+        assert_eq!(group.new_findings, 2);
+        assert_eq!(group.ended_at, Some(at));
+        let findings = historical_finding_summaries(&ctx, &group).unwrap();
+        assert_eq!(findings.len(), 2);
+        assert!(findings
+            .iter()
+            .all(|f| f.severity == perch_core::FindingSeverity::Unknown));
+        let saved = cache(&ctx, |c| c.load_reviewer_attempt(&id))
+            .unwrap()
+            .unwrap();
+        assert!(saved.has_incomplete_output());
+        assert_eq!(
+            saved.adapter_version,
+            perch_agent::REVIEW_ADAPTER_VERSION.to_string()
+        );
+        assert_eq!(saved.raw_result.as_deref(), Some(raw));
     }
 
     #[tokio::test]

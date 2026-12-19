@@ -1230,16 +1230,13 @@ pub(crate) fn attempt_summary(summary: &ReviewGroupSummary) -> String {
         .join(" · ")
 }
 
-/// What a finished attempt left unread: its counts cover only what Perch
-/// could read, so an incomplete ingestion must not pass for a quiet review.
-pub(crate) fn unread_summary(summary: &ReviewGroupSummary) -> Option<String> {
+/// A reviewer may have stopped early, or Perch may have been unable to
+/// read its answer. Show the reason alongside any findings we did get.
+pub(crate) fn incomplete_summary(summary: &ReviewGroupSummary) -> Option<String> {
     let lines = summary
         .attempts
         .iter()
-        .filter(|attempt| {
-            attempt.phase == perch_core::ReviewerPhase::Completed
-                && attempt.ingestion_state == perch_core::ReviewIngestionState::Incomplete
-        })
+        .filter(|attempt| attempt.has_incomplete_output())
         .map(|attempt| {
             let backend = backend_label_from_name(&attempt.backend);
             match attempt
@@ -1247,8 +1244,8 @@ pub(crate) fn unread_summary(summary: &ReviewGroupSummary) -> Option<String> {
                 .as_deref()
                 .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
             {
-                Some(reason) => format!("Perch could not read all of {backend}'s output: {reason}"),
-                None => format!("Perch could not read all of {backend}'s output"),
+                Some(reason) => format!("{backend} review incomplete · {reason}"),
+                None => format!("{backend} review incomplete"),
             }
         })
         .collect::<Vec<_>>();
@@ -1587,7 +1584,7 @@ mod tests {
             perch_core::ReviewIngestionState::Complete,
             Some("finding 3 was rejected"),
         )];
-        assert_eq!(unread_summary(&review), None);
+        assert_eq!(incomplete_summary(&review), None);
 
         review.attempts = vec![
             attempt(
@@ -1598,9 +1595,9 @@ mod tests {
             attempt("codex", perch_core::ReviewIngestionState::Incomplete, None),
         ];
         assert_eq!(
-            unread_summary(&review).as_deref(),
+            incomplete_summary(&review).as_deref(),
             Some(
-                "Perch could not read all of Claude's output: the printed findings array was invalid\nPerch could not read all of Codex's output"
+                "Claude review incomplete · the printed findings array was invalid\nCodex review incomplete"
             )
         );
     }

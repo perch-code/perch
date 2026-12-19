@@ -31474,7 +31474,7 @@ mod tests {
     /// A repository at `repo` whose `feature` branch changes line 10 of a
     /// thirty-line `code.rs` from `main`, so its one hunk is lines 7 to 13
     /// on either side, and leaves `same.rs` alone. The merge base and head.
-    fn one_hunk_repo(repo: &Path) -> (String, String) {
+    pub(super) fn one_hunk_repo(repo: &Path) -> (String, String) {
         std::fs::create_dir_all(repo).unwrap();
         git(repo, &["init", "-q", "-b", "main"]);
         let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();

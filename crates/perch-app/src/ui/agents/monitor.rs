@@ -181,13 +181,16 @@ pub fn strip(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl I
 
 type Run = Memo<Option<AgentRunSummary>>;
 
-fn title(review: ReviewState, run: &AgentRunSummary) -> String {
+fn title(review: ReviewState, run: &AgentRunSummary, incomplete: bool) -> String {
     let who = run.backend_label();
     if review
         .approvals
         .with(|pending| pending.iter().any(|p| p.run_id == run.id))
     {
         return format!("{who} is waiting on you");
+    }
+    if incomplete {
+        return format!("{who} · Review incomplete");
     }
     if run.status != AgentRunStatus::Running {
         return format!("{who} · {}", run.status.label());
@@ -210,7 +213,19 @@ fn bar(
     live: Memo<Vec<String>>,
     expanded: Memo<bool>,
 ) -> impl IntoView {
-    let status = Memo::new(move |_| run.with(|r| r.as_ref().map(|r| r.status)));
+    let incomplete = Memo::new(move |_| {
+        run.with(|r| {
+            r.as_ref().is_some_and(|r| {
+                r.status == AgentRunStatus::Completed
+                    && r.purpose == AgentRunPurpose::Review
+                    && r.item_id.as_deref().is_some_and(|item| {
+                        app.review_groups_for(item)
+                            .iter()
+                            .any(|group| super::reviews::run_incomplete(group, r))
+                    })
+            })
+        })
+    });
     let toggle_backend = backend.clone();
     let toggle = move || {
         if expanded.get_untracked() {
@@ -222,8 +237,8 @@ fn bar(
     let toggle = crate::ui::widgets::on_press(
         Stack::horizontal((
             dyn_container(
-                move || status.get(),
-                |status| {
+                move || (run.with(|r| r.as_ref().map(|r| r.status)), incomplete.get()),
+                |(status, incomplete)| {
                     let Some(status) = status else {
                         return Empty::new().into_any();
                     };
@@ -232,10 +247,13 @@ fn bar(
                             .style(|s| s.size(13.0, 13.0))
                             .into_any()
                     } else {
+                        let color = if incomplete {
+                            theme::notice_fg
+                        } else {
+                            status_color(status)
+                        };
                         Container::new(Empty::new().style(move |s| {
-                            s.size(7.0, 7.0)
-                                .border_radius(4.0)
-                                .background(status_color(status)())
+                            s.size(7.0, 7.0).border_radius(4.0).background(color())
                         }))
                         .style(|s| s.size(13.0, 13.0).items_center().justify_center())
                         .into_any()
@@ -244,7 +262,11 @@ fn bar(
             )
             .style(|s| s.flex_shrink(0.0_f32).pointer_events_none()),
             Label::derived(move || {
-                run.with(|r| r.as_ref().map(|r| title(review, r)).unwrap_or_default())
+                run.with(|r| {
+                    r.as_ref()
+                        .map(|r| title(review, r, incomplete.get()))
+                        .unwrap_or_default()
+                })
             })
             .debug_name("agent headline")
             .style(|s| {
@@ -578,6 +600,30 @@ mod tests {
     };
     use crate::ui::drawer::DrawerView;
     use perch_core::RunStatus;
+
+    #[test]
+    fn monitor_shows_an_incomplete_review_only_for_its_own_run() {
+        use super::super::test_support::{review as group, set_reviews};
+        let (mut h, app, state, _) = window();
+        add(
+            app,
+            &[
+                reviewer("partial", "a", RunStatus::Completed, 1),
+                reviewer("done", "b", RunStatus::Completed, 2),
+            ],
+        );
+        state.agent_output.set(Some("partial".into()));
+        settle(&mut h);
+        assert!(shown(&h, "Claude · Completed"));
+        let mut summary = group(1, &["a", "b"]);
+        summary.attempts[0].ingestion_state = perch_core::ReviewIngestionState::Incomplete;
+        set_reviews(app, vec![summary]);
+        settle(&mut h);
+        assert!(shown(&h, "Claude · Review incomplete"));
+        state.agent_output.set(Some("done".into()));
+        settle(&mut h);
+        assert!(shown(&h, "Claude · Completed"));
+    }
 
     #[test]
     fn the_review_can_be_opened_before_its_first_run_and_during_reconciliation() {

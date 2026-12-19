@@ -27,7 +27,8 @@ use crate::{
 /// 4 reads the text `codex exec review` prints, including its clean prose;
 /// 5 reads Claude's numbered-list findings; 6 also accepts a leading
 /// severity badge (such as `🔴 Important` or `🟡 Nit`) before the location.
-pub const REVIEW_ADAPTER_VERSION: u32 = 6;
+/// 7 reads Claude's ungraded first-pass findings.
+pub const REVIEW_ADAPTER_VERSION: u32 = 7;
 pub const REVIEW_OUTPUT_FORMAT_VERSION: u32 = 1;
 
 const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1047,6 +1048,7 @@ pub enum ReviewSeverity {
     Medium,
     Low,
     Info,
+    Ungraded,
 }
 
 impl ReviewSeverity {
@@ -2001,15 +2003,22 @@ fn extract_text_review(raw: &str, manifest: &ReviewManifest) -> ReviewExtraction
 /// an optional severity badge and a backticked `path:line`, then the
 /// summary, then an indented "Failure scenario:" paragraph. Items read as
 /// the array's objects would. A numbered line that does not open with a
-/// location (with at most a recognized severity badge before it) is not a
-/// finding.
+/// location (with at most a recognized severity badge or `Ungraded` before
+/// it) is not a finding.
 fn extract_listed_review(raw: &str, manifest: &ReviewManifest) -> Option<ReviewExtraction> {
+    // The CLI can exit successfully with a partial review. Keep its
+    // warning even if there are no findings in the first pass.
+    const FIRST_PASS: &str = "Second look didn't finish. Showing first-pass findings.";
+    let first_pass = raw.trim_start().starts_with(FIRST_PASS);
     let items = listed_items(raw);
     if items.is_empty() {
-        return None;
+        return first_pass.then(|| ReviewExtraction::incomplete(raw, FIRST_PASS));
     }
     let mut findings = Vec::new();
     let mut diagnostics = Vec::new();
+    if first_pass {
+        diagnostics.push(FIRST_PASS.to_string());
+    }
     for (index, item) in items.into_iter().enumerate() {
         let (file, line) = match parse_location_value(item.location) {
             Ok((file, start, _)) => (file, start),
@@ -2025,9 +2034,25 @@ fn extract_listed_review(raw: &str, manifest: &ReviewManifest) -> Option<ReviewE
         } else {
             (Some(item.summary), item.body, String::new())
         };
+        // A first-pass finding can describe a caller outside the diff.
+        // Keep that reference as prose on a general finding. Only a
+        // validated location in the manifest can become an inline thread.
+        let path = file.trim_start_matches("./");
+        let outside_diff = first_pass
+            && item.severity == Some(ReviewSeverity::Ungraded)
+            && line.is_some_and(|n| n > 0)
+            && !path.is_empty()
+            && !path.contains(['\\', '\0'])
+            && Path::new(path)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+            && !manifest
+                .files
+                .iter()
+                .any(|entry| entry.path == path || entry.old_path.as_deref() == Some(path));
         let reported = ReportedFinding {
-            file: Some(file),
-            line: line.map(i64::from),
+            file: (!outside_diff).then_some(file),
+            line: line.filter(|_| !outside_diff).map(i64::from),
             summary,
             short_summary,
             failure_scenario,
@@ -2038,6 +2063,12 @@ fn extract_listed_review(raw: &str, manifest: &ReviewManifest) -> Option<ReviewE
             Ok(mut finding) => {
                 if let Some(severity) = item.severity {
                     finding.severity = severity;
+                }
+                if outside_diff {
+                    finding.body = format!(
+                        "Reported at `{}` outside the diff.\n\n{}",
+                        item.location, finding.body
+                    );
                 }
                 finding.evidence = EvidenceSpan {
                     start: item.start,
@@ -2156,6 +2187,8 @@ fn listed_item_head(line: &str) -> Option<(Option<ReviewSeverity>, &str, &str)> 
     let trimmed_prefix = prefix.trim().trim_matches('*').trim();
     let severity = if trimmed_prefix.is_empty() {
         None
+    } else if trimmed_prefix.eq_ignore_ascii_case("ungraded") {
+        Some(ReviewSeverity::Ungraded)
     } else {
         Some(ReviewSeverity::parse(trimmed_prefix)?)
     };
@@ -4255,6 +4288,69 @@ mod tests {
         let result = extract_review(Backend::ClaudeCode, prose, &manifest());
         assert!(result.incomplete);
         assert!(result.findings.is_empty());
+    }
+
+    #[test]
+    fn claude_first_pass_keeps_ungraded_findings_and_the_incomplete_review_warning() {
+        // Claude Code 2.1.353 can return this list with a successful exit.
+        let raw = concat!(
+            "Second look didn't finish. Showing first-pass findings.\n\n",
+            "2 findings (2 ungraded):\n\n",
+            "1. Ungraded `src/reader.rs:1380`: An unchanged caller skips cleanup.\n\n",
+            "   Failure scenario: Closing a reader leaks its cache.[^1]\n\n",
+            "   [^1]: [Issue](https://example.com/issue)\n\n",
+            "2. Ungraded `src/lib.rs:4`: A task cancels its siblings.\n\n",
+            "   Failure scenario: One upload fails.\n",
+        );
+        let result = extract_review(Backend::ClaudeCode, raw, &manifest());
+        assert!(result.incomplete && !result.explicit_clean);
+        assert_eq!(
+            result.diagnostics,
+            ["Second look didn't finish. Showing first-pass findings."]
+        );
+        assert_eq!(result.findings.len(), 2);
+        for finding in &result.findings {
+            assert_eq!(finding.severity, ReviewSeverity::Ungraded);
+            assert_eq!(
+                finding.evidence.text,
+                raw[finding.evidence.start..finding.evidence.end]
+            );
+        }
+        let caller = &result.findings[0];
+        assert!(caller.location.is_none());
+        assert_eq!(caller.title, "An unchanged caller skips cleanup.");
+        assert!(caller.body.contains("`src/reader.rs:1380`"));
+        assert!(caller.body.contains("[^1]: [Issue]"));
+        assert!(!caller.evidence.text.contains("2. Ungraded"));
+        let changed = &result.findings[1];
+        assert_eq!(changed.location.as_ref().unwrap().start_line, Some(4));
+        assert_eq!(changed.body, "Failure scenario: One upload fails.");
+
+        let empty = "Second look didn't finish. Showing first-pass findings.\n\nNo findings.";
+        let result = extract_review(Backend::ClaudeCode, empty, &manifest());
+        assert!(result.incomplete && !result.explicit_clean);
+    }
+
+    #[test]
+    fn ungraded_is_a_list_badge_and_does_not_relax_inline_location_checks() {
+        let raw = concat!(
+            "Second look didn't finish. Showing first-pass findings.\n\n",
+            "1. **Ungraded** `deleted.rs:2`: A lost check.\n",
+            "2. 🔴 Important `src/lib.rs:5`: A second problem.\n",
+            "3. Ungraded `src/lib.rs:999`: Past the end.\n",
+            "4. Ungraded `../other.rs:1`: Escapes the snapshot.\n",
+            "5. Check `src/lib.rs:3` before merging.\n",
+        );
+        let result = extract_review(Backend::ClaudeCode, raw, &manifest());
+        assert!(result.incomplete);
+        assert_eq!(result.diagnostics.len(), 3);
+        assert_eq!(result.findings.len(), 2);
+        assert_eq!(result.findings[0].severity, ReviewSeverity::Ungraded);
+        assert_eq!(
+            result.findings[0].location.as_ref().unwrap().side,
+            ReviewSide::Left
+        );
+        assert_eq!(result.findings[1].severity, ReviewSeverity::High);
     }
 
     #[test]

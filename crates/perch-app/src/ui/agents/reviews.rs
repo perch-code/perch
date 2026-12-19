@@ -21,10 +21,11 @@ use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{
     dyn_container, dyn_stack, Container, Decorators, Empty, Label, ScrollExt, Stack,
 };
+use perch_core::stored_severity_label as finding_severity_label;
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
-use crate::review::cards::{finding_severity_label, severity_inks, tip};
+use crate::review::cards::{severity_inks, tip};
 use crate::review::model::{ReviewFindingSummary, ReviewGroupSummary, ReviewState};
 use crate::review::{comment_filter, review_launch, review_menu};
 use crate::state::AppState;
@@ -77,9 +78,19 @@ pub(crate) fn entries(app: AppState, review: ReviewState) -> Vec<AgentReviewRunG
 
 /// Whether any finished attempt in `summary` had unread/incomplete output.
 pub(crate) fn has_incomplete_ingestion(summary: &ReviewGroupSummary) -> bool {
+    summary
+        .attempts
+        .iter()
+        .any(perch_core::ReviewerAttempt::has_incomplete_output)
+}
+
+/// A run can exit successfully with an incomplete review. Match just its
+/// own attempt, even when other reviewers or retries share the group.
+pub(super) fn run_incomplete(summary: &ReviewGroupSummary, run: &AgentRunSummary) -> bool {
     summary.attempts.iter().any(|attempt| {
-        attempt.phase == perch_core::ReviewerPhase::Completed
-            && attempt.ingestion_state == perch_core::ReviewIngestionState::Incomplete
+        (attempt.run_id.as_deref() == Some(run.id.as_str())
+            || run.review_attempt_id.as_deref() == Some(attempt.id.as_str()))
+            && attempt.has_incomplete_output()
     })
 }
 
@@ -111,10 +122,7 @@ pub(crate) fn entry_key(group: &AgentReviewRunGroup) -> String {
             let incomplete = summary
                 .attempts
                 .iter()
-                .filter(|attempt| {
-                    attempt.phase == perch_core::ReviewerPhase::Completed
-                        && attempt.ingestion_state == perch_core::ReviewIngestionState::Incomplete
-                })
+                .filter(|attempt| attempt.has_incomplete_output())
                 .count();
             let g = &summary.group;
             format!(
@@ -255,7 +263,7 @@ pub(crate) fn how_label(
 /// interrupted, or completed with unreadable/incomplete output, once the
 /// review is over.
 pub(crate) fn retryable_attempts(group: &AgentReviewRunGroup) -> Vec<String> {
-    use perch_core::{ReviewIngestionState as I, ReviewerPhase as P};
+    use perch_core::ReviewerPhase as P;
     match &group.summary {
         Some(summary) if summary.group.status.is_active() => Vec::new(),
         Some(summary) => summary
@@ -263,7 +271,7 @@ pub(crate) fn retryable_attempts(group: &AgentReviewRunGroup) -> Vec<String> {
             .iter()
             .filter(|attempt| {
                 matches!(attempt.phase, P::Failed | P::Stopped | P::Interrupted)
-                    || (attempt.phase == P::Completed && attempt.ingestion_state == I::Incomplete)
+                    || attempt.has_incomplete_output()
             })
             .map(|attempt| attempt.id.clone())
             .collect(),
@@ -603,7 +611,7 @@ fn body(
             );
         }
         let notes = [
-            review_launch::unread_summary(summary),
+            review_launch::incomplete_summary(summary),
             has_newer_changes.then(|| "The code has changed since this review.".to_string()),
         ];
         for note in notes.into_iter().flatten() {
@@ -967,14 +975,10 @@ fn reviewers(
     }
     let single = group.runs.len() == 1;
     Stack::vertical_from_iter(group.runs.iter().enumerate().map(|(index, run)| {
-        let incomplete = group.summary.as_ref().is_some_and(|summary| {
-            summary.attempts.iter().any(|attempt| {
-                (attempt.run_id.as_deref() == Some(run.id.as_str())
-                    || run.review_attempt_id.as_deref() == Some(attempt.id.as_str()))
-                    && attempt.phase == perch_core::ReviewerPhase::Completed
-                    && attempt.ingestion_state == perch_core::ReviewIngestionState::Incomplete
-            })
-        });
+        let incomplete = group
+            .summary
+            .as_ref()
+            .is_some_and(|summary| run_incomplete(summary, run));
         let snapshot = (index == 0).then(|| inline_snapshot.clone()).flatten();
         reviewer(
             app,
@@ -1128,7 +1132,7 @@ fn reviewer(
 fn finding_line(body: &str) -> String {
     let line = crate::review::timeline::first_line(body).replace('`', "");
     let line = line.trim_matches(['*', '_']).trim();
-    for word in ["Critical", "High", "Medium", "Low", "Note"] {
+    for word in ["Critical", "High", "Medium", "Low", "Note", "Ungraded"] {
         if let Some(rest) = line.strip_prefix(word) {
             let rest = rest.trim_start_matches(['*', '_']).trim_start();
             if let Some(rest) = rest.strip_prefix('\u{b7}') {
@@ -1190,6 +1194,10 @@ mod tests {
             "Parsing scheduler_options repeats the parse."
         );
         assert_eq!(finding_line("Plain words."), "Plain words.");
+        assert_eq!(
+            finding_line("**Ungraded · Cleanup stops too early.**\n\nMore."),
+            "Cleanup stops too early."
+        );
         assert_eq!(
             finding_line("Why does `fence` take it?"),
             "Why does fence take it?"
@@ -1742,7 +1750,7 @@ mod tests {
         let note = named(harness.root_id(), "agent-review-note").expect("missing unread note");
         assert!(named(
             note,
-            "Perch could not read all of Gemini's output: the reviewer ended without an answer"
+            "Gemini review incomplete · the reviewer ended without an answer"
         )
         .is_some());
         let status = named(harness.root_id(), "agent-review-reviewer-status")

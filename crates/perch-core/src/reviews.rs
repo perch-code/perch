@@ -338,6 +338,14 @@ pub struct ReviewerAttempt {
     pub ended_at: Option<Timestamp>,
 }
 
+impl ReviewerAttempt {
+    /// The process finished, but the review or its extraction was partial.
+    pub fn has_incomplete_output(&self) -> bool {
+        self.phase == ReviewerPhase::Completed
+            && self.ingestion_state == ReviewIngestionState::Incomplete
+    }
+}
+
 pub const MAX_REVIEW_VERIFICATION_FINDINGS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -458,7 +466,8 @@ pub fn stored_severity_label(severity: FindingSeverity) -> &'static str {
         FindingSeverity::High => "High",
         FindingSeverity::Medium => "Medium",
         FindingSeverity::Low => "Low",
-        FindingSeverity::Note | FindingSeverity::Unknown => "Note",
+        FindingSeverity::Note => "Note",
+        FindingSeverity::Unknown => "Ungraded",
     }
 }
 
