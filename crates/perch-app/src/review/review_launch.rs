@@ -20,9 +20,7 @@ use crate::review::model::{
 use crate::state::{AppState, Checked};
 use crate::theme;
 use crate::ui::menu::{Menu, MenuExt};
-use crate::ui::widgets::{
-    checkbox, clickable, editor_box, prose_editor, sidebar_glyph, DISABLED_ALPHA,
-};
+use crate::ui::widgets::{checkbox, clickable, prose_editor, sidebar_glyph, DISABLED_ALPHA};
 
 /// Keep the open item's reviews loaded, and the launcher's choices in step
 /// with what the reviewers support while the Review popover is open.
@@ -259,7 +257,7 @@ pub(crate) fn agents_section(
             },
         ),
         range_row(app, state),
-        instructions_box(state, run),
+        instructions_box(state, run, expanded),
         launch_error(app, state),
         Stack::horizontal((
             dyn_container(
@@ -789,7 +787,7 @@ fn head_picker(state: ReviewState) -> impl IntoView {
 /// What the reviewers should focus on, such as one file of a branch that
 /// carries more. Cmd-Enter runs the review and Escape closes the popover,
 /// as in the summary box.
-fn instructions_box(state: ReviewState, run: Rc<dyn Fn()>) -> impl IntoView {
+fn instructions_box(state: ReviewState, run: Rc<dyn Fn()>, expanded: Memo<bool>) -> impl IntoView {
     use floem::views::editor::command::CommandExecuted;
 
     use crate::review::threads::cmd_enter;
@@ -836,7 +834,7 @@ fn instructions_box(state: ReviewState, run: Rc<dyn Fn()>) -> impl IntoView {
                 .font_size(theme::TEXT_META)
         })
         .debug_name("review-instructions");
-    editor_box(editor, || (64.0, 160.0), true)
+    crate::voice::editor_box(editor, || (64.0, 160.0), move || !expanded.get())
 }
 
 fn launch_error(app: AppState, state: ReviewState) -> impl IntoView {
@@ -1744,6 +1742,9 @@ mod tests {
             .update(|loading| loading.clear());
         settle(&mut harness);
 
+        let mic = rect(&harness, "voice-mic");
+        assert!(mic.height() > 0.0 && mic.y0 >= rect(&harness, "review-instructions").y1);
+        assert!(mic.y1 <= rect(&harness, "run-review").y0);
         let model = rect(&harness, "review-model:claude-code");
         let effort = rect(&harness, "review-effort:claude-code");
         assert!(

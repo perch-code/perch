@@ -9,5 +9,7 @@
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>Perch.icns</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Perch uses the microphone to dictate text into comments, reviews, and prompts.</string>
 </dict>
 </plist>

@@ -16,6 +16,7 @@ flate2 = "1"
 sha2 = "0.10"
 
 [dependencies]
+perch-voice = { path = "../perch-voice" }
 shlex = "2"
 perch-cache = { path = "../perch-cache" }
 perch-core = { path = "../perch-core" }

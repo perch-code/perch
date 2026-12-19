@@ -22,6 +22,7 @@ mod swipes;
 mod theme;
 mod timefmt;
 mod ui;
+mod voice;
 mod windows;
 
 // The engine's modules, at the paths the window has always named them by.
@@ -38,6 +39,13 @@ mod scope_cli;
 mod timeline_cli;
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--speech-worker")) {
+        if let Err(error) = perch_voice::worker::run() {
+            eprintln!("Speech worker failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Perch started by `cargo run` inherits rustup's pin to Perch's own
     // toolchain and the path to that toolchain's cargo, and would hand both
     // to everything it starts in a checkout: agents, git and its hooks, the
@@ -136,6 +144,8 @@ fn main() {
     theme::prefer(preferred);
     theme::set_theme(ui.theme);
     keymap::take_up(&config.keybindings);
+    voice::configure(config.voice);
+    voice::cleanup_models();
 
     windows::load_frame();
 

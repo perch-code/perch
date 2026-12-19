@@ -560,7 +560,9 @@ fn body_editor(
     let focus_mentioner = mentioner.clone();
     let blur_mentioner = mentioner.clone();
     let key_mentioner = mentioner.clone();
-    let tabs = crate::review::markdown_toolbar::Tabs::new(editor.editor(), || false);
+    let tabs = crate::review::markdown_toolbar::Tabs::new(editor.editor(), move || {
+        state.pull_step.with(Option::is_some)
+    });
     let key_tabs = tabs.clone();
     let editor = editor
         .pre_command(move |cmd| {

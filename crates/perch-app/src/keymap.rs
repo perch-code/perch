@@ -243,6 +243,7 @@ actions! {
     TaskList { id: "task_list", title: "Task List", group: Composer, context: Composer, keys: ["super+shift+l"] },
     Suggest { id: "suggest", title: "Suggest a Change", group: Composer, context: Composer, keys: ["super+g"] },
     TogglePreview { id: "toggle_preview", title: "Toggle Preview", group: Composer, context: Composer, keys: ["super+shift+p"] },
+    Dictation { id: "dictation", title: "Voice Input", group: Composer, context: Composer, keys: ["super+shift+d"] },
 }
 
 impl Action {
@@ -395,6 +396,7 @@ impl Action {
             Action::BulletList => "Make the selected lines a list.",
             Action::TaskList => "Make the selected lines a task list.",
             Action::Suggest => "Suggest a change to the lines commented on.",
+            Action::Dictation => "Start or stop dictating into the current draft. Escape cancels.",
             Action::TogglePreview => "Show the comment as it will read, or go back to writing it.",
         }
     }
@@ -496,6 +498,7 @@ impl Keymap {
             Action::GoToWorkspaceSymbol,
             Action::GoToSymbol,
             Action::OpenInBrowser,
+            Action::Dictation,
         ] {
             keymap.bindings[action.index()]
                 .retain(|key| !overrides.iter().any(|(_, keys)| keys.contains(key)));
@@ -698,6 +701,15 @@ mod tests {
         }
         let groups: HashSet<Group> = Action::ALL.iter().map(|a| a.group()).collect();
         assert_eq!(groups.len(), Group::ALL.len());
+    }
+
+    #[test]
+    fn dictation_yields_to_existing_bindings() {
+        let key = press("super+shift+d");
+        assert!(Keymap::defaults().matches(Action::Dictation, &key, true));
+        let keymap = with_bindings("bold = 'super+shift+d'");
+        assert!(keymap.matches(Action::Bold, &key, true));
+        assert!(!keymap.matches(Action::Dictation, &key, true));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::review::review_launch::{action_button, menu_button};
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::menu::Menu;
-use crate::ui::widgets::{editor_box, icon_button, prose_editor, sidebar_glyph};
+use crate::ui::widgets::{icon_button, prose_editor, sidebar_glyph};
 
 /// The branches of the chosen repository, as far as they are known.
 #[derive(Debug, Clone, PartialEq)]
@@ -530,7 +530,7 @@ fn message_box(state: AppState, start: Rc<dyn Fn()>) -> impl IntoView {
             }
         }
     });
-    editor_box(editor, || (120.0, 320.0), true)
+    crate::voice::editor_box(editor, || (120.0, 320.0), || false)
 }
 
 /// The repository chip: every `[[repo]]`, each with a × to take it out,
@@ -791,7 +791,9 @@ mod tests {
         let message = rect("new-work-message");
         let repo = rect("new-work-repo");
         let start = rect("new-work-start");
-        assert!(repo.y0 >= message.y1, "the chips are under the box");
+        let mic = rect("voice-mic");
+        assert!(mic.height() > 0.0 && mic.y0 >= message.y1);
+        assert!(repo.y0 >= mic.y1, "the chips are under the microphone");
         assert!(start.y0 >= repo.y1, "Start is under the chips");
         assert!(start.x1 <= 1100.0, "{start:?}");
         assert!(message.width() <= theme::CONVERSATION_WIDTH + 1.0);

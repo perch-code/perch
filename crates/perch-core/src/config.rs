@@ -115,6 +115,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub ui: UiConfig,
     #[serde(default)]
+    pub voice: VoiceConfig,
+    #[serde(default)]
     pub keybindings: BTreeMap<String, toml::Value>,
     #[serde(default)]
     pub remote: RemoteConfig,
@@ -140,6 +142,7 @@ impl Default for RawConfig {
             lsp: LspConfig::default(),
             display: DisplayConfig::default(),
             ui: UiConfig::default(),
+            voice: VoiceConfig::default(),
             keybindings: BTreeMap::new(),
             remote: RemoteConfig::default(),
             project: Vec::new(),
@@ -164,6 +167,7 @@ impl std::fmt::Debug for RawConfig {
             .field("lsp", &self.lsp)
             .field("display", &self.display)
             .field("ui", &self.ui)
+            .field("voice", &self.voice)
             .field("keybindings", &self.keybindings)
             .field("remote", &self.remote)
             .finish()
@@ -209,14 +213,16 @@ pub struct Config {
     pub display: DisplayConfig,
     /// `[ui]`: how the window looks.
     pub ui: UiConfig,
+    /// `[voice]`: dictation on the machine running the desktop app.
+    pub voice: VoiceConfig,
     /// `[keybindings]`: an action's id to the keys that run it, a string or
     /// a list of strings, `""` or `[]` for none. Kept as raw values and read
     /// by the app, which knows the actions and how keys are written, so one
     /// bad entry is a warning there rather than a refused file here.
     pub keybindings: BTreeMap<String, toml::Value>,
     /// `[remote]`: the engine on another machine the app connects to. The
-    /// client's own, as `[ui]`, `[display]` and `[keybindings]` are: read
-    /// from the file on the machine the window is on, whatever the engine.
+    /// client reads this and the other client tables from the machine
+    /// the window is on, whatever the engine.
     pub remote: RemoteConfig,
 }
 
@@ -269,6 +275,8 @@ pub struct ClientConfig {
     pub display: DisplayConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default)]
     pub keybindings: BTreeMap<String, toml::Value>,
     #[serde(default)]
@@ -363,6 +371,7 @@ impl std::fmt::Debug for Config {
             .field("lsp", &self.lsp)
             .field("display", &self.display)
             .field("ui", &self.ui)
+            .field("voice", &self.voice)
             .field("keybindings", &self.keybindings)
             .field("remote", &self.remote)
             .finish()
@@ -1981,6 +1990,44 @@ impl RemoteConfig {
     }
 }
 
+/// `[voice]` controls local dictation, even in a window connected over SSH.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    pub input_mode: VoiceInputMode,
+    /// The name from the device picker, or None for the system default.
+    pub microphone: Option<String>,
+    pub filter_silence: bool,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            input_mode: VoiceInputMode::Auto,
+            microphone: None,
+            filter_silence: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceInputMode {
+    Auto,
+    Toggle,
+    PushToTalk,
+}
+
+impl VoiceInputMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Toggle => "toggle",
+            Self::PushToTalk => "push_to_talk",
+        }
+    }
+}
+
 /// `[ui]`: how the window looks.
 #[derive(Debug, Clone, Default, serde::Serialize, Deserialize, PartialEq)]
 pub struct UiConfig {
@@ -3360,6 +3407,7 @@ impl RawConfig {
             lsp: self.lsp,
             display: self.display,
             ui: self.ui,
+            voice: self.voice,
             keybindings: self.keybindings,
             remote: self.remote,
         };
@@ -3849,6 +3897,7 @@ impl Config {
             lsp: LspConfig::default(),
             display: DisplayConfig::default(),
             ui: UiConfig::default(),
+            voice: VoiceConfig::default(),
             keybindings: BTreeMap::new(),
             remote: RemoteConfig::default(),
         }
@@ -3903,6 +3952,7 @@ impl Config {
             lsp: self.lsp.clone(),
             display: self.display.clone(),
             ui: self.ui.clone(),
+            voice: self.voice.clone(),
             keybindings: self.keybindings.clone(),
             remote: self.remote.clone(),
         }

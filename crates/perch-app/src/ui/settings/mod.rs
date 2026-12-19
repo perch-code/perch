@@ -22,6 +22,7 @@ mod language_servers;
 mod prompts;
 mod providers;
 mod repositories;
+mod voice;
 mod work;
 
 use std::rc::Rc;
@@ -160,6 +161,7 @@ pub enum Section {
     Environment,
     Appearance,
     KeyboardShortcuts,
+    Voice,
     Agents,
     Prompts,
     Work,
@@ -169,11 +171,12 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Section::General,
         Section::Environment,
         Section::Appearance,
         Section::KeyboardShortcuts,
+        Section::Voice,
         Section::Agents,
         Section::Prompts,
         Section::Work,
@@ -188,6 +191,7 @@ impl Section {
             Section::Environment => "Environment",
             Section::Appearance => "Appearance",
             Section::KeyboardShortcuts => "Keyboard shortcuts",
+            Section::Voice => "Voice",
             Section::Agents => "Agents",
             Section::Prompts => "Prompts",
             Section::Work => "Work",
@@ -203,6 +207,7 @@ impl Section {
             Section::Environment => SidebarIcon::Terminal,
             Section::Appearance => SidebarIcon::Palette,
             Section::KeyboardShortcuts => SidebarIcon::Keyboard,
+            Section::Voice => SidebarIcon::Mic,
             Section::Agents => SidebarIcon::Agents,
             Section::Prompts => SidebarIcon::Pencil,
             Section::Work => SidebarIcon::Branch,
@@ -221,6 +226,7 @@ impl Section {
             Section::Environment => environment::groups(page),
             Section::Appearance => appearance::groups(page),
             Section::KeyboardShortcuts => keyboard::groups(page),
+            Section::Voice => voice::groups(page),
             Section::Agents => agents::groups(page),
             Section::Prompts => prompts::groups(page),
             Section::Work => work::groups(page),
@@ -633,7 +639,11 @@ pub fn key(
         }
         if !settings.query.with_untracked(String::is_empty) {
             settings.query.set(String::new());
-        } else {
+        } else if !settings
+            .page
+            .get_untracked()
+            .is_some_and(|page| crate::voice::key_down(page, key))
+        {
             close(state, true);
         }
         return EventPropagation::Stop;
@@ -2181,6 +2191,8 @@ mod tests {
                     "settings-github-host",
                     "settings-reveal-config",
                     "settings-zoom",
+                    "settings-voice-mode",
+                    "settings-voice-microphone",
                     "settings-agent-model",
                     "settings-codex-binary",
                     "settings-work-approvals",

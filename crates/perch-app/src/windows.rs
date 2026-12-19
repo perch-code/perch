@@ -525,6 +525,7 @@ fn deliver_as_is(app: &Environment, window: WindowId, event: Event) {
             crate::theme::set_theme(config.ui.theme);
             crate::theme::set_code_font_size(config.display.code_font_size);
             crate::keymap::take_up(&config.keybindings);
+            crate::voice::configure(config.voice.clone());
         }
     }
     // A copy, so a window closing while the event is applied does not find
@@ -946,6 +947,7 @@ fn view(
             if let Some(window) = raise_id.window_id() {
                 crate::ui::menu::window_closed(window);
                 crate::review::apply_suggestion::window_closed(window);
+                crate::voice::window_closed(window);
                 crate::review::markdown_toolbar::window_closed(window);
                 crate::review::conversation_find::window_closed(window);
                 crate::review::diagram::window_closed(window);

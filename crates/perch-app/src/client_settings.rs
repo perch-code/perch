@@ -1,4 +1,4 @@
-//! The settings that are the client's, `[ui]`, `[display]`,
+//! The settings that are the client's, `[ui]`, `[display]`, `[voice]`,
 //! `[keybindings]` and `[remote]`, live in this machine's config.toml
 //! whatever the engine. In process that is the engine's file too, and
 //! every write goes through the engine as it always has. With the engine
@@ -162,6 +162,7 @@ pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
     };
     config.ui = local.config.ui.clone();
     config.display = local.config.display.clone();
+    config.voice = local.config.voice.clone();
     config.keybindings = local.config.keybindings.clone();
     config.remote = local.config.remote.clone();
     let config = Some(Arc::new(config));
@@ -316,6 +317,25 @@ mod tests {
         );
         // In process the one file is the engine's, as it always was.
         assert_eq!(route(changes.clone(), false), (Vec::new(), changes));
+    }
+
+    #[test]
+    fn voice_always_uses_the_desktop_microphone_and_preferences() {
+        use perch_core::config::VoiceInputMode;
+
+        let changes = vec![
+            Setting::VoiceInputMode(Some(VoiceInputMode::Toggle)),
+            Setting::VoiceMicrophone(Some("Headset".into())),
+            Setting::VoiceFilterSilence(Some(false)),
+        ];
+        assert_eq!(route(changes.clone(), true), (changes, Vec::new()));
+
+        let desktop = Local::of("[voice]\nmicrophone = \"Headset\"\n".into());
+        let remote = Local::of("[voice]\nmicrophone = \"Host\"\nfilter_silence = false\n".into());
+        let merged = merge(alone("/home/remote/config.toml".into(), &remote), &desktop);
+        assert_eq!(merged.config.unwrap().voice, desktop.config.voice);
+        assert!(merged.present.contains("voice.microphone"));
+        assert!(!merged.present.contains("voice.filter_silence"));
     }
 
     #[test]

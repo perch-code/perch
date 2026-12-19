@@ -173,7 +173,7 @@ fn config_file(page: &Page) -> Row {
 }
 
 /// With the engine on a host, this Mac's own config.toml: where `[ui]`,
-/// `[display]`, `[keybindings]` and `[remote]` are kept.
+/// `[display]`, `[voice]`, `[keybindings]` and `[remote]` are kept.
 fn client_config_file(_page: &Page) -> Row {
     let here = || perch_core::config::config_path();
     let control = move || {
@@ -214,7 +214,7 @@ fn client_config_file(_page: &Page) -> Row {
                     },
                 )
                 .unwrap_or_default();
-            format!("{path}\nAppearance, display and keyboard shortcuts.")
+            format!("{path}\nAppearance, display, voice and keyboard shortcuts.")
         },
         control,
     )

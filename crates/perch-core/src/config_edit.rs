@@ -19,7 +19,7 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Tab
 
 use crate::config::{
     toml_error_line, validate_knowledge_dir, validate_knowledge_repos, Appearance, Approvals,
-    Config, LoadedConfig, PromptKind, RepoConfig, Theme,
+    Config, LoadedConfig, PromptKind, RepoConfig, Theme, VoiceInputMode,
 };
 use crate::credentials::Credentials;
 use crate::id::{ForgeId, HostSpec, RepoKey};
@@ -210,6 +210,9 @@ pub enum Setting {
     CodeFont(Option<String>),
     Zoom(Option<f64>),
     CodeFontSize(Option<f32>),
+    VoiceInputMode(Option<VoiceInputMode>),
+    VoiceMicrophone(Option<String>),
+    VoiceFilterSilence(Option<bool>),
     LspMaxMemoryMb(Option<u64>),
     /// `[keybindings] <action>`: None takes it out, back to the action's
     /// default keys; an empty list writes `[]`, no keys at all; one key is
@@ -239,10 +242,9 @@ pub enum Setting {
     },
 }
 
-/// The tables that are the client's: how its windows look and what its
-/// keys do, and where its engine is. Read from the file on the machine the
-/// window is on, whatever the engine; in process that is the one file.
-pub const CLIENT_TABLES: [&str; 4] = ["ui", "display", "keybindings", "remote"];
+/// Settings the desktop app reads and writes on the machine the window
+/// is on, including when its engine is on another host.
+pub const CLIENT_TABLES: [&str; 5] = ["ui", "display", "voice", "keybindings", "remote"];
 
 impl Setting {
     /// Whether the setting lives in one of [`CLIENT_TABLES`].
@@ -254,6 +256,9 @@ impl Setting {
                 | Setting::CodeFont(_)
                 | Setting::Zoom(_)
                 | Setting::CodeFontSize(_)
+                | Setting::VoiceInputMode(_)
+                | Setting::VoiceMicrophone(_)
+                | Setting::VoiceFilterSilence(_)
                 | Setting::Keybinding { .. }
                 | Setting::RemoteHost(_)
         )
@@ -826,6 +831,15 @@ fn place_of(change: &Setting) -> Result<(Place, Option<Value>), String> {
             };
             (top(&["display"], "code_font_size".into()), value)
         }
+        Setting::VoiceInputMode(mode) => (
+            top(&["voice"], "input_mode".into()),
+            mode.map(|mode| Value::from(mode.name())),
+        ),
+        Setting::VoiceMicrophone(name) => (top(&["voice"], "microphone".into()), string(name)),
+        Setting::VoiceFilterSilence(on) => (
+            top(&["voice"], "filter_silence".into()),
+            on.map(Value::from),
+        ),
         Setting::LspMaxMemoryMb(mb) => (
             top(&["lsp"], "max_memory_mb".into()),
             integer(*mb, "max_memory_mb")?,
@@ -2418,6 +2432,59 @@ mod tests {
         assert!(is_client_key("remote.host"));
         assert!(!is_client_key("agent.codex.binary"));
         assert!(!is_client_key("repo.a/ui.root"));
+    }
+
+    #[test]
+    fn voice_settings_round_trip_and_reset_on_the_client() {
+        use crate::config::VoiceConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "[voice]\n# Local preference\n");
+        let defaults = Config::read(&path).unwrap().voice;
+        assert_eq!(defaults.input_mode, VoiceInputMode::Auto);
+        assert!(defaults.filter_silence);
+        assert!(defaults.microphone.is_none());
+
+        for mode in [
+            VoiceInputMode::Auto,
+            VoiceInputMode::Toggle,
+            VoiceInputMode::PushToTalk,
+        ] {
+            write_client_settings(
+                &path,
+                &[
+                    Setting::VoiceInputMode(Some(mode)),
+                    Setting::VoiceMicrophone(Some("USB Mic".into())),
+                    Setting::VoiceFilterSilence(Some(false)),
+                ],
+            )
+            .unwrap();
+            let config = Config::read(&path).unwrap();
+            assert_eq!(
+                config.to_client_config().voice,
+                VoiceConfig {
+                    input_mode: mode,
+                    microphone: Some("USB Mic".into()),
+                    filter_silence: false,
+                }
+            );
+            assert!(read(&path).contains("# Local preference"));
+            assert!(present_keys(&read(&path), &[])
+                .iter()
+                .all(|key| is_client_key(key)));
+        }
+        write_client_settings(
+            &path,
+            &[
+                Setting::VoiceInputMode(None),
+                Setting::VoiceMicrophone(None),
+                Setting::VoiceFilterSilence(None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(Config::read(&path).unwrap().voice, defaults);
+        assert!(present_keys(&read(&path), &[]).is_empty());
+        assert!(Config::parse_text("[voice]\ninput_mode = \"bad\"").is_err());
     }
 
     #[test]

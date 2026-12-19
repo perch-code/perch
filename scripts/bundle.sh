@@ -43,9 +43,9 @@ cp assets/Perch.icns "$APP/Contents/Resources/Perch.icns"
 # the signed bundle is notarized and stapled.
 IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 if [ "$IDENTITY" = "-" ]; then
-  codesign --force --sign - "$APP"
+  codesign --force --entitlements assets/Perch.entitlements --sign - "$APP"
 else
-  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+  codesign --force --entitlements assets/Perch.entitlements --options runtime --timestamp --sign "$IDENTITY" "$APP"
 fi
 codesign --verify --strict "$APP"
 

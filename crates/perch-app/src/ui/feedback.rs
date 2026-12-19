@@ -36,7 +36,7 @@ use crate::review::timeline::count_of;
 use crate::state::{AppState, Checked, ToastOpen, Tone};
 use crate::theme;
 use crate::ui::widgets::{
-    action_button, checkbox, clickable, editor_box, icon_in, prose_editor, sidebar_glyph,
+    action_button, checkbox, clickable, icon_in, prose_editor, sidebar_glyph,
 };
 
 fn feedback_repo() -> perch_core::RepoKey {
@@ -594,7 +594,7 @@ fn text_box(
     placeholder: String,
     height: (f64, f64),
     debug: &'static str,
-    disabled: impl Fn() -> bool + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
     write: impl Fn(String) + 'static,
 ) -> impl IntoView {
     let editor = prose_editor(initial, placeholder, Some(review.next_token()))
@@ -610,7 +610,7 @@ fn text_box(
                 .set_disabled(disabled())
         })
         .debug_name(debug);
-    editor_box(editor, move || height, true)
+    crate::voice::editor_box(editor, move || height, disabled)
 }
 
 /// A muted line with a dot: the toast being reported, or a note.
@@ -1594,6 +1594,9 @@ mod tests {
         assert!((dropdown.width() - theme::FOOTER_POPOVER_WIDTH).abs() < 1.0);
         assert!(dropdown.height() <= theme::FEEDBACK_DROPDOWN_MAX_HEIGHT + 1.0);
         assert!(shown(&harness, "feedback-form"));
+        let mic = rect(&harness, "voice-mic");
+        assert!(mic.y0 >= rect(&harness, "feedback-body").y1);
+        assert!(dropdown.contains(mic.center()));
         click(&mut harness, "feedback-button");
         assert!(!review.feedback_open.get());
         assert!(
@@ -1837,6 +1840,8 @@ mod tests {
         settle(&mut harness);
         update(app, |d| d.preview.push_str("\n\nEdited."));
         settle(&mut harness);
+        click(&mut harness, "voice-mic");
+        assert!(shown(&harness, "voice-download"));
         click(&mut harness, "feedback-file");
         let sent = sent(&mut commands);
         assert!(
@@ -1848,6 +1853,8 @@ mod tests {
             "{sent:?}"
         );
         assert_eq!(draft_with(app, |d| d.pending), Some(Some(Pending::File)));
+        assert!(!shown(&harness, "voice-download"));
+        assert!(named(harness.root_id(), "voice-mic").unwrap().is_disabled());
     }
 
     #[test]

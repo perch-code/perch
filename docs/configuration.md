@@ -19,8 +19,8 @@ the app-started engine waits with no clients or active or queued agent runs.
 The default is 900 seconds.
 
 In a [remote environment](reference.md#an-engine-on-another-machine), `[ui]`,
-`[display]`, `[keybindings]`, and `[remote]` belong to the desktop app and use
-its local file. The engine reads all other settings (and saved forge tokens in
+`[display]`, `[voice]`, `[keybindings]`, and `[remote]` belong to the desktop app
+and use its local file. The engine reads all other settings (and saved forge tokens in
 `credentials.toml`) from the host. Settings saves each change on the appropriate
 machine. Adding a repository or fixing the host’s token triggers the
 [host checks](reference.md#what-the-app-checks) again.
@@ -37,7 +37,9 @@ These settings require an edit to the engine’s file.
 - `worktrees_dir`, an existing repository’s `github`, `forge`, `path`, or `root`, and a local-only repository’s `name`.
 - `[work] approval_timeout_mins`, each agent’s `env_passthrough`, `env`, and `env_commands`, and `[agent.opencode] respect_user_config`.
 
-Edit `[remote] command` in the desktop machine’s file.
+Edit `[remote] command` in the desktop machine’s file. To change the Voice
+Input shortcut, set `dictation` in `[keybindings]`. Its default is
+`"super+shift+d"` (`Cmd-Shift-D` on macOS or `Ctrl-Shift-D` on Linux).
 
 | Key | Default | What it does |
 |---|---|---|
@@ -91,6 +93,9 @@ Edit `[remote] command` in the desktop machine’s file.
 | `[ui] code_font` | none | Code font off macOS; on macOS code is always SF Mono; applies after a restart |
 | `[display] zoom` | `1.0` | Scales the whole window, `0.75` to `2.0`; applies after a restart |
 | `[display] code_font_size` | `12` | Code font size before zoom, `8` to `32` |
+| `[voice] input_mode` | `"auto"` | How the [dictation shortcut](reference.md#voice-input) works. In `"auto"`, tap to toggle or hold for at least 300 ms to stop on release. Choose `"toggle"` or `"push_to_talk"` for one behavior only. |
+| `[voice] microphone` | system default | Input device name from **Settings → Voice**. Perch uses the system default when the saved device is unavailable. |
+| `[voice] filter_silence` | `true` | Use Silero VAD to skip pauses when transcribing speech. |
 | `clone_root` | `~` | Parent directory for repositories cloned by name or URL on the machine running the engine. Set **Clone into** in Settings → Repositories, for example to `~/Code`. |
 | `worktrees_dir` | `$PERCH_HOME/worktrees` (normally `~/.perch/worktrees`) | Base directory for new Perch-managed branch worktrees. Applies after an engine restart. |
 | `[remote] host` | none | SSH host to use when there is no saved window session (for example `"chris@devbox:2222"`). Perch subsequently reopens each window in its last environment. |

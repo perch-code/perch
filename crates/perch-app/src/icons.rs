@@ -581,6 +581,11 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
             r#"<path d="M8 3.2 V12.8 M3.2 8 H12.8" stroke="{c}" stroke-width="1.4"
                      stroke-linecap="round"/>"#
         ),
+        SidebarIcon::Mic => format!(
+            r#"<g stroke="{c}" stroke-width="1.35" fill="none" stroke-linecap="round">
+               <rect x="5.6" y="1.35" width="4.8" height="8.2" rx="2.4"/>
+               <path d="M3.25 7.2a4.75 4.75 0 0 0 9.5 0M8 12v2.5M5.8 14.5h4.4"/></g>"#
+        ),
         SidebarIcon::Stop => format!(
             r#"<path d="M5.5 4 H10.5 A1.5 1.5 0 0 1 12 5.5 V10.5 A1.5 1.5 0 0 1 10.5 12 H5.5
                        A1.5 1.5 0 0 1 4 10.5 V5.5 A1.5 1.5 0 0 1 5.5 4 Z" fill="{c}"/>"#
@@ -896,6 +901,7 @@ pub enum SidebarIcon {
     Plus,
     /// A filled square: stop.
     Stop,
+    Mic,
     /// Two sparkles: app-wide agent activity.
     Agents,
     /// The CLI's mark in the model picker.
@@ -1062,7 +1068,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 94] = [
+    pub const ALL: [SidebarIcon; 95] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -1132,6 +1138,7 @@ impl SidebarIcon {
         SidebarIcon::Filter,
         SidebarIcon::Plus,
         SidebarIcon::Stop,
+        SidebarIcon::Mic,
         SidebarIcon::Agents,
         SidebarIcon::Agent(perch_agent::Backend::ClaudeCode),
         SidebarIcon::Agent(perch_agent::Backend::Codex),

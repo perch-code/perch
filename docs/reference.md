@@ -743,6 +743,34 @@ asking** restores prompts for code that needs trust. Zoom and code font
 changes take effect after a restart. Settings marks them and offers to restart
 Perch.
 
+### Voice input
+
+Click the microphone in a comment, prompt, review, or description to dictate
+in English. You can also press `Cmd-Shift-D` (`Ctrl-Shift-D` on Linux) while
+writing. Tap again to finish, or hold the shortcut while speaking and release
+it to finish. Each recording lasts up to five minutes. Press `Escape` to
+discard the recording and keep your edits.
+
+Perch inserts the transcript at the caret or replaces the selected text.
+You can keep typing during dictation. Review the draft before sending it or
+use `Cmd-Z` (`Ctrl-Z` on Linux) to undo the insertion.
+
+The first time, Perch asks before installing [Parakeet Unified English
+0.6B](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf)
+and [Silero VAD](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf).
+Perch reuses matching files from T3 Code when available and downloads missing
+files from Hugging Face (about 700 MB for both). The models live in
+`$PERCH_HOME/voice/models/` on your desktop. Removing them in Perch leaves
+T3 Code’s copies in place.
+
+On macOS, grant Perch microphone access when prompted. Dictation works offline
+after setup. Your audio stays on this computer, even in a window connected
+over SSH.
+
+Open **Settings → Voice** to download or delete the models, choose a microphone,
+set how the shortcut works, or turn off silence filtering. To change the
+shortcut itself, find **Voice Input** in **Settings → Keyboard shortcuts**.
+
 ## Keyboard shortcuts
 
 ### Customizing keybindings
@@ -923,6 +951,7 @@ The tables use the same groups and action IDs as Settings.
 | `task_list` | `super+shift+l` | Makes the selected lines a task list |
 | `suggest` | `super+g` | Adds a suggestion, in a comment on lines of code |
 | `toggle_preview` | `super+shift+p` | Switches between Write and Preview |
+| `dictation` | `super+shift+d` | Starts or finishes [voice input](#voice-input) in the focused text box |
 
 ## Starting work
 
@@ -2211,8 +2240,8 @@ and exits 1.
 The host keeps forge credentials (including `$PERCH_HOME/credentials.toml`),
 `perch.db`, repositories, worktrees, and engine settings. It runs Git, language
 servers, and agents, and records approvals. Your desktop draws the windows and
-keeps window positions and the `[ui]`, `[display]`, `[keybindings]`, and
-`[remote]` settings in its local Perch home.
+keeps window positions and the `[ui]`, `[display]`, `[voice]`, `[keybindings]`,
+and `[remote]` settings in its local Perch home.
 
 You can close Perch or put your laptop to sleep during a remote run. The host
 finishes active runs, starts queued ones, polls the inbox, and watches checks.
@@ -2286,8 +2315,8 @@ custom `[remote] command`, it tells you which side needs an update. Click
 **Reconnect** when ready.
 
 In a remote window, repositories, agents and forge settings belong to the
-host. Appearance, display and keyboard shortcuts
-come from the app’s local configuration. **General → Configuration files**
+host. Appearance, display, voice and keyboard shortcuts come from the app’s
+local configuration. **General → Configuration files**
 shows where each file lives. If a file cannot be read, Perch keeps its
 last settings and disables edits to that file. You can still switch the
 window’s environment.

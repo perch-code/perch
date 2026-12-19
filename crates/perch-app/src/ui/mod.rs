@@ -425,6 +425,17 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         agents::monitor::resize_cursor_sheet(state),
     ));
     let root_id = root.view_id();
+    // These overlays cover the composer without closing its OS window.
+    // A model download may continue, but mustn't turn on a hidden mic.
+    floem::reactive::Effect::new(move |_| {
+        if state.settings.open.get()
+            || review.go_to.open.get()
+            || state.open_box.open.get()
+            || state.start_work_confirm.with(Option::is_some)
+        {
+            floem::reactive::Effect::untrack(|| crate::voice::lost_focus(root_id));
+        }
+    });
     #[cfg(not(target_os = "macos"))]
     let ctrl_sides = RwSignal::new([false; 2]);
     let hide_shortcuts = move || {
@@ -540,6 +551,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
             // A key given to a shortcut, still down, comes up elsewhere.
             hide_shortcuts();
             state.settings.let_go();
+            crate::voice::lost_focus(root_id);
             blur_backend.set_window_key(false)
         })
         // A key given to a shortcut coming up, wherever the keyboard is
@@ -552,6 +564,9 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
             move |_, key: &KeyboardEvent| {
                 #[cfg(not(target_os = "macos"))]
                 track_ctrl(state, ctrl_sides, key);
+                if crate::voice::key_up(root_id, key) {
+                    return EventPropagation::Stop;
+                }
                 if state.settings.held.get_untracked() == Some(key.code) {
                     state.settings.let_go();
                 }
@@ -627,6 +642,12 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 // reach what is under it.
                 if state.settings.open.get() {
                     return settings::key(state, cx, key, in_box);
+                }
+                if state.settings.capturing.get_untracked().is_none()
+                    && state.settings.held.get_untracked().is_none()
+                    && crate::voice::key_down(root_id, key)
+                {
+                    return EventPropagation::Stop;
                 }
                 if key.code == Code::Escape
                     && key.modifiers.is_empty()
@@ -2283,7 +2304,7 @@ pub(crate) mod tests {
     }
 
     /// A key as the window receives it.
-    pub(super) fn key(code: Code, key: Key, modifiers: Modifiers) -> floem::event::Event {
+    pub(crate) fn key(code: Code, key: Key, modifiers: Modifiers) -> floem::event::Event {
         floem::event::Event::Key(KeyboardEvent {
             state: KeyState::Down,
             key,
@@ -3443,6 +3464,52 @@ pub(crate) mod tests {
         );
         assert!(harness.is_focused(editor), "the box lost the keyboard");
         assert_eq!(review.review_launcher_instructions.get(), "Please");
+    }
+
+    /// Both editors handle Escape to dismiss their own view. The first
+    /// Escape during voice setup should dismiss only the download prompt.
+    #[test]
+    fn dictation_takes_escape_before_new_work_and_the_review_launcher() {
+        let _keymap =
+            crate::keymap::install(crate::keymap::with_bindings("dictation = 'super+alt+d'"));
+        let (mut harness, app, review) = window_and_state_with_a_file_open();
+        let escape = |harness: &mut HeadlessHarness| {
+            harness.dispatch_event(key(
+                Code::Escape,
+                Key::Named(NamedKey::Escape),
+                Modifiers::empty(),
+            ));
+            harness.rebuild();
+            harness.paint();
+        };
+        let start_and_cancel = |harness: &mut HeadlessHarness| {
+            press(harness, Code::KeyD, "d", OS_MOD | Modifiers::ALT);
+            assert!(named(harness.root_id(), "voice-download").is_some());
+            escape(harness);
+            assert!(named(harness.root_id(), "voice-download").is_none());
+        };
+
+        app.new_work.open.set(true);
+        harness.rebuild();
+        harness.paint();
+        start_and_cancel(&mut harness);
+        assert!(app.new_work.open.get());
+        escape(&mut harness);
+        assert!(!app.new_work.open.get());
+
+        for name in ["review-control", "review-instructions"] {
+            let at = named(harness.root_id(), name)
+                .unwrap()
+                .get_visual_rect_no_clip()
+                .center();
+            harness.click(at.x, at.y);
+            harness.rebuild();
+            harness.paint();
+        }
+        start_and_cancel(&mut harness);
+        assert!(review.review_open.get());
+        escape(&mut harness);
+        assert!(!review.review_open.get());
     }
 
     /// A window key a user binds to a letter is the window's from the

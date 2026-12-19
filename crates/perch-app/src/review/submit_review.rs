@@ -626,7 +626,9 @@ fn review_editor(
     let blur_mentioner = mentioner.clone();
     let key_mentioner = mentioner.clone();
     let key_submit = submit.clone();
-    let tabs = crate::review::markdown_toolbar::Tabs::new(editor.editor(), || false);
+    let tabs = crate::review::markdown_toolbar::Tabs::new(editor.editor(), move || {
+        state.submit_review_pending.with(Option::is_some)
+    });
     let key_tabs = tabs.clone();
     let editor = editor
         // Cmd-Enter submits, before the editor can take it for a line.

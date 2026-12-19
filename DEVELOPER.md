@@ -1,7 +1,10 @@
 # Building from source
 
-You need rustup (the repository pins the toolchain), Python 3 and Xcode's
-command-line tools.
+You need rustup (the repository pins the toolchain), Python 3, CMake and a
+C++ compiler. On macOS install Xcode's command-line tools and CMake.
+On Debian or Ubuntu install `libgtk-3-dev libfontconfig1-dev libasound2-dev
+cmake g++`. Only the desktop app builds the speech library. Its tests use
+a stub worker and need neither a microphone nor downloaded models.
 
 ```bash
 ./scripts/bundle.sh
@@ -46,6 +49,25 @@ engine, builds `perchd` up to four times before the app.
 
 See [How an app gets its
 engines](docs/reference.md#how-an-app-gets-its-engines).
+
+## Local dictation
+
+The desktop downloads the speech models only after confirmation. The
+bundles contain no weights. [Handy's Parakeet GGUF model card](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf)
+lists CC BY 4.0. The [upstream Parakeet model card](https://huggingface.co/nvidia/parakeet-unified-en-0.6b)
+references the NVIDIA Open Model License Agreement.
+
+To exercise the real worker offline, install the models in **Settings → Voice**
+and use a short English speech sample. The sample must be mono 16 kHz
+little-endian float PCM.
+
+```sh
+PERCH_ENGINES=none cargo build -p perch-app
+PERCH_BIN="$PWD/target/debug/perch" \
+  PERCH_MODELS="${PERCH_HOME:-$HOME/.perch}/voice/models" \
+  PERCH_SAMPLE="$PWD/sentence.pcm" \
+  cargo test -p perch-voice real_worker -- --ignored
+```
 
 ## README animation
 

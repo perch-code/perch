@@ -690,16 +690,9 @@ impl Tabs {
             });
         let editor = self.editor.clone();
         let original = self.original.clone();
+        let (write, voice) = crate::voice::attach(write, &editor);
         Stack::vertical((
-            bar(
-                state,
-                self.editor.clone(),
-                previewing,
-                self.original.clone(),
-                title,
-                end,
-                gap,
-            ),
+            bar(state, self, title, end, gap, voice),
             write,
             preview(
                 state,
@@ -723,13 +716,15 @@ impl Tabs {
 /// has it. `title` sits after the tabs and `end` after the styles.
 fn bar(
     state: ReviewState,
-    editor: Editor,
-    previewing: RwSignal<bool>,
-    original: Option<suggestion::OriginalAt>,
+    tabs: &Tabs,
     title: impl IntoView + 'static,
     end: impl IntoView + 'static,
     gap: f64,
+    voice: impl IntoView + 'static,
 ) -> impl IntoView {
+    let editor = tabs.editor.clone();
+    let previewing = tabs.previewing;
+    let original = tabs.original.clone();
     let tab_editor = editor.clone();
     let suggest_editor = editor.clone();
     let tab = move |label: &'static str, preview: bool| {
@@ -847,6 +842,8 @@ fn bar(
             button(Format::NumberedList),
             button(Format::BulletList),
             button(Format::TaskList),
+            rule(),
+            voice,
         ))
         .debug_name("composer-formats")
         // On a card too narrow for the row, the styles wrap under

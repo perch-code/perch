@@ -27,7 +27,7 @@ use crate::review::model::ReviewState;
 use crate::review::suggestion::{headline_for, Commit, Original};
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::{self, action_button, editor_box, icon_action, prose_editor};
+use crate::ui::widgets::{self, action_button, icon_action, prose_editor};
 
 /// The popover's width, GitHub's.
 const WIDTH: f64 = 400.0;
@@ -252,10 +252,14 @@ fn place(trigger: Rect, size: Size, window: Size) -> (f64, f64) {
         .max(EDGE);
     let below = trigger.y1 + GAP;
     let above = trigger.y0 - GAP - size.height;
-    let y = if below + size.height <= window.height - EDGE || above < EDGE {
+    let y = if below + size.height <= window.height - EDGE {
         below
-    } else {
+    } else if above >= EDGE {
         above
+    } else {
+        // The draft or the voice setup prompt grew past the space on
+        // either side. Let the popover cover its button to keep it in view.
+        (window.height - EDGE - size.height).max(EDGE)
     };
     (x, y)
 }
@@ -404,10 +408,10 @@ fn popover(
                 .set_disabled(pending())
         })
         .debug_name("apply-suggestion-description");
-    let description = editor_box(
+    let description = crate::voice::editor_box(
         editor,
         || (theme::COMPOSER_MIN_HEIGHT, theme::COMPOSER_GROWN_HEIGHT),
-        true,
+        pending,
     );
 
     let error = dyn_container(
@@ -449,11 +453,9 @@ fn popover(
     let panel = panel
         .on_event_stop(el::PointerDown, |_, _| {})
         .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-            if measured.get_untracked().is_none() {
-                let size = panel_id.get_layout_rect().size();
-                if size.width > 0.0 && size.height > 0.0 {
-                    measured.set(Some(size));
-                }
+            let size = panel_id.get_layout_rect().size();
+            if size.width > 0.0 && size.height > 0.0 && measured.get_untracked() != Some(size) {
+                measured.set(Some(size));
             }
         })
         .debug_name("apply-suggestion-popover")
@@ -479,6 +481,33 @@ fn popover(
     let root_id = root.id();
     root.on_event_stop(el::PointerDown, |_, _| close())
         .on_event_stop(el::PointerWheel, |_, _| {})
+        // This overlay is outside the main window view's key handlers.
+        .on_event_with_config(
+            el::KeyDown,
+            floem::context::EventCallbackConfig {
+                phases: floem::context::Phases::CAPTURE_AND_TARGET,
+            },
+            move |_, key: &KeyboardEvent| {
+                if crate::voice::key_down(root_id, key) {
+                    EventPropagation::Stop
+                } else {
+                    EventPropagation::Continue
+                }
+            },
+        )
+        .on_event_with_config(
+            el::KeyUp,
+            floem::context::EventCallbackConfig {
+                phases: floem::context::Phases::CAPTURE_AND_TARGET,
+            },
+            move |_, key: &KeyboardEvent| {
+                if crate::voice::key_up(root_id, key) {
+                    EventPropagation::Stop
+                } else {
+                    EventPropagation::Continue
+                }
+            },
+        )
         .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
             if key.code == Code::Escape && key.modifiers.is_empty() {
                 close();
@@ -527,6 +556,7 @@ mod tests {
     use crate::backend::Command;
     use crate::review::threads::ThreadFace;
     use crate::state::AppState;
+    use crate::ui::tests::key;
 
     fn named(id: ViewId, name: &str) -> Option<ViewId> {
         if id.debug_name().split_whitespace().any(|part| part == name) {
@@ -671,6 +701,9 @@ mod tests {
         );
         let popover = named(harness.root_id(), "apply-suggestion-popover").unwrap();
         let button = named(harness.root_id(), "apply-suggestion").unwrap();
+        let mic = named(popover, "voice-mic")
+            .unwrap()
+            .get_visual_rect_no_clip();
         let (panel, under) = (
             popover.get_visual_rect_no_clip(),
             button.get_visual_rect_no_clip(),
@@ -681,17 +714,14 @@ mod tests {
             "hung from the button's right edge"
         );
         assert!(panel.y0 >= under.y1, "under the button");
+        assert!(panel.contains(mic.center()));
 
         // Enter in the message commits, as on github.com.
-        harness.dispatch_event(floem::event::Event::Key(KeyboardEvent {
-            state: KeyState::Down,
-            key: Key::Named(NamedKey::Enter),
-            code: Code::Enter,
-            location: Default::default(),
-            modifiers: Modifiers::empty(),
-            repeat: false,
-            is_composing: false,
-        }));
+        harness.dispatch_event(key(
+            Code::Enter,
+            Key::Named(NamedKey::Enter),
+            Modifiers::empty(),
+        ));
         settle(&mut harness);
         let token = match commands.try_recv() {
             Ok(Command::CommitSuggestion {
@@ -812,9 +842,10 @@ mod tests {
         assert!(named(harness.root_id(), "apply-suggestion").is_none());
     }
 
-    /// A press outside or Escape puts it away before anything is sent.
+    /// The overlay takes the keyboard itself, including the dictation
+    /// shortcut and the Escape that dismisses voice setup.
     #[test]
-    fn a_press_outside_puts_the_popover_away() {
+    fn dictation_in_the_suggestion_description_keeps_the_popover_open() {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = state_with_suggestion("```suggestion\nlet c = 3;\n```");
@@ -829,7 +860,30 @@ mod tests {
         let mut harness = HeadlessHarness::new_with_size(root, view, 1000.0, 800.0);
         settle(&mut harness);
         click(&mut harness, "apply-suggestion");
+        let dictate = || {
+            key(
+                Code::KeyD,
+                Key::Character("D".into()),
+                crate::ui::OS_MOD | Modifiers::SHIFT,
+            )
+        };
+        // The single-line commit title has focus initially.
+        harness.dispatch_event(dictate());
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "voice-download").is_none());
+        click(&mut harness, "apply-suggestion-description");
+        harness.dispatch_event(dictate());
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "voice-download").is_some());
+        harness.dispatch_event(key(
+            Code::Escape,
+            Key::Named(NamedKey::Escape),
+            Modifiers::empty(),
+        ));
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "voice-download").is_none());
         assert!(is_open());
+        // A press outside still puts it away without committing.
         harness.click(5.0, 790.0);
         settle(&mut harness);
         assert!(!is_open());
@@ -984,6 +1038,12 @@ mod tests {
             place(low, size, window),
             (420.0, 456.0),
             "above without room below"
+        );
+        let middle = Rect::new(700.0, 370.0, 820.0, 400.0);
+        let grown = Size::new(400.0, 420.0);
+        assert_eq!(
+            place(middle, grown, window).1 + grown.height,
+            window.height - EDGE
         );
     }
 }

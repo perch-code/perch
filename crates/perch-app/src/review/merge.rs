@@ -31,8 +31,8 @@ use crate::state::{AppState, Checked};
 use crate::theme;
 use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::widgets::{
-    action_button, checkbox, clickable, editor_box, error_line, open_in_browser, prose_editor,
-    sidebar_glyph, state_glyph,
+    action_button, checkbox, clickable, error_line, open_in_browser, prose_editor, sidebar_glyph,
+    state_glyph,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1126,7 +1126,7 @@ fn confirmation_controls(
     );
 
     let fields = if with_message {
-        message_fields(message).into_any()
+        message_fields(state, message).into_any()
     } else {
         Empty::new().into_any()
     };
@@ -1151,7 +1151,7 @@ fn confirmation_controls(
 }
 
 /// The commit's title and description, as GitHub's merge box has them.
-fn message_fields(message: MessageDraft) -> impl IntoView {
+fn message_fields(state: ReviewState, message: MessageDraft) -> impl IntoView {
     let title = TextInput::new(message.title)
         .placeholder("Commit title")
         .debug_name("merge-commit-title")
@@ -1184,10 +1184,10 @@ fn message_fields(message: MessageDraft) -> impl IntoView {
                 .font_size(theme::TEXT_BODY)
         })
         .debug_name("merge-commit-body");
-    let body = editor_box(
+    let body = crate::voice::editor_box(
         editor,
         || (theme::COMPOSER_MIN_HEIGHT, theme::COMPOSER_GROWN_HEIGHT),
-        true,
+        move || state.merge_pending.get(),
     );
 
     Stack::vertical((title, body)).style(|s| s.flex_col().width_full().gap(8.0))
@@ -2499,6 +2499,7 @@ mod tests {
         press(&mut harness, "merge-action:Squash-and-merge");
         assert!(named(harness.root_id(), "merge-commit-title").is_some());
         assert!(named(harness.root_id(), "merge-commit-body").is_some());
+        assert!(named(harness.root_id(), "voice-mic").is_some());
         assert_eq!(message.title.get_untracked(), "Merge support (#42)");
         assert_eq!(message.body.get_untracked(), "* Add the merge box");
 
