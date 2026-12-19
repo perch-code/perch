@@ -18,7 +18,7 @@ made Perch to combine them into one native application.
 ## Install
 
 Perch runs on macOS (Apple Silicon or Intel) and Linux (x86_64 or arm64,
-glibc 2.35+, GTK 3). Install Git on the machine with your checkout.
+glibc 2.35+, GTK 3).
 
 ```sh
 curl -fsSL https://perch.chat/install.sh | sh
