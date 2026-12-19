@@ -29,6 +29,7 @@ use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
 use crate::review::cards;
 use crate::review::code_refs::{written_place, Refs};
+use crate::review::markdown::{self, BodyKind};
 use crate::review::model::ReviewState;
 use crate::review::picture::Drawing;
 use crate::review::threads::{steps_summary, worked_for};
@@ -822,7 +823,7 @@ pub fn timeline(
 }
 
 fn note_view(state: ReviewState, text: &str) -> floem::AnyView {
-    Container::new(crate::review::markdown::render_linked(text, state))
+    Container::new(markdown::render_linked_as(text, state, BodyKind::Agent))
         .debug_name("run-note")
         .style(|s| s.width_full().min_width(0.0))
         .into_any()
@@ -844,7 +845,7 @@ fn steer_view(state: ReviewState, text: &str, unread: bool, place: Place) -> flo
                 .color(theme::fg_muted())
                 .selectable(false)
         }),
-        Container::new(crate::review::markdown::render_linked(text, state))
+        Container::new(markdown::render_linked(text, state))
             .style(|s| s.width_full().min_width(0.0)),
         match caption {
             Some(caption) => Label::derived(move || caption.to_string())

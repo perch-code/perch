@@ -24,6 +24,7 @@ use floem::views::{dyn_container, Container, Decorators, Empty, Label, Scroll, S
 use crate::icons::SidebarIcon;
 use crate::keymap::{self, Action};
 use crate::review::cards::tip_with;
+use crate::review::markdown::{self, BodyKind};
 use crate::review::model::ReviewState;
 use crate::review::suggestion::{self, Original};
 use crate::theme;
@@ -885,10 +886,10 @@ fn preview(
                     .style(|s| s.font_size(theme::TEXT_BODY).color(theme::fg_muted()))
                     .into_any()
             } else if let Some(original) = original.as_ref() {
-                crate::review::markdown::render_suggesting(&body, state, original.clone(), None)
+                markdown::render_suggesting(&body, state, BodyKind::Comment, original.clone(), None)
                     .into_any()
             } else {
-                crate::review::markdown::render_linked(&body, state).into_any()
+                markdown::render_linked(&body, state).into_any()
             };
             let shortest = height();
             Scroll::new(

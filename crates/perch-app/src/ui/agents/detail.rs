@@ -842,7 +842,7 @@ fn result_content(
                     .border_color(outcome_color().with_alpha(0.30))
                     .border_radius(theme::RADIUS)
             }),
-            crate::review::markdown::render_in(&result, &repository, app.forge_routing()),
+            crate::review::markdown::render_agent_in(&result, &repository, app.forge_routing()),
         ))
         .style(|s| s.flex_col().width_full().gap(12.0))
         .into_any(),
@@ -864,7 +864,8 @@ fn result_content(
         .into_any(),
         (None, true) => Empty::new().into_any(),
         (None, false) => {
-            crate::review::markdown::render_in(&result, &repository, app.forge_routing()).into_any()
+            crate::review::markdown::render_agent_in(&result, &repository, app.forge_routing())
+                .into_any()
         }
     };
     let content = if let Some(message) = incomplete {

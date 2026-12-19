@@ -6194,12 +6194,12 @@ mod window {
         let live = stacked(state);
         let card = CardId::Thread("t1".into());
 
-        // A hundred-line answer does not scroll inside its card: the card
-        // is as tall as every line, and the document gives it the rows.
+        // Use hard Markdown breaks so the answer has a hundred lines at
+        // any width. The document gives the card room for every line.
         let answer = (0..100)
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("  \n");
         let thread = thread_with("t1", 5, 7, &["why?", &answer]);
         state.set_comment_threads(Arc::new(vec![thread]));
         harness.rebuild();

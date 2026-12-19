@@ -94,10 +94,22 @@ const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_GFM)
     .union(Options::ENABLE_MATH);
 
+/// Comments and descriptions follow the forge's line breaks. Agents often
+/// wrap the Markdown source to a column limit, including long link targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BodyKind {
+    Comment,
+    Document,
+    Agent,
+}
+
 /// A run of text with the styles that apply to it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Span {
     pub text: String,
+    /// A soft break in agent prose. Keep the newline for recognising
+    /// final lines of references, then draw it as a space.
+    pub soft_break: bool,
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
@@ -265,9 +277,19 @@ pub(super) fn parse_sourced_with(
     links: &Links,
     commits: &[String],
 ) -> Vec<(Block, Vec<Range<usize>>)> {
+    parse_sourced_as(text, links, commits, BodyKind::Comment)
+}
+
+fn parse_sourced_as(
+    text: &str,
+    links: &Links,
+    commits: &[String],
+    kind: BodyKind,
+) -> Vec<(Block, Vec<Range<usize>>)> {
     let mut builder = Builder {
         links,
         commits,
+        reflow: kind == BodyKind::Agent,
         events: Events::new(text),
         numbers: Vec::new(),
         definitions: HashMap::new(),
@@ -396,6 +418,7 @@ impl<'a> Iterator for Events<'a> {
 
 struct Builder<'a> {
     events: Events<'a>,
+    reflow: bool,
     /// The repository a bare `#12` is an issue of.
     links: &'a Links,
     /// The commits a bare SHA may name, in full.
@@ -547,10 +570,12 @@ fn push_text(spans: &mut Vec<Span>, style: &Span, text: &str) {
         return;
     }
     match spans.last_mut() {
-        // Two footnote numbers side by side stay two, not "12", and a
-        // picture's alt or a citation stays its own.
+        // Two footnote numbers side by side stay two, not "12". Keep
+        // soft breaks separate so only the newline becomes a space.
         Some(last)
-            if !style.footnote
+            if !last.soft_break
+                && !style.soft_break
+                && !style.footnote
                 && style.citation.is_none()
                 && last.citation.is_none()
                 && style.image.is_none()
@@ -882,6 +907,21 @@ impl<'a> Builder<'a> {
                 style.links.pop();
             }
             Event::End(TagEnd::Image) => {}
+            // An agent wraps its Markdown source to a column, so a newline
+            // there is a space. One straight after a `<br>` adds nothing
+            // to the break already made.
+            Event::SoftBreak if self.reflow => {
+                let broken = spans
+                    .last()
+                    .is_some_and(|last| !last.soft_break && last.text.ends_with('\n'));
+                if !broken {
+                    spans.push(Span {
+                        text: "\n".into(),
+                        soft_break: true,
+                        ..style.span()
+                    });
+                }
+            }
             // A newline in an issue or a comment is a line break on
             // GitHub, not a space: people write "**Steps**\n1. do this"
             // and mean it.
@@ -1149,6 +1189,8 @@ fn is_display(span: &Span) -> bool {
 fn shown(span: &Span) -> &str {
     if span.math.is_some() || span.citation.is_some() {
         ""
+    } else if span.soft_break {
+        " "
     } else {
         &span.text
     }
@@ -2145,8 +2187,23 @@ fn strip_trailing_link_boundary(prefix: &mut Vec<Span>, link_count: usize) -> bo
                 break;
             }
         }
-        if after_nl_empty {
-            trim_end_whitespace(prefix);
+        // A soft break in agent prose is only where the source wrapped:
+        // "Defined in\n[builder.rs](..)" is one sentence. It sets links
+        // apart only after a finished sentence or a citation.
+        let wrapped = prefix
+            .iter()
+            .rev()
+            .find(|s| s.text.contains('\n'))
+            .is_some_and(|s| s.soft_break);
+        let mut probe = prefix.clone();
+        trim_end_whitespace(&mut probe);
+        let mid_sentence = wrapped
+            && !probe.last().is_some_and(|s| {
+                s.citation.is_some()
+                    || (is_plain_text_span(s) && ends_with_sentence_boundary(&s.text))
+            });
+        if after_nl_empty && !mid_sentence {
+            *prefix = probe;
             return true;
         }
     }
@@ -2564,19 +2621,27 @@ fn mentions<'t>(text: &'t str, host: &str) -> Vec<(&'t str, Option<String>)> {
     )
 }
 
-/// The blocks, stacked, at the body size, with `#12` linked to `repo`'s
+fn parse_body(text: &str, links: &Links, commits: &[String], kind: BodyKind) -> Vec<Block> {
+    parse_sourced_as(text, links, commits, kind)
+        .into_iter()
+        .map(|(block, _)| block)
+        .collect()
+}
+
+/// An agent's response in the Agents tab, with `#12` linked to `repo`'s
 /// issue or pull request.
-pub fn render_in(text: &str, repo: &str, routing: crate::state::ForgeRouting) -> impl IntoView {
+pub fn render_agent_in(
+    text: &str,
+    repo: &str,
+    routing: crate::state::ForgeRouting,
+) -> impl IntoView {
     let repo: Option<perch_core::RepoKey> = repo.parse().ok();
     let text: std::sync::Arc<str> = std::sync::Arc::from(text);
     let links = Memo::new(move |_| Links::new(repo.clone(), Some(routing)));
     floem::views::dyn_container(
         move || links.get(),
         move |links| {
-            let blocks = parse_sourced_with(&text, &links, &[])
-                .into_iter()
-                .map(|(block, _)| block)
-                .collect();
+            let blocks = parse_body(&text, &links, &[], BodyKind::Agent);
             render_blocks_for(blocks, theme::TEXT_BODY, Some(routing))
         },
     )
@@ -2584,14 +2649,13 @@ pub fn render_in(text: &str, repo: &str, routing: crate::state::ForgeRouting) ->
 }
 
 /// The blocks, stacked, at the body size, with the files, lines and
-/// symbols of the review's worktree they name linked to Code. The same
-/// as `render_in` for an item with no checkout.
+/// symbols of the review's worktree they name linked to Code.
 ///
 /// Text drawn before the files are known, as an issue's is before the
 /// default branch it reads is here, is drawn again once they are, so the
 /// paths in it link then.
 pub fn render_linked(text: &str, state: ReviewState) -> AnyView {
-    render_linked_as(text, state, false)
+    render_linked_as(text, state, BodyKind::Comment)
 }
 
 /// The same, as a document: a description's text, under the item's own
@@ -2599,25 +2663,25 @@ pub fn render_linked(text: &str, state: ReviewState) -> AnyView {
 /// than by Codex's scale, so the title stays the one loud line, and its
 /// tables are rows ruled by hairlines with no box round them.
 pub fn render_document(text: &str, state: ReviewState) -> AnyView {
-    render_linked_as(text, state, true)
+    render_linked_as(text, state, BodyKind::Document)
 }
 
-fn render_linked_as(text: &str, state: ReviewState, quiet: bool) -> AnyView {
+pub(super) fn render_linked_as(text: &str, state: ReviewState, kind: BodyKind) -> AnyView {
     let linkable = move || state.files_root().is_some() && state.tree.with(|t| !t.is_empty());
     if floem::reactive::Effect::untrack(linkable) {
-        return linked_body(text, state, quiet);
+        return linked_body(text, state, kind);
     }
     let text = text.to_string();
     let known = Memo::new(move |_| linkable());
     floem::views::dyn_container(
         move || known.get(),
-        move |_| linked_body(&text, state, quiet),
+        move |_| linked_body(&text, state, kind),
     )
     .style(|s| s.width_full())
     .into_any()
 }
 
-fn linked_body(text: &str, state: ReviewState, quiet: bool) -> AnyView {
+fn linked_body(text: &str, state: ReviewState, kind: BodyKind) -> AnyView {
     let ctx = Ctx {
         size: theme::TEXT_BODY,
         color: theme::fg,
@@ -2625,10 +2689,10 @@ fn linked_body(text: &str, state: ReviewState, quiet: bool) -> AnyView {
         refs: Refs::of(state),
         routing: state.forge_routing,
         foot: None,
-        quiet,
+        quiet: kind == BodyKind::Document,
         hovered_citation: Some(RwSignal::new(None)),
     };
-    passage(review_body(text, state, move |blocks| {
+    passage(review_body(text, state, kind, move |blocks| {
         stack(blocks, ctx.clone())
     }))
     .into_any()
@@ -2642,6 +2706,7 @@ fn linked_body(text: &str, state: ReviewState, quiet: bool) -> AnyView {
 fn review_body(
     text: &str,
     state: ReviewState,
+    kind: BodyKind,
     draw: impl Fn(Vec<Block>) -> AnyView + 'static,
 ) -> AnyView {
     let named = linked_commits(text, state);
@@ -2654,10 +2719,7 @@ fn review_body(
     floem::views::dyn_container(
         move || key.get(),
         move |(links, commits)| {
-            let blocks = parse_sourced_with(&text, &links, &commits)
-                .into_iter()
-                .map(|(block, _)| block)
-                .collect();
+            let blocks = parse_body(&text, &links, &commits, kind);
             draw(blocks)
         },
     )
@@ -2814,9 +2876,10 @@ impl Foot {
 /// [`render_linked`] for a comment on lines, where a `suggestion` fence
 /// is a suggested change to them, drawn against `original`, the lines
 /// as they are, when those are known, with `foot` under each.
-pub fn render_suggesting(
+pub(super) fn render_suggesting(
     text: &str,
     state: ReviewState,
+    body_kind: BodyKind,
     original: OriginalAt,
     foot: Option<Foot>,
 ) -> impl IntoView {
@@ -2864,10 +2927,7 @@ pub fn render_suggesting(
     let body = floem::views::dyn_container(
         move || key.get(),
         move |(links, commits, kind, originals)| {
-            let blocks: Vec<Block> = parse_sourced_with(&text, &links, &commits)
-                .into_iter()
-                .map(|(block, _)| block)
-                .collect();
+            let blocks = parse_body(&text, &links, &commits, body_kind);
             let blocks = suggesting(blocks, kind, &|range| {
                 originals
                     .iter()
@@ -4318,7 +4378,7 @@ fn layout(
             continue;
         }
         let start = text.len();
-        text.push_str(&span.text);
+        text.push_str(shown(span));
         let range = start..text.len();
         if range.is_empty() {
             continue;
@@ -4428,7 +4488,7 @@ fn layout_attrs(
             continue;
         }
         let start = offset;
-        offset += span.text.len();
+        offset += shown(span).len();
         let range = start..offset;
         if range.is_empty() {
             continue;
@@ -4856,6 +4916,45 @@ mod tests {
     #[test]
     fn a_newline_inside_a_paragraph_is_kept_as_a_line_break() {
         assert_eq!(parse("one\ntwo"), vec![paragraph("one\ntwo")]);
+    }
+
+    #[test]
+    fn agent_prose_reflows_around_links_and_keeps_explicit_breaks_and_references() {
+        let blocks = parse_body(
+            "See\n[builder.rs](src/builder.rs)\nfor details.  \nNext\\\nline<br>here.\n\n\
+             More\ntext.\n[Source](https://example.com)",
+            &Links::new(None, None),
+            &[],
+            BodyKind::Agent,
+        );
+        let [Block::Paragraph(first), Block::Paragraph(second), Block::References(refs)] =
+            blocks.as_slice()
+        else {
+            panic!("{blocks:?}");
+        };
+        let (text, links, _) = laid(first);
+        assert_eq!(text, "See builder.rs for details.\nNext\nline\nhere.");
+        assert_eq!(links, [(4..14, Target::Url("src/builder.rs".into()))]);
+        assert_eq!(laid(second).0, "More text.");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].title, "Source");
+    }
+
+    #[test]
+    fn a_link_an_agent_wrapped_onto_the_last_line_stays_in_its_sentence() {
+        let agent = |text: &str| parse_body(text, &Links::new(None, None), &[], BodyKind::Agent);
+        let blocks = agent("Intro.\n\nDefined in\n[builder.rs](src/builder.rs)");
+        let [Block::Paragraph(_), Block::Paragraph(last)] = blocks.as_slice() else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(laid(last).0, "Defined in builder.rs");
+
+        // A `<br>` has made the break; the newline after it adds no space.
+        let blocks = agent("one<br>\ntwo  \nthree");
+        let [Block::Paragraph(only)] = blocks.as_slice() else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(laid(only).0, "one\ntwo\nthree");
     }
 
     #[test]

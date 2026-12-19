@@ -33,6 +33,7 @@ use crate::icons::{self, SidebarIcon};
 use crate::review::agent_card::with_agent_card;
 use crate::review::cards;
 use crate::review::doc::CardId;
+use crate::review::markdown::{self, BodyKind};
 use crate::review::model::{AgentChoice, CommentFilter, Composer, Destination, ReviewState};
 use crate::review::timeline::count_of;
 use crate::state::AppState;
@@ -3914,7 +3915,7 @@ fn local_message_view(
         .as_ref()
         .is_some_and(|r| r.status == RunStatus::Completed);
     let settled = is_agent && !body.trim().is_empty() && (finished || message.run.is_none());
-    let text = message_body(state, &thread, &body, None);
+    let text = message_body(state, &thread, &message, None);
     let actions = if settled {
         // Only what a reviewer said is the reader's to edit; an answer
         // stays as its run left it.
@@ -4284,7 +4285,7 @@ fn github_message_view(
 ) -> floem::AnyView {
     let hovered = RwSignal::new(false);
     let body: Arc<str> = Arc::from(message.body.as_str());
-    let text = message_body(state, thread, &body, Some((app, backend.clone())));
+    let text = message_body(state, thread, message, Some((app, backend.clone())));
     let quote = quote_reply_action(state, thread, body.clone(), text.id());
     let target = message
         .remote_id
@@ -4390,7 +4391,7 @@ fn draft_message_view(
         ],
         actions,
     );
-    let body = message_body(state, thread, &message.body, None);
+    let body = message_body(state, thread, message, None);
     let avatar = viewer_avatar(app, face.avatar()).into_any();
     let frame = comment_frame(face, place, avatar, byline, body).debug_name("draft-message");
     cards::track_hover(frame, hovered).into_any()
@@ -4412,7 +4413,7 @@ fn posted_message_view(
 ) -> floem::AnyView {
     let hovered = RwSignal::new(false);
     let body: Arc<str> = Arc::from(message.body.as_str());
-    let text = message_body(state, thread, &body, Some((app, backend.clone())));
+    let text = message_body(state, thread, message, Some((app, backend.clone())));
     let quote = quote_reply_action(state, thread, body.clone(), text.id());
     // A fresh write belongs to the reader; use the forge's permissions once its row arrives.
     let target = message
@@ -4494,15 +4495,23 @@ fn edit_in_row(
 fn message_body(
     state: ReviewState,
     thread: &CommentThread,
-    body: &str,
+    message: &CommentMessage,
     applying: Option<(AppState, Rc<Backend>)>,
 ) -> floem::AnyView {
-    let Some(anchor) = thread.anchor.clone() else {
-        return crate::review::markdown::render_linked(body, state).into_any();
+    let body = &message.body;
+    let kind = if message.is_private() && matches!(message.author, Author::Agent { .. }) {
+        BodyKind::Agent
+    } else {
+        BodyKind::Comment
     };
-    if !crate::review::suggestion::has_suggestion(body, state.forge_kind()) {
-        return crate::review::markdown::render_linked(body, state).into_any();
-    }
+    let Some(anchor) = thread
+        .anchor
+        .as_ref()
+        .filter(|_| crate::review::suggestion::has_suggestion(body, state.forge_kind()))
+    else {
+        return markdown::render_linked_as(body, state, kind);
+    };
+    let anchor = anchor.clone();
     let foot = applying.and_then(|(app, backend)| {
         crate::review::apply_suggestion::foot(app, state, backend, thread)
     });
@@ -4515,7 +4524,7 @@ fn message_body(
     let original = Rc::new(move |range| {
         crate::review::suggestion::original(state, &anchor, range, outdated, hunk.as_deref())
     });
-    crate::review::markdown::render_suggesting(body, state, original, foot).into_any()
+    markdown::render_suggesting(body, state, kind, original, foot).into_any()
 }
 
 /// The Draft mark after a draft's author, in GitHub's colour: this is
@@ -4567,7 +4576,7 @@ pub fn run_block(
     let response = dyn_container(
         move || partial.get(),
         move |partial| match partial {
-            Some(text) => Container::new(crate::review::markdown::render_linked(&text, state))
+            Some(text) => Container::new(markdown::render_linked_as(&text, state, BodyKind::Agent))
                 .style(|s| s.width_full().margin_top(8.0))
                 .into_any(),
             None => Empty::new().into_any(),
@@ -5783,7 +5792,7 @@ mod tests {
         );
         state.apply_run_event(
             "run-1",
-            &perch_agent::RunEvent::Text("It failed to build.".into()),
+            &perch_agent::RunEvent::Text("It failed\nto build.".into()),
         );
         settle(&mut harness);
         assert!(
@@ -5793,7 +5802,7 @@ mod tests {
         assert!(find(harness.root_id(), "Label: \"Ran\"").is_some());
         assert!(
             find(harness.root_id(), "It failed to build.").is_some(),
-            "the words show"
+            "the agent's words reflow as they arrive"
         );
         assert_eq!(header(&harness), before, "the message was built again");
     }
@@ -8883,6 +8892,51 @@ mod tests {
         private.messages.remove(0);
         assert!(!private.has_github_message());
         assert_eq!(Lane::of(&private), [Lane::Flush, Lane::Flush]);
+    }
+
+    #[test]
+    fn only_agent_replies_reflow_soft_breaks_around_links() {
+        use crate::review::linked_text;
+
+        for face in [ThreadFace::Card, ThreadFace::Inline] {
+            let root = TestRoot::new();
+            let app = AppState::new();
+            let state = state_with_item();
+            let mut thread = github_thread_with_private_messages();
+            thread.messages.push(draft_under(&thread));
+            for message in &mut thread.messages {
+                message.body =
+                    "Defined in\n[sst_builder.rs](src/sst_builder.rs),\nused here.".into();
+            }
+            state.comment_threads.set(Arc::new(vec![thread.clone()]));
+            let (backend, _commands) = Backend::recording();
+            let view = messages_view(app, state, Rc::new(backend), thread.id, face)
+                .style(|s| s.width(600.0));
+            let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+            harness.rebuild();
+            harness.paint();
+            let rows = find(harness.root_id(), "thread-messages")
+                .unwrap()
+                .children();
+            let bodies: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let text = find(*row, "LinkedText").unwrap();
+                    linked_text::with_text(text, str::to_owned).unwrap()
+                })
+                .collect();
+            let literal = "Defined in\nsst_builder.rs,\nused here.";
+            assert_eq!(
+                bodies,
+                [
+                    literal,
+                    literal,
+                    "Defined in sst_builder.rs, used here.",
+                    literal
+                ],
+                "{face:?}: posted comment, question, answer, draft"
+            );
+        }
     }
 
     /// Under rohan's comment, the reader's question and the agent's answer
