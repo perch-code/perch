@@ -1,10 +1,16 @@
 # Building from source
 
-You need rustup (the repository pins the toolchain), Python 3, CMake and a
-C++ compiler. On macOS install Xcode's command-line tools and CMake.
-On Debian or Ubuntu install `libgtk-3-dev libfontconfig1-dev libasound2-dev
-cmake g++`. Only the desktop app builds the speech library. Its tests use
-a stub worker and need neither a microphone nor downloaded models.
+You need rustup (the repository pins the toolchain) and Python 3. The
+desktop app builds its speech library even if you don't use dictation,
+so it also needs CMake and a C++ compiler.
+
+- On macOS, install Xcode's command-line tools. If you use Homebrew,
+  install CMake with `brew install cmake`.
+- On Debian or Ubuntu, install `libgtk-3-dev libfontconfig1-dev libasound2-dev
+  cmake g++`.
+
+If `transcribe-cpp-sys` can't find CMake, check that `cmake --version` works
+in the same shell you use for Cargo. The `cmake` crate calls that executable.
 
 ```bash
 ./scripts/bundle.sh
@@ -57,9 +63,10 @@ bundles contain no weights. [Handy's Parakeet GGUF model card](https://huggingfa
 lists CC BY 4.0. The [upstream Parakeet model card](https://huggingface.co/nvidia/parakeet-unified-en-0.6b)
 references the NVIDIA Open Model License Agreement.
 
-To exercise the real worker offline, install the models in **Settings → Voice**
-and use a short English speech sample. The sample must be mono 16 kHz
-little-endian float PCM.
+The app's tests use a stub worker and need neither a microphone nor
+downloaded models. To exercise the real worker offline, install the models
+in **Settings → Voice** and use a short English speech sample. The sample
+must be mono 16 kHz little-endian float PCM.
 
 ```sh
 PERCH_ENGINES=none cargo build -p perch-app
