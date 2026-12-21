@@ -936,6 +936,17 @@ pub struct ReviewLaunchDraft {
     pub choices: Vec<ReviewPreferenceChoice>,
 }
 
+/// Where a new thread was started in Conversation. The same line can
+/// appear in several snippets. Only the clicked gutter gets the box.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct SnippetLine {
+    pub host_thread: String,
+    pub row: usize,
+    /// A forge hunk already uses the review's line numbers, even when
+    /// Code is showing a different scope.
+    pub from_hunk: bool,
+}
+
 /// A composer that is open: where the question will be anchored and how
 /// it will be run.
 #[derive(Debug, Clone, PartialEq)]
@@ -967,6 +978,7 @@ pub struct Composer {
     /// the code alone, and on Conversation only while the code cannot
     /// show it; see `composer_in_code`.
     pub on_page: bool,
+    pub(super) snippet: Option<SnippetLine>,
 }
 
 /// The head file a unified buffer shows, without the removed lines
@@ -5857,6 +5869,36 @@ impl ReviewState {
         destination: Destination,
         editing: Option<String>,
     ) {
+        self.open_composer_at(thread_id, anchor, draft, destination, editing, None);
+    }
+
+    /// Start a separate thread under a line in a Conversation snippet.
+    pub(super) fn open_snippet_composer(
+        &self,
+        anchor: Anchor,
+        line: SnippetLine,
+        defaults: AgentChoice,
+    ) {
+        let destination = self.destination_for(None, Some(&anchor), defaults);
+        self.open_composer_at(
+            None,
+            Some(anchor),
+            String::new(),
+            destination,
+            None,
+            Some(line),
+        );
+    }
+
+    fn open_composer_at(
+        &self,
+        thread_id: Option<String>,
+        anchor: Option<Anchor>,
+        draft: String,
+        destination: Destination,
+        editing: Option<String>,
+        snippet: Option<SnippetLine>,
+    ) {
         self.composer_draft.set(draft.clone());
         // A confirm or a refusal was about the composer this replaces.
         self.composer_confirming.set(false);
@@ -5870,7 +5912,9 @@ impl ReviewState {
             self.forget_composer_rows();
             let mode = self.composer_mode(thread_id.as_deref());
             let picked = match (&thread_id, &anchor) {
-                (None, Some(anchor)) => self.picked_for(anchor),
+                (None, Some(anchor)) if !snippet.as_ref().is_some_and(|s| s.from_hunk) => {
+                    self.picked_for(anchor)
+                }
                 _ => None,
             };
             let on_page = self.tab.get_untracked() == ItemTab::Conversation;
@@ -5884,6 +5928,7 @@ impl ReviewState {
                 mode,
                 picked,
                 on_page,
+                snippet,
             }));
         });
         let in_code = self.composer_in_code_untracked();

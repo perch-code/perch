@@ -737,10 +737,22 @@ pub fn composer_view(
             }
         });
 
-    // The close shares the bar with Write and Preview: a row of its own
-    // over it made two headers of one. What the box is on goes unsaid,
-    // as it sits on the page or under the lines it is about.
-    let title = outdated_pill(outdated);
+    // A new line comment can outlive its snippet, e.g. when the reader
+    // folds it. Name the line once it is no longer above the box.
+    let title = match &composer.anchor {
+        Some(anchor) if face == ThreadFace::Card && !follow_up && composer.snippet.is_none() => {
+            Label::new(anchor.label())
+                .style(|s| {
+                    s.font_family(theme::CODE_FONT_STACK.to_string())
+                        .font_size(theme::TEXT_BADGE)
+                        .color(theme::fg_muted())
+                        .min_width(0.0)
+                        .text_ellipsis()
+                })
+                .into_any()
+        }
+        _ => outdated_pill(outdated).into_any(),
+    };
     // Put the box away. Nothing typed into it is kept. The button is the
     // size of the thread's `...` and sits where it sits, since the
     // thread's card takes the composer's place. While the comment goes

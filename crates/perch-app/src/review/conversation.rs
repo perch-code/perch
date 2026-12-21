@@ -242,8 +242,8 @@ fn position(entries: &[TimelineEntry], id: &CardId) -> Option<usize> {
     entries.iter().position(|entry| entry.contains_card(id))
 }
 
-/// The card a composer is open in: a thread with its follow-up box open
-/// under it, or a comment or review being edited in place.
+/// The card holding a composer for a follow-up, a new thread on one
+/// of its lines, or a comment or review being edited in place.
 #[derive(Clone, PartialEq)]
 enum Held {
     Thread(String),
@@ -258,6 +258,9 @@ impl Held {
         }
         state.composer.with(|c| {
             let c = c.as_ref()?;
+            if let Some(line) = &c.snippet {
+                return Some(Held::Thread(line.host_thread.clone()));
+            }
             match (&c.thread_id, &c.editing) {
                 (Some(thread), _) => Some(Held::Thread(thread.clone())),
                 (None, Some(target)) => Some(Held::Edit(target.clone())),
@@ -1078,7 +1081,7 @@ fn composer(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Int
         }
         state.composer.with(|c| {
             c.as_ref()
-                .filter(|c| c.thread_id.is_none() && c.editing.is_none())
+                .filter(|c| c.thread_id.is_none() && c.editing.is_none() && c.snippet.is_none())
                 .map(|c| (c.anchor.clone(), c.opening))
         })
     });
@@ -6604,6 +6607,209 @@ mod tests {
             perch_git::Scope::Branch,
             String::new(),
         )
+    }
+
+    #[test]
+    fn a_conversation_line_starts_a_separate_review_draft_under_the_clicked_row() {
+        use crate::backend::Command;
+        use crate::review::model::{Destination, ItemTab};
+
+        let path = "src/retention_iterator.rs";
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        let (mut harness, _, state) = app_harness_prepared(backend, discussion(), |state| {
+            state.pull_request.set(Some(Arc::new(PullRequest {
+                state: "open".into(),
+                merged: false,
+                ..pull()
+            })));
+            state.composer_autofocus.set(true);
+            state.comment_threads.set(Arc::new(vec![
+                anchored_thread(
+                    "first",
+                    path,
+                    282,
+                    298,
+                    "2026-09-16T13:00:00Z",
+                    "one",
+                    ThreadOrigin::Remote,
+                ),
+                anchored_thread(
+                    "second",
+                    path,
+                    310,
+                    310,
+                    "2026-09-16T13:01:00Z",
+                    "two",
+                    ThreadOrigin::Remote,
+                ),
+            ]));
+        });
+        let head: String = (1..=310).map(|i| format!("let x = {i};\n")).collect();
+        let base = "removed\n".repeat(89) + &head.replace("let x = 284;", "old");
+        let file = crate::backend::build_loaded_file(
+            path.into(),
+            head,
+            base,
+            Some(perch_git::ChangeStatus::Modified),
+            false,
+            perch_git::Scope::Branch,
+            String::new(),
+        );
+        state.finish_load(path, Arc::new(file));
+        settle(&mut harness);
+        let root = harness.root_id();
+        let card = find(root, "card:file").unwrap();
+        let lines = find(card, "thread-lines").unwrap();
+        to_top(&mut harness, lines);
+        let number = |n| find(lines, &format!("Label: \"{n}\"")).unwrap();
+        let row = number(284);
+        let plus_for = |n| {
+            let gutter = all_named(lines, "snippet-gutter")
+                .into_iter()
+                .find(|g| find(*g, &format!("Label: \"{n}\"")).is_some())
+                .unwrap();
+            find(gutter, "snippet-plus").unwrap()
+        };
+        let plus = plus_for(284);
+        assert!(plus.is_hidden());
+        let point = row.get_visual_rect_no_clip().center();
+        harness.pointer_move(point.x + 120.0, point.y);
+        settle(&mut harness);
+        assert!(!plus.is_hidden());
+        click_on(&mut harness, row);
+        settle(&mut harness);
+
+        let anchor = Anchor {
+            path: path.into(),
+            start_line: 284,
+            line: 284,
+            side: Side::Right,
+            commit_sha: "h".into(),
+        };
+        let composer = state.composer.get().unwrap();
+        assert_eq!(composer.anchor.as_ref(), Some(&anchor));
+        assert_eq!(composer.thread_id, None);
+        assert_eq!(state.tab.get(), ItemTab::Conversation);
+        assert!(!state.composer_in_code());
+        let editor = find(lines, "composer-box").expect("a box inside the snippet");
+        assert_eq!(all_named(root, "composer-box"), vec![editor]);
+        let rect = editor.get_visual_rect_no_clip();
+        assert!(row.get_visual_rect_no_clip().y1 <= rect.y0);
+        assert!(rect.y1 <= number(285).get_visual_rect_no_clip().y0);
+
+        // A destination change and a second click leave the text intact.
+        assert!(harness.is_focused(state.composer_box.get().unwrap()));
+        harness.dispatch_event(key_a());
+        state
+            .composer
+            .update(|c| c.as_mut().unwrap().destination = Destination::GitHub);
+        settle(&mut harness);
+        click_on(&mut harness, row);
+        assert_eq!(state.composer_draft.get(), "a");
+        assert_eq!(find(lines, "composer-box"), Some(editor));
+        assert!(find(editor, "Add to review").is_some());
+        while commands.try_recv().is_ok() {}
+        click_on(&mut harness, find(editor, "composer-send").unwrap());
+        settle(&mut harness);
+        assert!(matches!(commands.try_recv(), Ok(Command::SaveDraft {
+            thread_id: None, anchor: Some(on), body, editing: None, ..
+        }) if on == anchor && body == "a"));
+        assert!(state.composer.get().is_none());
+        assert!(find(lines, "composer-box").is_none());
+
+        // The hover button on a removal in the same range uses the base.
+        let point = number(373).get_visual_rect_no_clip().center();
+        harness.pointer_move(point.x, point.y);
+        settle(&mut harness);
+        click_on(&mut harness, plus_for(373));
+        let composer = state.composer.get().unwrap();
+        assert_eq!(composer.destination, Destination::GitHub);
+        assert_eq!(
+            composer.anchor,
+            Some(Anchor {
+                side: Side::Left,
+                start_line: 373,
+                line: 373,
+                ..anchor
+            })
+        );
+    }
+
+    #[test]
+    fn an_expanded_conversation_line_keeps_its_draft_when_folded_away() {
+        let (mut harness, _, state) = app_harness();
+        let path = "src/manifest.rs";
+        state.finish_load(path, Arc::new(numbered_loaded_file(path, 60)));
+        settle(&mut harness);
+        let root = harness.root_id();
+        let lines = find(root, "thread-lines").unwrap();
+        let more = find(lines, "thread-lines-more").unwrap();
+        to_top(&mut harness, lines);
+        click_on(&mut harness, more);
+        settle(&mut harness);
+        let gutter = all_named(lines, "snippet-gutter")
+            .into_iter()
+            .find(|g| find(*g, "Label: \"56\"").is_some())
+            .unwrap();
+        gutter.request_focus();
+        settle(&mut harness);
+        harness.dispatch_event(key(
+            floem::prelude::Code::Enter,
+            floem::prelude::NamedKey::Enter,
+            floem::prelude::Modifiers::empty(),
+            false,
+        ));
+        settle(&mut harness);
+        assert!(find(lines, "composer-box").is_some());
+        state.composer_draft.set("Keep this".into());
+        click_on(&mut harness, more);
+        settle(&mut harness);
+        assert!(find(lines, "composer-box").is_none());
+        assert_eq!(all_named(root, "composer-box").len(), 1);
+        assert!(find(find(root, "composer-box").unwrap(), "src/manifest.rs:56").is_some());
+        assert_eq!(state.composer_draft.get(), "Keep this");
+        let composer = state.composer.get().unwrap();
+        assert_eq!(composer.thread_id, None);
+        assert_eq!(composer.anchor.unwrap().label(), "src/manifest.rs:56");
+    }
+
+    #[test]
+    fn a_conversation_line_in_a_forge_hunk_keeps_the_hunks_side_and_revision() {
+        let (mut harness, _, state) =
+            app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
+                let mut t = thread();
+                let anchor = t.anchor.as_mut().unwrap();
+                anchor.side = Side::Left;
+                anchor.commit_sha = "reviewed".into();
+                let root = &mut t.messages[0];
+                root.origin = ThreadOrigin::Remote;
+                root.remote_id = Some(perch_core::RemoteId::new("gh:rc:33"));
+                root.diff_hunk = Some("@@ -57,2 +48,2 @@\n context\n-old\n+new".into());
+                state.comment_threads.set(Arc::new(vec![t]));
+                state.scope.set(perch_git::Scope::Commit {
+                    sha: "other".into(),
+                });
+            });
+        let lines = find(harness.root_id(), "thread-lines").unwrap();
+        to_top(&mut harness, lines);
+        for (n, side) in [(48, Side::Right), (58, Side::Left), (49, Side::Right)] {
+            let number = find(lines, &format!("Label: \"{n}\"")).unwrap();
+            click_on(&mut harness, number);
+            settle(&mut harness);
+            let c = state.composer.get().unwrap();
+            assert_eq!(
+                c.anchor,
+                Some(Anchor {
+                    path: "src/manifest.rs".into(),
+                    start_line: n,
+                    line: n,
+                    side,
+                    commit_sha: "reviewed".into(),
+                })
+            );
+            assert!(c.picked.is_none());
+            assert_eq!(all_named(harness.root_id(), "composer-box").len(), 1);
+        }
     }
 
     #[test]

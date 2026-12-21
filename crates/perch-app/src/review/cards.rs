@@ -39,7 +39,7 @@ use floem::views::{
 use perch_core::stored_severity_label as finding_severity_label;
 use perch_core::{
     Anchor, CommentThread, IssueComment, PullEvent, PullEventKind, ReactionGroup, ReactionKind,
-    Review,
+    Review, Side,
 };
 use perch_git::{LineStatus, Row};
 
@@ -48,7 +48,7 @@ use crate::icons::SidebarIcon;
 use crate::review::conversation::FileThreads;
 use crate::review::model::{
     AlternateReview, AlternateReviewKind, Destination, ItemTab, LoadedFile, ReviewFindingSummary,
-    ReviewGroupSummary, ReviewState,
+    ReviewGroupSummary, ReviewState, SnippetLine,
 };
 use crate::review::threads::{self, ThreadFace};
 use crate::review::timeline::{
@@ -2683,34 +2683,27 @@ fn base_line(
     }
 }
 
-/// The lines, one row each, in the code font, without a bottom border.
-fn code_rows(lines: Vec<CodeLine>) -> impl IntoView {
-    Stack::vertical_from_iter(lines.into_iter().map(code_row)).style(|s| s.flex_col().width_full())
-}
-
-/// The lines, one row each, in the code font. Nothing when there are none.
-pub(crate) fn code_lines(lines: Vec<CodeLine>) -> impl IntoView {
-    if lines.is_empty() {
-        return Empty::new().into_any();
-    }
-    code_rows(lines)
-        .style(|s| s.border_bottom(1.0).border_color(theme::border()))
-        .into_any()
-}
-
 /// The column a line's `+` or `-` sits in, between its number and its
 /// text, as GitHub sets a diff's lines.
 const CODE_ROW_MARKER_WIDTH: f64 = 22.0;
 
+floem::style_class!(CommentPlus);
+
+/// A suggestion uses the same code rows as a snippet, but its proposed
+/// line numbers are not places to start threads.
 pub(crate) fn code_row(line: CodeLine) -> impl IntoView {
+    let gutter = code_gutter(&line);
+    code_row_with_gutter(line, gutter)
+}
+
+fn code_gutter(line: &CodeLine) -> Stack {
     let tint = line.tint;
     let number = line.number.map(|n| n.to_string()).unwrap_or_default();
-    let marker = match line.tint {
+    let marker = match tint {
         Tint::Plain => "",
         Tint::Added | Tint::Modified => "+",
         Tint::Removed => "-",
     };
-    let text = code_text(line.text, line.spans, tint);
     Stack::horizontal((
         Label::new(number).style(|s| {
             s.width(theme::CODE_ROW_NUMBER_WIDTH)
@@ -2720,6 +2713,7 @@ pub(crate) fn code_row(line: CodeLine) -> impl IntoView {
                 .font_size(theme::TEXT_BADGE)
                 .color(theme::gutter_fg())
                 .selectable(false)
+                .pointer_events_none()
                 .flex_shrink(0.0_f32)
         }),
         Label::new(marker).style(move |s| {
@@ -2729,11 +2723,17 @@ pub(crate) fn code_row(line: CodeLine) -> impl IntoView {
                 .font_size(theme::TEXT_BADGE)
                 .color(tint.colors().1)
                 .selectable(false)
+                .pointer_events_none()
                 .flex_shrink(0.0_f32)
         }),
-        text,
     ))
-    .style(move |s| {
+    .style(|s| s.items_center().height_full().flex_shrink(0.0_f32))
+}
+
+fn code_row_with_gutter(line: CodeLine, gutter: impl IntoView + 'static) -> Stack {
+    let tint = line.tint;
+    let text = code_text(line.text, line.spans, tint);
+    Stack::horizontal((gutter, text)).style(move |s| {
         let base = s
             .items_center()
             .width_full()
@@ -2744,6 +2744,213 @@ pub(crate) fn code_row(line: CodeLine) -> impl IntoView {
             None => base,
         }
     })
+}
+
+/// A snippet on Conversation. A checkout's base-only snippet counts even
+/// its unchanged lines on the left. A unified hunk counts only removals
+/// there, regardless of which side its original thread was on.
+struct Snippet {
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    thread_id: String,
+    path: String,
+    side: Side,
+    hunk_commit: Option<String>,
+}
+
+impl Snippet {
+    fn open(&self, row: usize, number: u32, tint: Tint) {
+        let state = self.state;
+        // A second click must not discard a question already being written.
+        if state.composer.with_untracked(Option::is_some)
+            && !state.composer_draft.with_untracked(|d| d.trim().is_empty())
+        {
+            if let Some(id) = state.composer_box.get_untracked() {
+                id.scroll_to(None);
+                id.request_focus();
+            } else if state.composer_in_code() {
+                state.show_tab(ItemTab::Code);
+            }
+            return;
+        }
+        let side = if tint == Tint::Removed {
+            Side::Left
+        } else if self.hunk_commit.is_some() {
+            Side::Right
+        } else {
+            self.side
+        };
+        let anchor = if let Some(commit) = &self.hunk_commit {
+            Anchor {
+                path: self.path.clone(),
+                start_line: number,
+                line: number,
+                side,
+                commit_sha: commit.clone(),
+            }
+        } else {
+            let Some(file) = state.file(&self.path) else {
+                return;
+            };
+            let line = (number - 1) as usize;
+            let Some(anchor) = state.anchor_on(&file, side, line, line) else {
+                return;
+            };
+            anchor
+        };
+        state.open_snippet_composer(
+            anchor,
+            SnippetLine {
+                host_thread: self.thread_id.clone(),
+                row,
+                from_hunk: self.hunk_commit.is_some(),
+            },
+            threads::defaults(self.app),
+        );
+    }
+
+    fn row(self: &Rc<Self>, index: usize, line: CodeLine) -> floem::AnyView {
+        let Some(number) = line
+            .number
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+        else {
+            return code_row(line).into_any();
+        };
+        let tint = line.tint;
+        let plus = Container::new(
+            sidebar_glyph(SidebarIcon::Plus, theme::canvas).style(|s| s.size(12.0, 12.0)),
+        )
+        .class(CommentPlus)
+        .debug_name("snippet-plus")
+        .style(|s| {
+            s.absolute()
+                .inset_right(2.0)
+                .size(16.0, 16.0)
+                .items_center()
+                .justify_center()
+                .border_radius(3.0)
+                .background(theme::accent())
+                .pointer_events_none()
+        });
+        let gutter = Stack::horizontal((code_gutter(&line), plus))
+            .debug_name("snippet-gutter")
+            .style(|s| s.items_center().height_full().flex_shrink(0.0_f32));
+        let snippet = self.clone();
+        let button = on_press(gutter, move || snippet.open(index, number, tint))
+            .style(|s| s.focus_visible(|s| s.class(CommentPlus, |s| s.flex())));
+        code_row_with_gutter(line, button)
+            .style(|s| {
+                s.class(CommentPlus, |s| s.hide())
+                    .hover(|s| s.class(CommentPlus, |s| s.flex()))
+            })
+            .into_any()
+    }
+
+    fn editor(&self, opening: u64) -> floem::AnyView {
+        let state = self.state;
+        let Some(c) = state
+            .composer
+            .get_untracked()
+            .filter(|c| c.opening == opening)
+        else {
+            return Empty::new().into_any();
+        };
+        Container::new(threads::composer_view(
+            self.app,
+            state,
+            self.backend.clone(),
+            c,
+            ThreadFace::Card,
+        ))
+        .style(|s| {
+            s.width_full()
+                .padding_horiz(theme::THREAD_INSET)
+                .padding_vert(8.0)
+        })
+        .on_cleanup(move || {
+            // Folding or filtering the snippet leaves the draft in
+            // the page composer, still anchored to the same line.
+            if state
+                .composer
+                .with_untracked(|c| c.as_ref().is_some_and(|c| c.opening == opening))
+            {
+                state.composer.update(|c| {
+                    if let Some(c) = c {
+                        c.snippet = None;
+                    }
+                });
+            }
+        })
+        .into_any()
+    }
+
+    fn view(
+        self,
+        lines: Vec<CodeLine>,
+        preview: usize,
+        cut_again: Rc<Cell<bool>>,
+    ) -> floem::AnyView {
+        if lines.is_empty() {
+            return Empty::new().into_any();
+        }
+        // Only the snippet watches the composer. Inserting the box keeps
+        // the code rows in place, even in a long expanded range.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum Entry {
+            Line(usize),
+            Editor(u64),
+        }
+        let state = self.state;
+        let key = self.thread_id.clone();
+        let expanded = Memo::new(move |_| state.anchor_expanded(&key));
+        let host = self.thread_id.clone();
+        let opening = Memo::new(move |_| {
+            state.composer.with(|c| {
+                let c = c.as_ref()?;
+                let line = c.snippet.as_ref()?;
+                (line.host_thread == host).then_some((line.row, c.opening))
+            })
+        });
+        let shown = lines.len().min(preview);
+        let more = lines.len() - shown;
+        let snippet = Rc::new(self);
+        let rows = snippet.clone();
+        let code = dyn_stack(
+            move || {
+                let count = if expanded.get() { shown + more } else { shown };
+                let mut entries: Vec<_> = (0..count).map(Entry::Line).collect();
+                if let Some((row, opening)) = opening.get().filter(|(row, _)| *row < count) {
+                    entries.insert(row + 1, Entry::Editor(opening));
+                }
+                entries
+            },
+            |entry| *entry,
+            move |entry| match entry {
+                Entry::Line(i) => rows.row(i, lines[i].clone()),
+                Entry::Editor(opening) => rows.editor(opening),
+            },
+        )
+        .style(|s| {
+            s.flex_col()
+                .width_full()
+                .border_bottom(1.0)
+                .border_color(theme::border())
+        });
+        if more == 0 {
+            return code.into_any();
+        }
+        let toggle = more_row(more, expanded, move || {
+            if expanded.get_untracked() {
+                cut_again.set(true);
+            }
+            state.toggle_anchor_lines(&snippet.thread_id);
+        });
+        Stack::vertical((code, toggle))
+            .style(|s| s.flex_col().width_full())
+            .into_any()
+    }
 }
 
 /// A line's text in the code font. Coloured by its spans, as the editor
@@ -3390,6 +3597,7 @@ pub fn thread_card(
             Stack::vertical((
                 match thread.anchor.clone() {
                     Some(anchor) => anchor_block(
+                        app,
                         state,
                         backend.clone(),
                         thread.id.clone(),
@@ -3562,10 +3770,13 @@ impl FileDivider {
 /// One cluster's code block, or just its divider when folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnippetBlock {
+    /// The revision the displayed hunk counts in, or `None` for lines
+    /// from the loaded file.
+    hunk_commit: Option<String>,
     pub(crate) lines: Vec<CodeLine>,
-    /// Additional anchored lines omitted past the preview cap, expandable
-    /// inline with [`more_row`].
-    pub(crate) overflow: Vec<CodeLine>,
+    /// Lines shown before expanding with [`more_row`], including any
+    /// context bridging the gap from the previous cluster.
+    preview: usize,
     pub(crate) divider: Option<FileDivider>,
 }
 
@@ -3668,8 +3879,9 @@ pub(crate) fn plan_snippets(
                 }
             }
             out.push(last_open.take().map(|open| SnippetBlock {
+                hunk_commit: None,
                 lines: Vec::new(),
-                overflow: Vec::new(),
+                preview: 0,
                 divider: Some(FileDivider::between(
                     open,
                     open.end_line,
@@ -3764,29 +3976,29 @@ pub(crate) fn plan_snippets(
                 side: cluster.side,
                 commit_sha: String::new(),
             };
-            let (mut lines, _) = anchored_lines(file, &fetch_anchor, usize::MAX);
+            let (lines, _) = anchored_lines(file, &fetch_anchor, usize::MAX);
             if lines.is_empty() {
                 out.push(None);
             } else {
-                let overflow = if lines.len() > max_lines {
-                    lines.split_off(max_lines)
-                } else {
-                    Vec::new()
-                };
                 prev = Some(ShownCode {
                     cluster,
                     from_file: true,
                     end_line: fetch_end,
-                    truncated: !overflow.is_empty(),
+                    truncated: lines.len() > max_lines,
                     intervening_end: None,
                 });
                 out.push(Some(SnippetBlock {
+                    hunk_commit: None,
                     lines,
-                    overflow,
+                    preview: max_lines,
                     divider,
                 }));
             }
-        } else if let Some(lines) = hunks.into_iter().flatten().next() {
+        } else if let Some((thread, lines)) = open_threads
+            .into_iter()
+            .zip(hunks)
+            .find_map(|(thread, hunk)| Some((thread, hunk?)))
+        {
             let first_num = lines.iter().find_map(|l| l.number);
             let last_num = lines.iter().rev().find_map(|l| l.number);
             let next_start = first_num
@@ -3808,8 +4020,9 @@ pub(crate) fn plan_snippets(
                 intervening_end: None,
             });
             out.push(Some(SnippetBlock {
+                hunk_commit: thread.anchor.as_ref().map(|a| a.commit_sha.clone()),
+                preview: lines.len(),
                 lines,
-                overflow: Vec::new(),
                 divider,
             }));
         } else {
@@ -4030,16 +4243,13 @@ pub(super) fn file_threads_card(
                     let has_block = Memo::new(move |_| snippet.with(Option::is_some));
                     let snippet_path = body_path.clone();
                     let snippet_open = open_file.clone();
-                    let cluster_base = cluster.side == perch_core::Side::Left;
+                    let side = cluster.side;
+                    let snippet_backend = backend.clone();
                     let expand_key = cluster
                         .threads
                         .first()
                         .map(|t| t.id.clone())
                         .unwrap_or_default();
-                    let expanded = {
-                        let expand_key = expand_key.clone();
-                        Memo::new(move |_| state.anchor_expanded(&expand_key))
-                    };
                     let cut_again = Rc::new(Cell::new(false));
                     let asked = cut_again.clone();
                     let snippet_view = dyn_container(
@@ -4052,7 +4262,7 @@ pub(super) fn file_threads_card(
                                         state,
                                         snippet_open.clone(),
                                         snippet_path.clone(),
-                                        cluster_base,
+                                        side == Side::Left,
                                         divider,
                                     )
                                     .into_any(),
@@ -4061,43 +4271,20 @@ pub(super) fn file_threads_card(
                                 if block.lines.is_empty() {
                                     return divider;
                                 }
-                                let code_and_more = if block.overflow.is_empty() {
-                                    code_lines(block.lines).into_any()
-                                } else {
-                                    let more = block.overflow.len();
-                                    let rest = Rc::new(block.overflow);
-                                    let code = Stack::vertical((
-                                        code_rows(block.lines),
-                                        dyn_container(
-                                            move || expanded.get(),
-                                            move |is_expanded| {
-                                                if is_expanded {
-                                                    code_rows((*rest).clone()).into_any()
-                                                } else {
-                                                    Empty::new().into_any()
-                                                }
-                                            },
-                                        )
-                                        .style(|s| s.width_full()),
-                                    ))
-                                    .style(|s| {
-                                        s.flex_col()
-                                            .width_full()
-                                            .border_bottom(1.0)
-                                            .border_color(theme::border())
-                                    });
-                                    let toggle_key = expand_key.clone();
-                                    let asked = asked.clone();
-                                    let toggle = more_row(more, expanded, move || {
-                                        if expanded.get_untracked() {
-                                            asked.set(true);
-                                        }
-                                        state.toggle_anchor_lines(&toggle_key);
-                                    });
-                                    Stack::vertical((code, toggle))
-                                        .style(|s| s.flex_col().width_full())
-                                        .into_any()
-                                };
+                                let code_and_more = Snippet {
+                                    app,
+                                    state,
+                                    backend: snippet_backend.clone(),
+                                    thread_id: expand_key.clone(),
+                                    path: snippet_path.clone(),
+                                    side,
+                                    hunk_commit: block.hunk_commit,
+                                }
+                                .view(
+                                    block.lines,
+                                    block.preview,
+                                    asked.clone(),
+                                );
                                 Stack::vertical((divider, code_and_more))
                                     .debug_name("thread-lines")
                                     .style(move |s| {
@@ -5644,6 +5831,7 @@ fn short_finding(value: &str) -> String {
 /// on another line. The window is then the hunk's: the commented line
 /// and the few above it.
 fn anchor_block(
+    app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
     thread_id: String,
@@ -5676,6 +5864,7 @@ fn anchor_block(
     // not there yet fails.
     {
         let path = anchor.path.clone();
+        let backend = backend.clone();
         floem::reactive::Effect::new(move |asked: Option<bool>| {
             if asked == Some(true) || state.files_pending.with(Option::is_some) {
                 return asked.unwrap_or(false);
@@ -5699,8 +5888,6 @@ fn anchor_block(
     } else {
         anchor.clone()
     };
-    let expand_id = thread_id.clone();
-    let expanded = Memo::new(move |_| state.anchor_expanded(&expand_id));
     let cut_again = Rc::new(Cell::new(false));
     let asked = cut_again.clone();
     let block = dyn_container(
@@ -5710,49 +5897,21 @@ fn anchor_block(
                 .then(|| state.file(&lines_anchor.path))
                 .flatten()
                 .filter(|f| !has_hunk || f.scope == perch_git::Scope::Branch);
-            match (file, &hunk) {
-                (Some(file), _) => {
-                    let (mut all_lines, _) = anchored_lines(&file, &lines_anchor, usize::MAX);
-                    let more = all_lines.len().saturating_sub(theme::ANCHOR_LINES);
-                    if more == 0 {
-                        return code_lines(all_lines).into_any();
-                    }
-                    let rest = Rc::new(all_lines.split_off(theme::ANCHOR_LINES));
-                    let code = Stack::vertical((
-                        code_rows(all_lines),
-                        dyn_container(
-                            move || expanded.get(),
-                            move |is_expanded| {
-                                if is_expanded {
-                                    code_rows((*rest).clone()).into_any()
-                                } else {
-                                    Empty::new().into_any()
-                                }
-                            },
-                        )
-                        .style(|s| s.width_full()),
-                    ))
-                    .style(|s| {
-                        s.flex_col()
-                            .width_full()
-                            .border_bottom(1.0)
-                            .border_color(theme::border())
-                    });
-                    let toggle_id = thread_id.clone();
-                    let asked = asked.clone();
-                    let toggle = more_row(more, expanded, move || {
-                        if expanded.get_untracked() {
-                            asked.set(true);
-                        }
-                        state.toggle_anchor_lines(&toggle_id);
-                    });
-                    Stack::vertical((code, toggle))
-                        .style(|s| s.flex_col().width_full())
-                        .into_any()
-                }
-                (None, Some(hunk)) => code_lines(hunk.clone()).into_any(),
-                (None, None) => Empty::new().into_any(),
+            let (lines, hunk_commit) = match (file, &hunk) {
+                (Some(file), _) => (anchored_lines(&file, &lines_anchor, usize::MAX).0, None),
+                (None, Some(hunk)) => (hunk.clone(), Some(lines_anchor.commit_sha.clone())),
+                (None, None) => return Empty::new().into_any(),
+            };
+            Snippet {
+                app,
+                state,
+                backend: backend.clone(),
+                thread_id: thread_id.clone(),
+                path: lines_anchor.path.clone(),
+                side: lines_anchor.side,
+                hunk_commit,
             }
+            .view(lines, theme::ANCHOR_LINES, asked.clone())
         },
     )
     .debug_name("thread-lines");
@@ -6242,6 +6401,7 @@ mod tests {
             commit_sha: String::new(),
         };
         let _card = anchor_block(
+            AppState::new(),
             state,
             Rc::new(Backend::detached()),
             "t1".into(),
@@ -6586,8 +6746,10 @@ mod tests {
             commit_sha: String::new(),
         };
         let backend = Rc::new(Backend::detached());
+        let app = AppState::new();
         let view = Stack::vertical((
             anchor_block(
+                app,
                 state,
                 backend.clone(),
                 "t-long".into(),
@@ -6597,6 +6759,7 @@ mod tests {
             )
             .debug_name("long-anchor"),
             anchor_block(
+                app,
                 state,
                 backend.clone(),
                 "t-one".into(),
@@ -6605,8 +6768,16 @@ mod tests {
                 None,
             )
             .debug_name("one-anchor"),
-            anchor_block(state, backend, "t-short".into(), anchor(1, 8), false, None)
-                .debug_name("short-anchor"),
+            anchor_block(
+                app,
+                state,
+                backend,
+                "t-short".into(),
+                anchor(1, 8),
+                false,
+                None,
+            )
+            .debug_name("short-anchor"),
         ))
         .style(|s| s.flex_col().width(480.0));
 
@@ -6874,7 +7045,7 @@ mod tests {
             vec![11, 12]
         );
         let folded = planned[1].as_ref().expect("divider before t3");
-        assert!(folded.lines.is_empty() && folded.overflow.is_empty());
+        assert!(folded.lines.is_empty());
         assert_eq!(
             folded.divider,
             Some(FileDivider::HiddenLines {
@@ -6922,7 +7093,7 @@ mod tests {
                     next_line: 281,
                 })
             );
-            assert!(folded.lines.is_empty() && folded.overflow.is_empty());
+            assert!(folded.lines.is_empty());
             assert_eq!(planned[2], None);
         }
     }

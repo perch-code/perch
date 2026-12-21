@@ -248,8 +248,10 @@ to set a height (about 2–24 lines) for all boxes until you quit.
 
 ### Offline review drafts
 
-To comment on a line in an open PR or merge request, choose the forge in the
-composer. Click **Add to review**, or **Save draft** on Bitbucket Cloud.
+In a Conversation diff, click a line number or the **+** that appears on
+hover to start a new thread below that line. On an open PR or merge request,
+choose the forge in the composer and click **Add to review**, or **Save draft**
+on Bitbucket Cloud.
 You can edit or delete the draft, close Perch, or work offline.
 The **Review** button counts your drafts. Open it to check the comments and
 choose a verdict. **Comment** needs a draft or a summary. **Approve** can
