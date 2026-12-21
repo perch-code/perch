@@ -94,7 +94,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// 35: live agent steps and saved run events carry review progress separately
 /// from the response.
 /// 36: stop and restart a description summary and report when it is stopped.
-pub const PROTOCOL: u32 = 36;
+/// 37: `PullRequestOverview` carries `auto_merge_allowed` and `auto_merge_enabled`.
+pub const PROTOCOL: u32 = 37;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

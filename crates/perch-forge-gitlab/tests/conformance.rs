@@ -1288,6 +1288,67 @@ mod reads {
     }
 
     #[tokio::test]
+    async fn overview_marks_required_ci_as_blocked_and_reports_auto_merge_queue() {
+        let (forge, _server) = mock(|path, _| {
+            if path == "/api/graphql" {
+                return Reply::json(
+                    r#"{"data":{"project":{"mergeRequest":{"userPermissions":{"updateMergeRequest":true}}}}}"#,
+                );
+            }
+            if path.ends_with("/projects/Team%2FSub%2FProj") {
+                return Reply::json(
+                    r#"{"permissions":{"project_access":{"access_level":30}},"merge_method":"merge"}"#,
+                );
+            }
+            if path.contains("/reviewers?")
+                || path.contains("/pipelines?")
+                || path.contains("/statuses?")
+            {
+                return Reply::json("[]");
+            }
+            if path.ends_with("/approvals") {
+                return Reply::json(r#"{"approved":true}"#);
+            }
+            let tail = path.rsplit('/').next().unwrap();
+            let iid = tail.split_once('?').map_or(tail, |(id, _)| id);
+            let payload = match iid {
+                "1" => serde_json::json!({
+                    "iid": 1, "state": "opened", "sha": "abc",
+                    "merge_status": "can_be_merged",
+                    "detailed_merge_status": "ci_still_running",
+                    "auto_merge_enabled": true,
+                    "user": {"can_merge": true}
+                }),
+                _ => serde_json::json!({
+                    "iid": 2, "state": "opened", "sha": "abc",
+                    "merge_status": "can_be_merged",
+                    "detailed_merge_status": "ci_must_pass",
+                    "merge_when_pipeline_succeeds": true,
+                    "user": {"can_merge": true}
+                }),
+            };
+            Reply::json(payload.to_string())
+        })
+        .await;
+
+        let running = forge
+            .fetch_change_overview(&key(ItemKind::PullRequest, 1))
+            .await
+            .unwrap();
+        assert_eq!(running.merge_state, perch_core::MergeState::Blocked);
+        assert_eq!(running.auto_merge_allowed, Some(true));
+        assert!(running.auto_merge_enabled);
+
+        let must_pass = forge
+            .fetch_change_overview(&key(ItemKind::PullRequest, 2))
+            .await
+            .unwrap();
+        assert_eq!(must_pass.merge_state, perch_core::MergeState::Blocked);
+        assert_eq!(must_pass.auto_merge_allowed, Some(true));
+        assert!(must_pass.auto_merge_enabled);
+    }
+
+    #[tokio::test]
     async fn merged_results_and_trains_select_the_verified_merge_head_on_older_servers() {
         for (kind, current) in [("merge", true), ("train", true), ("train", false)] {
             let (forge, _server) = mock(move |path, _| {

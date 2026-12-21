@@ -720,6 +720,7 @@ fn merge_status(
     diverged: Option<perch_core::Diverged>,
     conflicts: String,
 ) -> impl IntoView {
+    let auto_merge_enabled = overview.is_some_and(|overview| overview.auto_merge_enabled);
     let (icon, color, title, detail): (_, fn() -> Color, _, _) = match decision {
         MergeDecision::Loading => (
             SidebarIcon::Refresh,
@@ -733,12 +734,35 @@ fn merge_status(
             "This branch has conflicts that must be resolved".to_string(),
             conflicts,
         ),
+        MergeDecision::Ready if auto_merge_enabled => (
+            SidebarIcon::Merge,
+            theme::draft_yellow,
+            "Auto-merge is enabled".to_string(),
+            format!(
+                "This {} is queued to merge automatically.",
+                forge.change_request_name()
+            ),
+        ),
         MergeDecision::Ready => (
             SidebarIcon::Check,
             theme::open,
             "Ready to merge".to_string(),
             ready_detail(overview, forge),
         ),
+        MergeDecision::Bypass | MergeDecision::Disabled(DisabledReason::Requirements)
+            if auto_merge_enabled =>
+        {
+            (
+                SidebarIcon::Merge,
+                theme::draft_yellow,
+                "Auto-merge is enabled".to_string(),
+                format!(
+                    "This {} will merge automatically once requirements are met. {}",
+                    forge.change_request_name(),
+                    blocker_detail(overview)
+                ),
+            )
+        }
         MergeDecision::Bypass => (
             SidebarIcon::Warning,
             theme::closed,
@@ -902,8 +926,19 @@ fn merge_controls(
             )
             .into_any()
         }
+        MergeDecision::Disabled(DisabledReason::Requirements)
+            if snapshot
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.auto_merge_enabled) =>
+        {
+            merge_button("Auto-merge enabled".to_string(), false, || false, || {}).into_any()
+        }
         MergeDecision::Disabled(reason)
-            if reason != DisabledReason::Requirements || !snapshot.can_auto_merge =>
+            if reason != DisabledReason::Requirements
+                || !snapshot.overview.as_ref().is_some_and(|overview| {
+                    can_offer_auto_merge(snapshot.can_auto_merge, decision, overview)
+                }) =>
         {
             merge_button("Merge unavailable".to_string(), false, || false, || {}).into_any()
         }
@@ -920,6 +955,8 @@ fn merge_controls(
             else {
                 return Empty::new().into_any();
             };
+            let offer_auto_merge =
+                can_offer_auto_merge(snapshot.can_auto_merge, decision, overview);
             let bypass_needed = decision == MergeDecision::Bypass;
             let bypass = bypass_needed && snapshot.bypass_requirements;
             let valid_confirmation = snapshot.confirmation.as_ref().filter(|candidate| {
@@ -929,9 +966,10 @@ fn merge_controls(
                     && candidate.head_sha == overview.head_sha
                     && candidate.method == method
                     && if candidate.auto_merge {
-                        snapshot.can_auto_merge && !candidate.bypass_requirements
+                        offer_auto_merge && !candidate.bypass_requirements
                     } else {
-                        candidate.bypass_requirements == bypass
+                        !matches!(decision, MergeDecision::Disabled(_))
+                            && candidate.bypass_requirements == bypass
                     }
             });
 
@@ -958,26 +996,32 @@ fn merge_controls(
             };
             let start_request = request.clone();
             let default_message = overview.commit_message(method).cloned();
-            let start_enabled = decision == MergeDecision::Ready || bypass;
-            let action_label = if bypass_needed {
-                format!("Bypass rules and merge ({})", method_short(method))
-            } else {
-                method_label(method).to_string()
-            };
             let default_auto = default_message.clone();
-            let action = merge_button(
-                action_label,
-                true,
-                move || start_enabled,
-                move || {
-                    message.fill(&start_request, default_message.as_ref());
-                    confirmation.set(Some(start_request.clone()));
-                },
-            )
-            .style(|s| s.flex_grow(1.0_f32));
+            let show_immediate = matches!(decision, MergeDecision::Ready | MergeDecision::Bypass);
+            let action = if show_immediate {
+                let start_enabled = decision == MergeDecision::Ready || bypass;
+                let action_label = if bypass_needed {
+                    format!("Bypass rules and merge ({})", method_short(method))
+                } else {
+                    method_label(method).to_string()
+                };
+                merge_button(
+                    action_label,
+                    true,
+                    move || start_enabled,
+                    move || {
+                        message.fill(&start_request, default_message.as_ref());
+                        confirmation.set(Some(start_request.clone()));
+                    },
+                )
+                .style(|s| s.flex_grow(1.0_f32))
+                .into_any()
+            } else {
+                Empty::new().style(|s| s.hide()).into_any()
+            };
             // The method is picked from the chevron beside the bar's Merge,
             // which names it; the box has no picker of its own.
-            let auto = if snapshot.can_auto_merge {
+            let auto = if offer_auto_merge {
                 let request = MergeConfirmation {
                     auto_merge: true,
                     bypass_requirements: false,
@@ -985,7 +1029,7 @@ fn merge_controls(
                 };
                 merge_button(
                     "Enable auto-merge".into(),
-                    false,
+                    !show_immediate,
                     || true,
                     move || {
                         if !request_is_current(state, &request) {
@@ -1543,6 +1587,23 @@ fn decide_merge(facts: MergeFacts) -> MergeDecision {
     MergeDecision::Ready
 }
 
+/// Whether the merge box should offer Enable auto-merge: the forge supports
+/// it, the repository allows it, it is not already queued on this change, and
+/// requirements are currently blocking an immediate merge.
+fn can_offer_auto_merge(
+    forge_supports: bool,
+    decision: MergeDecision,
+    overview: &PullRequestOverview,
+) -> bool {
+    forge_supports
+        && overview.allows_auto_merge()
+        && !overview.auto_merge_enabled
+        && matches!(
+            decision,
+            MergeDecision::Bypass | MergeDecision::Disabled(DisabledReason::Requirements)
+        )
+}
+
 fn request_is_current(state: ReviewState, request: &MergeConfirmation) -> bool {
     if state.merge_pending.get_untracked() {
         return false;
@@ -1577,13 +1638,11 @@ fn request_is_current(state: ReviewState, request: &MergeConfirmation) -> bool {
         && request.head_sha == overview.head_sha
         && overview.allowed_merge_methods.allows(request.method)
         && if request.auto_merge {
-            state.supports(perch_forge::ForgeCapabilities::AUTO_MERGE)
-                && !request.bypass_requirements
-                && matches!(
+            !request.bypass_requirements
+                && can_offer_auto_merge(
+                    state.supports(perch_forge::ForgeCapabilities::AUTO_MERGE),
                     decision,
-                    MergeDecision::Ready
-                        | MergeDecision::Bypass
-                        | MergeDecision::Disabled(DisabledReason::Requirements)
+                    &overview,
                 )
         } else {
             matches!(
@@ -1814,6 +1873,8 @@ mod tests {
                     squash: true,
                     rebase: true,
                 },
+                auto_merge_allowed: Some(true),
+                auto_merge_enabled: false,
                 checks: Checks {
                     state: CheckState::Passing,
                     url: None,
@@ -2092,6 +2153,108 @@ mod tests {
         } if item_id == "item-42" && expected_head_sha == "head-42")),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn auto_merge_button_follows_merge_readiness_repo_setting_and_existing_queue() {
+        use crate::backend::Event;
+        use perch_forge::ForgeCapabilities as Cap;
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = review_state(MergeState::Clean, true).with_forges(app);
+        let set_caps = |capabilities| {
+            app.apply(Event::Forges(perch_forge::ForgeSnapshot::from_summaries(
+                vec![perch_forge::ForgeSummary {
+                    id: perch_core::ForgeId::new("selected").unwrap(),
+                    kind: perch_core::ForgeKind::GitHub,
+                    host: "github.com".into(),
+                    web_base_path: None,
+                    plain_http: false,
+                    capabilities,
+                    experimental: false,
+                    auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                    viewer_identity: None,
+                }],
+            )))
+        };
+        let update_overview = |f: &dyn Fn(&mut PullRequestOverview)| {
+            state.pull_request_overview.update(|slot| {
+                let mut next = (**slot.as_ref().unwrap()).clone();
+                f(&mut next);
+                *slot = Some(Arc::new(next));
+            });
+        };
+        set_caps(Cap::AUTO_MERGE);
+
+        let merge = MergeBox::new(app, state);
+        let view = merge.section(state, Rc::new(Backend::detached()));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 650.0);
+        let settle = |harness: &mut HeadlessHarness| {
+            harness.rebuild();
+            harness.paint();
+        };
+        let press = |harness: &mut HeadlessHarness, name: &str| {
+            let id = named(harness.root_id(), name).unwrap_or_else(|| panic!("no view {name}"));
+            id.request_focus();
+            harness.rebuild();
+            harness.dispatch_event(key(Code::Enter));
+            settle(harness);
+        };
+
+        // Already ready to merge: only immediate merge is offered.
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "merge-action:Squash-and-merge").is_some());
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_none());
+
+        // Blocked without bypass, repo disallows auto-merge: unavailable.
+        update_overview(&|o| {
+            o.merge_state = MergeState::Blocked;
+            o.auto_merge_allowed = Some(false);
+        });
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_none());
+        assert!(named(harness.root_id(), "merge-action:Merge-unavailable").is_some());
+
+        // Blocked without bypass, repo allows auto-merge: only Enable auto-merge.
+        update_overview(&|o| o.auto_merge_allowed = Some(true));
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_some());
+        assert!(named(harness.root_id(), "merge-action:Squash-and-merge").is_none());
+
+        // Opening auto-merge confirmation is cleared if the PR becomes ready.
+        press(&mut harness, "merge-action:Enable-auto-merge");
+        assert!(named(harness.root_id(), "merge-action:Confirm-auto-merge").is_some());
+        update_overview(&|o| o.merge_state = MergeState::Clean);
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "merge-action:Confirm-auto-merge").is_none());
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_none());
+
+        // Blocked without bypass, auto-merge already enabled: disabled confirmation state.
+        update_overview(&|o| {
+            o.merge_state = MergeState::Blocked;
+            o.auto_merge_enabled = true;
+        });
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_none());
+        assert!(named(harness.root_id(), "merge-action:Auto-merge-enabled").is_some());
+        assert!(named(harness.root_id(), "merge-action:Merge-unavailable").is_none());
+
+        // Blocked with bypass: Enable auto-merge appears only when repo allows it and not queued.
+        set_caps(Cap::AUTO_MERGE | Cap::MERGE_ADMIN_BYPASS);
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "merge-bypass").is_some());
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_none());
+
+        update_overview(&|o| o.auto_merge_enabled = false);
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "merge-bypass").is_some());
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_some());
+
+        update_overview(&|o| o.auto_merge_allowed = Some(false));
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "merge-bypass").is_some());
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_none());
     }
 
     #[test]

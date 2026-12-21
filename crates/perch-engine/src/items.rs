@@ -1865,6 +1865,8 @@ mod tests {
                 viewer_can_update_change: None,
                 viewer_permission: Some(permission),
                 allowed_merge_methods: Default::default(),
+                auto_merge_allowed: None,
+                auto_merge_enabled: false,
                 checks: perch_core::Checks {
                     state: perch_core::CheckState::Passing,
                     url: None,

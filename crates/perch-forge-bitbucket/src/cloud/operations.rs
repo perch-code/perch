@@ -626,6 +626,8 @@ impl BitbucketForge {
             viewer_can_update_change: author.then_some(true),
             viewer_permission,
             allowed_merge_methods,
+            auto_merge_allowed: Some(false),
+            auto_merge_enabled: false,
             checks,
             squash_message: Default::default(),
             merge_message: Default::default(),

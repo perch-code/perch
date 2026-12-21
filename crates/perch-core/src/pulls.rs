@@ -133,6 +133,13 @@ pub struct PullRequestOverview {
     pub viewer_can_update_change: Option<bool>,
     pub viewer_permission: Option<RepositoryPermission>,
     pub allowed_merge_methods: MergeMethods,
+    /// Whether this repository allows auto-merge on change requests.
+    /// `None` when the forge does not expose a per-repository toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge_allowed: Option<bool>,
+    /// Whether auto-merge is already queued on this change request.
+    #[serde(default)]
+    pub auto_merge_enabled: bool,
     pub checks: Checks,
     /// The commit message GitHub's merge box would offer for a squash.
     #[serde(default)]
@@ -149,6 +156,12 @@ pub struct PullRequestOverview {
 }
 
 impl PullRequestOverview {
+    /// Whether the repository allows auto-merge, assuming yes when the
+    /// forge does not report a per-repository setting.
+    pub fn allows_auto_merge(&self) -> bool {
+        self.auto_merge_allowed.unwrap_or(true)
+    }
+
     /// Some forges grant permission to merge a protected target branch
     /// independently of the reader's general access to the repository.
     pub fn may_merge(&self) -> bool {

@@ -76,6 +76,10 @@ pub struct GitLabMergeRequest {
     pub user: Option<GitLabMergePermissions>,
     pub allow_collaboration: Option<bool>,
     #[serde(default)]
+    pub auto_merge_enabled: Option<bool>,
+    #[serde(default)]
+    pub merge_when_pipeline_succeeds: Option<bool>,
+    #[serde(default)]
     pub has_conflicts: bool,
     #[serde(default)]
     pub user_notes_count: u32,
@@ -273,10 +277,12 @@ pub fn build_overview(
         "conflict" => MergeState::Dirty,
         "draft_status" => MergeState::Draft,
         "need_rebase" => MergeState::Behind,
-        "ci_must_pass" | "ci_still_running" => MergeState::Unstable,
-        "requested_changes" | "not_approved" | "discussions_not_resolved" | "blocked_status" => {
-            MergeState::Blocked
-        }
+        "ci_must_pass"
+        | "ci_still_running"
+        | "requested_changes"
+        | "not_approved"
+        | "discussions_not_resolved"
+        | "blocked_status" => MergeState::Blocked,
         _ => MergeState::Unknown,
     };
 
@@ -310,6 +316,11 @@ pub fn build_overview(
             squash: true,
             rebase: false,
         },
+        auto_merge_allowed: Some(true),
+        auto_merge_enabled: mr
+            .auto_merge_enabled
+            .or(mr.merge_when_pipeline_succeeds)
+            .unwrap_or(false),
         review_decision,
         viewer_can_merge_as_admin: false,
         viewer_can_merge: Some(mr.user.as_ref().is_some_and(|user| user.can_merge)),

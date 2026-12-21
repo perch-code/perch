@@ -5866,6 +5866,8 @@ pub(crate) mod tests {
                         viewer_can_update_change: None,
                         viewer_permission: Some(permission),
                         allowed_merge_methods: Default::default(),
+                        auto_merge_allowed: None,
+                        auto_merge_enabled: false,
                         checks: perch_core::Checks {
                             state: CheckState::Passing,
                             url: None,
@@ -6261,6 +6263,8 @@ pub(crate) mod tests {
                 squash: true,
                 rebase: true,
             },
+            auto_merge_allowed: None,
+            auto_merge_enabled: false,
             checks,
             squash_message: Default::default(),
             merge_message: Default::default(),

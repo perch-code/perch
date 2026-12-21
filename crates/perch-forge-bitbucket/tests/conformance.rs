@@ -1567,3 +1567,103 @@ async fn dc_viewer_resolves_whoami_header_body_and_application_properties_fallba
         );
     }
 }
+
+#[tokio::test]
+async fn dc_overview_reads_repository_and_pull_request_auto_merge_state() {
+    use perch_core::Config;
+    for (repo_enabled, pr_queued, expected_allowed, expected_enabled) in [
+        (false, false, Some(false), false),
+        (true, false, Some(true), false),
+        (true, true, Some(true), true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (status, body) = match path {
+                        "/rest/api/1.0/application-properties" => {
+                            ("200 OK", r#"{"version":"9.4.24"}"#.to_string())
+                        }
+                        "/rest/api/1.0/projects/PROJ/repos/service/pull-requests/9" => (
+                            "200 OK",
+                            r#"{"id":9,"version":1,"title":"DC PR","state":"OPEN","draft":false,"author":{"user":{"slug":"bob"}},"fromRef":{"displayId":"feat","latestCommit":"111aaa111aaa111aaa111aaa111aaa111aaa111a"},"toRef":{"displayId":"main","latestCommit":"222bbb"}}"#.to_string(),
+                        ),
+                        "/rest/api/1.0/projects/PROJ/repos/service/pull-requests/9/merge" => (
+                            "200 OK",
+                            r#"{"canMerge":false,"outcome":"CLEAN","conflicted":false}"#.to_string(),
+                        ),
+                        "/rest/api/1.0/projects/PROJ/repos/service/settings/pull-requests" => (
+                            "200 OK",
+                            r#"{"mergeConfig":{"strategies":[{"id":"no-ff","enabled":true}]}}"#.to_string(),
+                        ),
+                        "/rest/api/1.0/projects/PROJ/repos/service/settings/auto-merge" => (
+                            "200 OK",
+                            format!(r#"{{"enabled":{repo_enabled}}}"#),
+                        ),
+                        "/rest/api/1.0/projects/PROJ/repos/service/pull-requests/9/auto-merge"
+                            if pr_queued =>
+                        {
+                            ("200 OK", r#"{"id":1}"#.to_string())
+                        }
+                        "/rest/build-status/1.0/commits/111aaa111aaa111aaa111aaa111aaa111aaa111a?limit=100&start=0" => {
+                            ("200 OK", r#"{"values":[],"isLastPage":true}"#.to_string())
+                        }
+                        "/rest/api/1.0/projects/PROJ/repos/service" => (
+                            "200 OK",
+                            r#"{"slug":"service","name":"service","project":{"key":"PROJ"}}"#
+                                .to_string(),
+                        ),
+                        p if p.starts_with("/rest/api/1.0/repos?") => (
+                            "200 OK",
+                            r#"{"values":[{"slug":"service","project":{"key":"PROJ"}}],"isLastPage":true}"#
+                                .to_string(),
+                        ),
+                        _ => ("404 Not Found", "{}".to_string()),
+                    };
+                    let header = if path == "/rest/api/1.0/application-properties" {
+                        "X-AUSERNAME: bob\r\n"
+                    } else {
+                        ""
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = Config::parse(&format!(
+            "[forge.providers.dc]\nkind='bitbucket_data_center'\nhost='bb.internal.example'\napi_url='http://{addr}/rest/api/1.0'\n[forge.providers.dc.auth]\ntoken='pat'"
+        ))
+        .unwrap();
+        let forge = BitbucketForge::from_config(&config.forge_by_id("dc").unwrap()).unwrap();
+        let _ = forge.viewer().await;
+        let subject = SubjectKey::new(
+            RepoKey::new("bb.internal.example", "PROJ/service").unwrap(),
+            ItemKind::PullRequest,
+            9,
+        );
+        let overview = forge.fetch_change_overview(&subject).await.unwrap();
+        task.abort();
+
+        assert_eq!(overview.merge_state, perch_core::MergeState::Blocked);
+        assert_eq!(overview.auto_merge_allowed, expected_allowed);
+        assert_eq!(overview.auto_merge_enabled, expected_enabled);
+    }
+}

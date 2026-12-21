@@ -531,6 +531,8 @@ mod tests {
                 squash: true,
                 rebase: true,
             },
+            auto_merge_allowed: None,
+            auto_merge_enabled: false,
             checks: Checks {
                 state: CheckState::Passing,
                 url: None,

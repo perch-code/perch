@@ -217,6 +217,64 @@ async fn overview_combines_merge_permissions_and_deduplicated_status_rollup() {
     assert!(query.contains("pageInfo"));
     assert!(query.contains("after: $contextsCursor"));
     assert!(query.contains("viewerCanMergeAsAdmin"));
+    assert!(query.contains("autoMergeAllowed"));
+    assert!(query.contains("autoMergeRequest"));
+}
+
+#[tokio::test]
+async fn overview_reads_repository_and_pull_request_auto_merge_state() {
+    let disallowed = serde_json::json!({
+        "data": {
+            "repository": {
+                "merge_commit_allowed": true,
+                "squash_merge_allowed": true,
+                "rebase_merge_allowed": false,
+                "auto_merge_allowed": false,
+                "viewer_permission": "WRITE",
+                "pull_request": {
+                    "head_sha": "abc123",
+                    "mergeable": "MERGEABLE",
+                    "merge_state": "BLOCKED",
+                    "auto_merge_request": null,
+                },
+            },
+        },
+    })
+    .to_string();
+    let queued = serde_json::json!({
+        "data": {
+            "repository": {
+                "merge_commit_allowed": true,
+                "squash_merge_allowed": true,
+                "rebase_merge_allowed": false,
+                "auto_merge_allowed": true,
+                "viewer_permission": "WRITE",
+                "pull_request": {
+                    "head_sha": "abc123",
+                    "mergeable": "MERGEABLE",
+                    "merge_state": "BLOCKED",
+                    "auto_merge_request": { "enabledAt": "2026-09-20T10:00:00Z" },
+                },
+            },
+        },
+    })
+    .to_string();
+    let (base, _) = spawn(vec![
+        Response::new("200 OK", disallowed),
+        Response::new("200 OK", queued),
+    ]);
+    let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+
+    let first = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
+    assert_eq!(first.auto_merge_allowed, Some(false));
+    assert!(!first.allows_auto_merge());
+    assert!(!first.auto_merge_enabled);
+
+    let second = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
+    assert_eq!(second.auto_merge_allowed, Some(true));
+    assert!(second.allows_auto_merge());
+    assert!(second.auto_merge_enabled);
 }
 
 #[tokio::test]

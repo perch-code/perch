@@ -208,6 +208,7 @@ query PullRequestOverview($owner: String!, $name: String!, $number: Int!, $conte
     merge_commit_allowed: mergeCommitAllowed
     squash_merge_allowed: squashMergeAllowed
     rebase_merge_allowed: rebaseMergeAllowed
+    auto_merge_allowed: autoMergeAllowed
     viewer_permission: viewerPermission
     pull_request: pullRequest(number: $number) {
       head_sha: headRefOid
@@ -215,6 +216,9 @@ query PullRequestOverview($owner: String!, $name: String!, $number: Int!, $conte
       merge_state: mergeStateStatus
       review_decision: reviewDecision
       viewer_can_merge_as_admin: viewerCanMergeAsAdmin
+      auto_merge_request: autoMergeRequest {
+        enabledAt
+      }
       base_ref_name: baseRefName
       cross_repository: isCrossRepository
       maintainer_can_modify: maintainerCanModify
@@ -313,6 +317,8 @@ struct OverviewRepositoryPayload {
     squash_merge_allowed: bool,
     rebase_merge_allowed: bool,
     #[serde(default)]
+    auto_merge_allowed: Option<bool>,
+    #[serde(default)]
     viewer_permission: Option<String>,
     #[serde(default)]
     pull_request: Option<OverviewPullPayload>,
@@ -342,6 +348,8 @@ impl OverviewRepositoryPayload {
                 squash: self.squash_merge_allowed,
                 rebase: self.rebase_merge_allowed,
             },
+            auto_merge_allowed: self.auto_merge_allowed,
+            auto_merge_enabled: pull.auto_merge_request.is_some(),
             squash_message: CommitMessage {
                 title: pull.squash_title,
                 body: pull.squash_body,
@@ -372,6 +380,8 @@ pub struct PullRequestOverviewPage {
     base_ref_name: String,
     viewer_permission: Option<RepositoryPermission>,
     allowed_merge_methods: MergeMethods,
+    auto_merge_allowed: Option<bool>,
+    auto_merge_enabled: bool,
     squash_message: CommitMessage,
     merge_message: CommitMessage,
     cross_repository: bool,
@@ -478,6 +488,8 @@ impl PullRequestOverviewAccumulator {
             viewer_can_update_change: None,
             viewer_permission: self.latest.viewer_permission,
             allowed_merge_methods: self.latest.allowed_merge_methods,
+            auto_merge_allowed: self.latest.auto_merge_allowed,
+            auto_merge_enabled: self.latest.auto_merge_enabled,
             checks: checks_from_contexts(self.latest.check_state, self.check_contexts),
             squash_message: self.latest.squash_message,
             merge_message: self.latest.merge_message,
@@ -500,6 +512,8 @@ struct OverviewPullPayload {
     #[serde(default)]
     viewer_can_merge_as_admin: bool,
     #[serde(default)]
+    auto_merge_request: Option<AutoMergeRequestPayload>,
+    #[serde(default)]
     base_ref_name: String,
     #[serde(default)]
     cross_repository: bool,
@@ -516,6 +530,9 @@ struct OverviewPullPayload {
     #[serde(default)]
     status_check_rollup: Option<StatusCheckRollupPayload>,
 }
+
+#[derive(Debug, Deserialize)]
+struct AutoMergeRequestPayload {}
 
 #[derive(Debug, Deserialize)]
 struct StatusCheckRollupPayload {

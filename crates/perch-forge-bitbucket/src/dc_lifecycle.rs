@@ -223,6 +223,39 @@ impl BitbucketForge {
             Some(head) => self.dc_can_write(head).await?,
             None => write,
         };
+        let (auto_merge_allowed, auto_merge_enabled) =
+            if self.dc_auto_merge_supported() && pr.is_open() {
+                let allowed = match self
+                    .http
+                    .get_json::<Value>(&format!(
+                        "{}/settings/auto-merge",
+                        self.dc_repo_url(&key.repo)?
+                    ))
+                    .await
+                    .map_err(ForgeError::from)
+                {
+                    Ok(settings) => settings["enabled"].as_bool(),
+                    Err(ForgeError::NotFound(_) | ForgeError::Forbidden(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                let enabled = if allowed == Some(false) {
+                    false
+                } else {
+                    match self
+                        .http
+                        .get_json::<Value>(&format!("{}/auto-merge", self.subject_url(key)?))
+                        .await
+                        .map_err(ForgeError::from)
+                    {
+                        Ok(_) => true,
+                        Err(ForgeError::NotFound(_) | ForgeError::Forbidden(_)) => false,
+                        Err(err) => return Err(err),
+                    }
+                };
+                (allowed, enabled)
+            } else {
+                (Some(false), false)
+            };
         Ok(PullRequestOverview {
             review_decision: pr.review_decision,
             mergeable: if conflict {
@@ -263,6 +296,8 @@ impl BitbucketForge {
                 squash: strategy(MergeMethod::Squash, &allowed).is_some(),
                 rebase: strategy(MergeMethod::Rebase, &allowed).is_some(),
             },
+            auto_merge_allowed,
+            auto_merge_enabled,
             checks,
             head_sha: pr.head_sha,
             squash_message: Default::default(),

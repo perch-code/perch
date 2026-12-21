@@ -17112,6 +17112,12 @@ fn validate_merge_attempt(
     if bypass_requirements && !overview.viewer_can_merge_as_admin {
         return Err("You do not have permission to bypass branch requirements".into());
     }
+    if auto_merge && !overview.allows_auto_merge() {
+        return Err("Auto-merge is not enabled for this repository".into());
+    }
+    if auto_merge && overview.auto_merge_enabled {
+        return Err(format!("Auto-merge is already enabled for this {change}"));
+    }
     match overview.mergeable {
         MergeableState::Conflicting => {
             return Err(format!(
@@ -30793,6 +30799,8 @@ mod tests {
                 squash: true,
                 rebase: true,
             },
+            auto_merge_allowed: Some(true),
+            auto_merge_enabled: false,
             checks: perch_core::Checks {
                 state: perch_core::CheckState::Passing,
                 url: None,
@@ -31064,6 +31072,57 @@ mod tests {
         )
         .unwrap_err()
         .contains("current review"));
+    }
+
+    #[test]
+    fn auto_merge_validation_checks_repository_setting_and_existing_queue() {
+        let pull = pull_request(7);
+        let mut overview = merge_overview(MergeState::Blocked);
+        assert_eq!(
+            validate_merge_attempt(
+                "pull request",
+                &pull,
+                "h7",
+                false,
+                &overview,
+                "h7",
+                MergeMethod::Squash,
+                false,
+                true
+            ),
+            Ok(())
+        );
+
+        overview.auto_merge_allowed = Some(false);
+        assert!(validate_merge_attempt(
+            "pull request",
+            &pull,
+            "h7",
+            false,
+            &overview,
+            "h7",
+            MergeMethod::Squash,
+            false,
+            true
+        )
+        .unwrap_err()
+        .contains("not enabled for this repository"));
+
+        overview.auto_merge_allowed = Some(true);
+        overview.auto_merge_enabled = true;
+        assert!(validate_merge_attempt(
+            "pull request",
+            &pull,
+            "h7",
+            false,
+            &overview,
+            "h7",
+            MergeMethod::Squash,
+            false,
+            true
+        )
+        .unwrap_err()
+        .contains("already enabled"));
     }
 
     #[test]
