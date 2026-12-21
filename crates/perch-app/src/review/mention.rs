@@ -618,9 +618,6 @@ pub enum Suggestion {
 pub struct Shown {
     owner: u64,
     pub suggestions: Arc<Vec<Suggestion>>,
-    /// Where the `@` is in the window: its left edge, and the top and the
-    /// bottom of its line. Read as the box scrolls.
-    place: Rc<dyn Fn() -> (f64, f64, f64)>,
     /// Put a row's text in place of the mention.
     accept: Rc<dyn Fn(usize)>,
 }
@@ -630,6 +627,9 @@ pub struct Shown {
 #[derive(Clone, Copy)]
 pub struct Mentions {
     pub shown: RwSignal<Option<Shown>>,
+    /// The left edge of the trigger and the top and bottom of its line
+    /// in window coordinates, updated by the editor while the list is up.
+    anchor: RwSignal<(f64, f64, f64)>,
     /// The row Enter takes: the first, whenever the query changes.
     pub selected: RwSignal<usize>,
     /// The people GitHub found for each query it was asked, `None` while
@@ -666,6 +666,7 @@ impl Mentions {
     pub fn new() -> Self {
         Mentions {
             shown: RwSignal::new(None),
+            anchor: RwSignal::new((0.0, 0.0, 0.0)),
             selected: RwSignal::new(0),
             found: RwSignal::new(HashMap::new()),
             references: RwSignal::new(HashMap::new()),
@@ -1160,16 +1161,19 @@ pub fn attach(
             state.mentions.selected.set(0);
         }
         let suggestions = Arc::new(suggestions);
+        // Track scrolling here, for the lifetime of this query. Floem
+        // disposes effects that read the editor's signals when it removes
+        // the editor, before cleanup can hide the window's menu.
         let place_ed = ed.clone();
-        let place = Rc::new(move || {
+        Effect::new(move |_| {
             let origin = place_ed.window_origin.get();
             let viewport = place_ed.viewport.get();
             let (above, below) = place_ed.points_of_offset(at, CursorAffinity::Forward);
-            (
+            state.mentions.anchor.set((
                 origin.x + above.x - viewport.x0,
                 origin.y + above.y - viewport.y0,
                 origin.y + below.y - viewport.y0,
-            )
+            ));
         });
         let accept_ed = ed.clone();
         let taken = suggestions.clone();
@@ -1191,7 +1195,6 @@ pub fn attach(
         state.mentions.shown.set(Some(Shown {
             owner,
             suggestions,
-            place,
             accept,
         }));
     });
@@ -1347,7 +1350,7 @@ pub fn popup(app: AppState, state: ReviewState) -> impl IntoView {
         let height = rows * theme::GO_TO_ROW_HEIGHT + 2.0 * theme::GO_TO_PADDING + 2.0;
         let window = (app.window_width.get(), app.window_height.get());
         let width = theme::MENTION_WIDTH.min(window.0 - 2.0 * GUTTER).max(0.0);
-        let (left, top) = placement((shown.place)(), (width, height), window);
+        let (left, top) = placement(state.mentions.anchor.get(), (width, height), window);
         s.position(Position::Absolute)
             .inset_left(left)
             .inset_top(top)

@@ -4139,6 +4139,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn closing_a_focused_comment_editor_removes_the_whole_suggestion_menu() {
+        use crate::review::model::Destination;
+
+        let mut discussion = discussion();
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
+        discussion.comments[0].viewer_can_update = true;
+        let (mut harness, _, state) =
+            app_harness_on(crate::backend::Backend::detached(), discussion);
+        state.composer_autofocus.set(true);
+        state.mentions.install_references(
+            false,
+            "2330".into(),
+            vec![perch_core::IssueReference {
+                number: 2330,
+                title: "Related change".into(),
+                state: perch_core::SubjectState::PrOpen,
+            }],
+        );
+        state.open_composer_with(
+            None,
+            None,
+            "See #2330".into(),
+            Destination::GitHub,
+            Some("IC_1".into()),
+        );
+        settle(&mut harness);
+        assert!(shown(&harness, "mention-row:#2330"));
+
+        // The editor goes away without first losing focus.
+        state.close_composer();
+        settle(&mut harness);
+        assert!(state.mentions.shown.get().is_none());
+        assert!(!shown(&harness, "mentions"), "the empty menu stayed up");
+
+        // The next editor can still show and dismiss the same suggestions.
+        state.open_composer_with(None, None, "#2330".into(), Destination::GitHub, None);
+        settle(&mut harness);
+        assert!(shown(&harness, "mention-row:#2330"));
+        harness.dispatch_event(escape());
+        settle(&mut harness);
+        assert!(!shown(&harness, "mentions"));
+        assert!(state.composer.get().is_some());
+    }
+
     /// The description and a review's summary, which GitHub says the
     /// reader may edit, are edited in their cards as a comment is, each
     /// by its own place; neither offers Edit without GitHub's say so.
