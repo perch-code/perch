@@ -320,6 +320,25 @@ mod tests {
     }
 
     #[test]
+    fn image_permissions_follow_the_desktop_across_engines() {
+        let approval = Setting::ImageOrigin {
+            origin: "https://images.example".into(),
+            allow: true,
+        };
+        assert_eq!(
+            route(vec![approval.clone()], true),
+            (vec![approval], vec![])
+        );
+        let desktop = Local::of("[ui.auto_load_images]\n\"https://images.example\" = true".into());
+        let remote = Local::of("[ui.auto_load_images]\n\"https://other.example\" = true".into());
+        let merged = merge(alone("/home/remote/config.toml".into(), &remote), &desktop);
+        assert_eq!(
+            merged.config.unwrap().ui.auto_load_images,
+            desktop.config.ui.auto_load_images
+        );
+    }
+
+    #[test]
     fn voice_always_uses_the_desktop_microphone_and_preferences() {
         use perch_core::config::VoiceInputMode;
 

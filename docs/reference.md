@@ -200,10 +200,19 @@ change a binding.
 ## Timeline
 
 Conversation shows the description and the activity the forge supplies.
-Choose **Load image** to display a picture embedded in Markdown. The button
-names the host the engine will contact. For images outside the configured
-forge endpoints, the engine connects directly to public addresses and checks
-each redirect. This also applies to images in generated summaries.
+When Markdown includes an image, Perch shows the site the engine will
+contact. Adjacent images from the same site share a prompt. Choose
+**Load once** for just those images or **Always load** to remember the site for
+all pull requests and issues on this device. This also applies to images in
+generated summaries. To revoke access, go to
+**Settings → General → Automatic image loading** and choose **Ask again**
+beside the site.
+
+Approval covers the exact host, protocol and port of the image URL.
+For images outside the configured forge endpoints, the engine connects
+directly to public addresses and checks each redirect. Click a linked
+image or its fallback text to open the link.
+
 GitLab system notes appear as timeline events alongside the discussion.
 On both Bitbucket editions, Perch shows PR comments, inline discussions,
 and activity such as approvals, declines, and merges. On GitHub, timeline events show who acted
@@ -653,6 +662,15 @@ On macOS, the code font is SF Mono. On Linux, set `code_font` and restart.
 Otherwise Perch uses the first installed font from JetBrains Mono, DejaVu Sans
 Mono, Noto Sans Mono, Liberation Mono, Adwaita Mono, and Droid Sans Mono.
 
+Perch saves sites approved for automatic image loading in the desktop
+configuration, even when the engine runs over SSH. For example, choosing
+**Always load** on a Shields badge adds this entry.
+
+```toml
+[ui.auto_load_images]
+"https://img.shields.io" = true
+```
+
 Loading a Rust or Java project can run code from the checkout. `rust-analyzer`
 runs build scripts and proc macros and reads `.cargo/config.toml` and
 `rust-toolchain.toml`. `jdtls` can run Gradle or Maven. On your own work in a
@@ -730,10 +748,12 @@ applies again.
 
 Under **General**, **Source forges** lists your built-in and configured
 accounts, shows detected self-hosted `gh` and `glab` hosts with a **Connect**
-button, and lets you add accounts or manage saved tokens; **Sync** sets the
-refresh interval and legacy GitHub Enterprise host; and **Configuration files**
-shows where each `config.toml` lives. Use **Repositories** to add or remove a
-clone. Under **Knowledge**, add or remove directories and choose which
+button, and lets you add accounts or manage saved tokens. **Sync** sets the
+refresh interval and legacy GitHub Enterprise host. **Automatic image loading**
+lists sites you approved with **Always load**. Choose **Ask again** to remove
+a site. **Configuration files** shows where each `config.toml` lives.
+Use **Repositories** to add or remove a clone. Under **Knowledge**, add
+or remove directories and choose which
 repositories can use them.
 
 You can also edit `config.toml` directly. Perch checks `config.toml`,

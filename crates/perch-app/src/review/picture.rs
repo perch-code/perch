@@ -223,7 +223,7 @@ impl Drawing {
 /// so a diagram's labels would be dropped: a file with text gets the
 /// system's fonts, loaded once for the app's life. A file without keeps
 /// the empty database, since loading the fonts takes a moment.
-fn options(markup: &str) -> usvg::Options<'static> {
+pub(super) fn options(markup: &str) -> usvg::Options<'static> {
     let mut options = usvg::Options::default();
     if markup.contains("<text") {
         options.fontdb = fonts();

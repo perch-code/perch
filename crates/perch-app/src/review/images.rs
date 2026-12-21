@@ -1,11 +1,9 @@
 //! The pictures a comment shows: a screenshot pasted into a pull request,
 //! drawn in the thread as GitHub draws it rather than named by a link.
 //!
-//! A picture is asked for the first time a view shows it, downloaded by
-//! the engine, and decoded here, off the main thread, into the pixels
-//! the renderer draws. What came back is kept for the session, by
-//! address, for every window: a thread drawn again, or the same comment
-//! in another window, draws at once.
+//! Once the reader approves a picture or its site, the engine downloads
+//! it and a worker here decodes it into pixels. The windows share a
+//! cache of decoded pictures for the session.
 //!
 //! It is shrunk to [`MAX_SIDE`] as it is decoded. vger keeps a picture in
 //! its atlas at its own size and grows the atlas, for good, to twice the
@@ -27,7 +25,16 @@ use floem::peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat, Im
 use floem::reactive::{Memo, RwSignal, Scope, SignalGet, SignalUpdate, SignalWith};
 use floem::{Renderer, View, ViewId};
 use image::imageops::FilterType;
+use perch_core::config::UiConfig;
 use perch_engine::review::images::Downloaded;
+use resvg::{tiny_skia, usvg};
+
+/// Maximum width or height accepted before scaling a download.
+const MAX_SOURCE_SIDE: u32 = 16_384;
+
+/// Bound the work of building a tree before we know its dimensions.
+const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SVG_NODES: u32 = 50_000;
 
 /// The most pixels a side of a picture keeps: a comment's column at 2x.
 pub const MAX_SIDE: u32 = 1536;
@@ -73,25 +80,11 @@ impl PartialEq for Decoded {
 /// [`MAX_SIDE`]; `None` when they are not a picture this decodes, or one
 /// too large to. Slow for a big one: off the main thread.
 pub fn decode(bytes: &[u8], url: &str) -> Option<Decoded> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(512 * 1024 * 1024);
-    reader.limits(limits);
-    let picture = reader.decode().ok()?;
-    let natural = (picture.width(), picture.height());
-    if natural.0 == 0 || natural.1 == 0 {
-        return None;
-    }
-    let picture = if natural.0.max(natural.1) > MAX_SIDE {
-        picture.resize(MAX_SIDE, MAX_SIDE, FilterType::CatmullRom)
-    } else {
-        picture
+    // Badge services often use URLs without a file extension.
+    let (natural, pixels) = match image::guess_format(bytes) {
+        Ok(format) => decode_raster(bytes, format)?,
+        Err(_) => decode_svg(bytes)?,
     };
-    let pixels = picture.into_rgba8();
     let (width, height) = pixels.dimensions();
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
@@ -111,10 +104,104 @@ pub fn decode(bytes: &[u8], url: &str) -> Option<Decoded> {
     })
 }
 
+fn decode_raster(
+    bytes: &[u8],
+    format: image::ImageFormat,
+) -> Option<((u32, u32), image::RgbaImage)> {
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_SIDE);
+    limits.max_image_height = Some(MAX_SOURCE_SIDE);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let picture = reader.decode().ok()?;
+    let natural = (picture.width(), picture.height());
+    if natural.0 == 0 || natural.1 == 0 {
+        return None;
+    }
+    let picture = if natural.0.max(natural.1) > MAX_SIDE {
+        picture.resize(MAX_SIDE, MAX_SIDE, FilterType::CatmullRom)
+    } else {
+        picture
+    };
+    Some((natural, picture.into_rgba8()))
+}
+
+/// Keep labels sharp at 2x while using the same atlas and cache limits as photos.
+fn decode_svg(bytes: &[u8]) -> Option<((u32, u32), image::RgbaImage)> {
+    let tree = svg_tree(bytes, true)?;
+    let size = tree.size();
+    let scale = (MAX_SIDE as f32 / size.width().max(size.height())).min(2.0);
+    let width = (size.width() * scale).round().max(1.0) as u32;
+    let height = (size.height() * scale).round().max(1.0) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    let transform = tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // tiny-skia premultiplies alpha. The image brush expects straight RGBA.
+    let mut pixels = image::RgbaImage::new(width, height);
+    for (out, pixel) in pixels.pixels_mut().zip(pixmap.pixels()) {
+        let p = pixel.demultiply();
+        *out = image::Rgba([p.red(), p.green(), p.blue(), p.alpha()]);
+    }
+    Some((size.to_int_size().dimensions(), pixels))
+}
+
+/// Only the downloaded bytes may supply images. Allow a badge's inline SVG
+/// logo, but no further nesting, compressed images or local file lookups.
+fn svg_tree(bytes: &[u8], allow_logo: bool) -> Option<usvg::Tree> {
+    if bytes.len() > MAX_SVG_BYTES {
+        return None;
+    }
+    let markup = std::str::from_utf8(bytes).ok()?;
+    let xml = usvg::roxmltree::Document::parse_with_options(
+        markup,
+        usvg::roxmltree::ParsingOptions {
+            nodes_limit: MAX_SVG_NODES,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let mut options = super::picture::options(markup);
+    options.image_href_resolver = usvg::ImageHrefResolver {
+        resolve_string: Box::new(|_, _| None),
+        resolve_data: Box::new(move |mime, data, _| {
+            if allow_logo && mime == "image/svg+xml" {
+                svg_tree(&data, false).map(usvg::ImageKind::SVG)
+            } else {
+                None
+            }
+        }),
+    };
+    let tree = usvg::Tree::from_xmltree(&xml, &options).ok()?;
+    let size = tree.size();
+    // resvg sizes a pattern tile independently of the output pixmap, so
+    // even a small canvas could request an arbitrarily large allocation.
+    (tree.root().has_children()
+        && tree.patterns().is_empty()
+        && size.width().max(size.height()) <= MAX_SOURCE_SIDE as f32)
+        .then_some(tree)
+}
+
 /// Whether a picture's address is one to download: a relative one names a
 /// file in a repository whose root this does not know.
 pub fn fetchable(src: &str) -> bool {
     src.starts_with("https://") || src.starts_with("http://")
+}
+
+/// Match the exact site, never a suffix, path or query. A different scheme
+/// or non-default port is a separate permission.
+pub(super) fn origin(src: &str) -> Option<String> {
+    let url = url::Url::parse(src).ok()?;
+    (matches!(url.scheme(), "https" | "http")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.origin().ascii_serialization())
+}
+
+pub(crate) fn site_label(origin: &str) -> &str {
+    origin.strip_prefix("https://").unwrap_or(origin)
 }
 
 pub(crate) struct Store {
@@ -142,6 +229,24 @@ impl Store {
             decoding: RefCell::default(),
             kept: RefCell::default(),
         }
+    }
+
+    /// A disconnected engine may have missed a request. Don't replay it
+    /// on reconnect if the reader has since revoked that site's permission.
+    pub(crate) fn permissions_changed(&self, before: &UiConfig, after: &UiConfig) {
+        if before.auto_load_images == after.auto_load_images {
+            return;
+        }
+        self.pictures.with_untracked(|pictures| {
+            self.asked.borrow_mut().retain(|key| {
+                let (_, src) = split_key(key);
+                pictures.contains_key(key)
+                    || origin(src).is_none_or(|site| {
+                        before.auto_load_images.get(&site) != Some(&true)
+                            || after.auto_load_images.get(&site) == Some(&true)
+                    })
+            });
+        });
     }
 }
 
@@ -219,10 +324,13 @@ fn picture_key(item_id: Option<&str>, url: &str) -> String {
     }
 }
 
+fn split_key(key: &str) -> (Option<&str>, &str) {
+    key.split_once('\0')
+        .map_or((None, key), |(id, url)| (Some(id), url))
+}
+
 fn ask(key: &str) {
-    let (item, src) = key
-        .split_once('\0')
-        .map_or((None, key), |(id, url)| (Some(id), url));
+    let (item, src) = split_key(key);
     #[cfg(test)]
     ASKED.with(|asked| asked.borrow_mut().push(src.to_string()));
     crate::windows::want_picture(src, item);
@@ -471,6 +579,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_extensionless_svg_badge_draws_its_label_and_embedded_logo() {
+        let badge = br#"<svg xmlns="http://www.w3.org/2000/svg" width="99" height="20">
+            <rect width="99" height="20" fill="black"/>
+            <image x="2" y="6" width="8" height="8"
+                href="data:image/svg+xml,&lt;svg width='8' height='8'&gt;&lt;rect width='8' height='8' fill='red'/&gt;&lt;/svg&gt;"/>
+            <text x="15" y="14" font-size="11" font-family="sans-serif" fill="white">Feedback</text>
+        </svg>"#;
+        let decoded = decode(badge, "https://img.shields.io/badge/Feedback-555").unwrap();
+        assert_eq!(decoded.natural, (99, 20));
+        let image = &decoded.brush.image;
+        assert_eq!((image.width, image.height), (198, 40));
+        let mut pixels = image.data.data().chunks_exact(4);
+        assert!(pixels.clone().any(|p| p == [255, 0, 0, 255]), "logo");
+        assert!(pixels.any(|p| p[1] > 0), "label");
+    }
+
+    #[test]
+    fn a_downloaded_svg_cannot_read_a_local_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.png");
+        std::fs::write(&path, png(8, 8)).unwrap();
+        let svg = format!(
+            r#"<svg width="8" height="8"><image href="{}" width="8" height="8"/></svg>"#,
+            path.display()
+        );
+        assert!(decode(svg.as_bytes(), "https://x/badge").is_none());
+    }
+
+    #[test]
+    fn svg_dimensions_are_limited_before_drawing() {
+        let svg = br#"<svg viewBox="0 0 4096 1024"><rect width="4096" height="1024"/></svg>"#;
+        let decoded = decode(svg, "https://x/wide.svg").unwrap();
+        assert_eq!(decoded.natural, (4096, 1024));
+        let image = &decoded.brush.image;
+        assert_eq!((image.width, image.height), (MAX_SIDE, MAX_SIDE / 4));
+        let huge = br#"<svg width="1000000" height="20"><circle r="5"/></svg>"#;
+        assert!(decode(huge, "https://x/huge.svg").is_none());
+        let pattern = br#"<svg width="20" height="20">
+            <pattern id="tile" width="1" height="1"><circle r="5"/></pattern>
+            <rect width="20" height="20" fill="url(#tile)"/>
+        </svg>"#;
+        assert!(decode(pattern, "https://x/pattern.svg").is_none());
+    }
+
+    #[test]
     fn one_picture_address_is_cached_independently_for_two_open_items() {
         let _root = floem::headless::TestRoot::new();
         let url = "https://example/image";
@@ -519,7 +672,31 @@ pub(crate) mod tests {
     #[test]
     fn what_is_not_a_picture_does_not_decode() {
         assert!(decode(b"<html>Not Found</html>", "https://x/a.png").is_none());
+        assert!(decode(b"<svg><rect>", "https://x/broken.svg").is_none());
         assert!(decode(&[], "https://x/a.png").is_none());
+    }
+
+    #[test]
+    fn image_permissions_match_the_exact_site() {
+        let site = origin("https://IMG.shields.io:443/badge/one?token=secret#fragment");
+        assert_eq!(site.as_deref(), Some("https://img.shields.io"));
+        assert_eq!(site, origin("https://img.shields.io/badge/two"));
+        for other in [
+            "http://img.shields.io/",
+            "https://img.shields.io:8443/",
+            "https://img.shields.io.example.com/",
+            "https://sub.img.shields.io/",
+            "https://shields.io/",
+        ] {
+            assert_ne!(origin(other), site);
+        }
+        for invalid in [
+            "https://name@img.shields.io/path",
+            "file:///picture",
+            "https://",
+        ] {
+            assert!(origin(invalid).is_none());
+        }
     }
 
     #[test]
@@ -569,6 +746,21 @@ pub(crate) mod tests {
         asked();
         ask_again();
         assert_eq!(asked(), vec![lost.to_string()]);
+    }
+
+    #[test]
+    fn reconnect_skips_downloads_from_a_revoked_site() {
+        let _root = floem::headless::TestRoot::new();
+        let mut allowed = UiConfig::default();
+        allowed
+            .auto_load_images
+            .insert("https://example.org".into(), true);
+        want_key(&picture_key(Some("pr"), "https://example.org/first"));
+        want("https://other.org/once");
+        asked();
+        with_store(|store| store.permissions_changed(&allowed, &UiConfig::default()));
+        ask_again();
+        assert_eq!(asked(), ["https://other.org/once"]);
     }
 
     #[test]

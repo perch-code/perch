@@ -105,6 +105,8 @@ fn open_item_in_window(
 pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let review = review.with_forges(state);
     state.review.set(Some(review));
+    // Markdown can ask to remember an image origin from anywhere in the window.
+    floem::reactive::Context::provide(settings::Page::new(state, backend.clone()).here());
 
     let review_backend = backend.clone();
     // Opening from the sidebar.

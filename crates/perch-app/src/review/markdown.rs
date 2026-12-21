@@ -28,11 +28,11 @@
 //! chevron, shut until clicked.
 //!
 //! A picture, written `![alt](https://…)` or as the `<img>` GitHub's
-//! editor pastes a screenshot as, loads when the reader clicks. Once
-//! loaded, it is drawn on a line of its own, as wide
+//! editor pastes a screenshot as, loads when the reader clicks or has
+//! already approved its site. Once loaded, it is drawn on a line of its own, as wide
 //! as it is or as the column, whichever is narrower (see
 //! [`crate::review::images`]). Until it has come, and if it cannot, it is
-//! its alt text, linked to it.
+//! its alt text. Either opens the enclosing link, or the image itself.
 //!
 //! Math is typeset, as GitHub's MathJax sets it (see
 //! [`crate::review::math`]): `$…$` in the line, as the TeX would have it
@@ -82,7 +82,8 @@ use crate::review::math::{self, Formula};
 use crate::review::model::ReviewState;
 use crate::review::suggestion::{Original, OriginalAt, SuggestionRange};
 use crate::theme;
-use crate::ui::widgets::{clickable, follow_link, sidebar_glyph};
+use crate::ui::settings::Page;
+use crate::ui::widgets::{action_button, clickable, follow_link, on_press, sidebar_glyph};
 
 /// The extensions GitHub renders. Not `Options::all()`: smart punctuation,
 /// wikilinks, definition lists, heading attributes and metadata blocks
@@ -141,6 +142,12 @@ pub struct Image {
     /// The size its tag asks for, in points.
     pub width: Option<f64>,
     pub height: Option<f64>,
+}
+
+impl Image {
+    fn target(&self) -> &str {
+        self.link.as_deref().unwrap_or(&self.src)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1141,11 +1148,10 @@ impl From<Alignment> for Align {
     }
 }
 
-/// A picture as a run of its alt text, linked to it, that a paragraph
-/// takes out to draw.
+/// A picture as a run of linked alt text that a paragraph takes out to draw.
 fn push_image(spans: &mut Vec<Span>, style: &Marks, image: Image) {
     let s = Span {
-        link: Some(image.src.clone()),
+        link: Some(image.target().to_owned()),
         image: Some(Box::new(image.clone())),
         ..style.span()
     };
@@ -3115,15 +3121,24 @@ fn stack(blocks: Vec<Block>, ctx: Ctx) -> AnyView {
                 .map(|pair| gap_before(&pair[0], &pair[1], ctx.quiet) * unit),
         )
         .collect();
-    let children: Vec<AnyView> = blocks
-        .into_iter()
-        .zip(gaps)
-        .map(|(block, gap)| {
+    let mut children = Vec::with_capacity(blocks.len());
+    let mut blocks = blocks.into_iter().zip(gaps).peekable();
+    while let Some((block, gap)) = blocks.next() {
+        let view = if let Block::Image(first) = block {
+            // A row of badges from one site only needs one decision.
+            let origin = images::origin(&first.src);
+            let mut group = vec![(first, 0.0)];
+            while let Some((Block::Image(image), gap)) = blocks.next_if(|(block, _)| {
+                matches!(block, Block::Image(next) if origin.is_some() && images::origin(&next.src) == origin)
+            }) {
+                group.push((image, gap));
+            }
+            image_view(origin, group, ctx.clone())
+        } else {
             block_view(block, ctx.clone())
-                .style(move |s| s.margin_top(gap))
-                .into_any()
-        })
-        .collect();
+        };
+        children.push(view.style(move |s| s.margin_top(gap)).into_any());
+    }
     Stack::vertical_from_iter(children)
         .style(move |s| s.flex_col().width_full())
         .into_any()
@@ -3140,7 +3155,7 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
             ctx.refs,
             ctx.hovered_citation,
         ),
-        Block::Image(image) => image_view(image, ctx),
+        Block::Image(image) => image_view(images::origin(&image.src), vec![(image, 0.0)], ctx),
         Block::Math(formula) => {
             math::display(formula, f64::from(ctx.size * math::SCALE), ctx.color).into_any()
         }
@@ -3193,34 +3208,141 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
     }
 }
 
-/// A picture, as wide as it is or as the column, whichever is narrower,
-/// that opens on a click where its link goes, or itself. It is its alt
-/// text, linked to it, until it has come and if it does not.
-fn image_view(image: Image, ctx: Ctx) -> AnyView {
-    // Forge text and generated summaries can name arbitrary URLs. Rendering
-    // either must not contact an image host until the reader chooses to.
-    let load = RwSignal::new(false);
+/// The desktop setting is shared across windows. A one-time choice belongs
+/// only to this group. Neither the cache nor a new comment grants permission.
+fn image_view(origin: Option<String>, group: Vec<(Image, f64)>, ctx: Ctx) -> AnyView {
+    let once = RwSignal::new(false);
+    let page = floem::reactive::Context::get::<Page>();
+    let allowed = {
+        let site = origin.clone();
+        let page = page.clone();
+        Memo::new(move |_| {
+            once.get()
+                || page
+                    .as_ref()
+                    .zip(site.as_ref())
+                    .is_some_and(|(page, site)| {
+                        page.with_config(|c| c.ui.auto_load_images.get(site) == Some(&true))
+                    })
+        })
+    };
     dyn_container(
-        move || load.get(),
+        move || allowed.get(),
         move |loading| {
             if loading {
-                loaded_image_view(image.clone(), ctx.clone())
-            } else {
-                let source = url::Url::parse(&image.src)
-                    .ok()
-                    .and_then(|url| url.host_str().map(str::to_owned));
-                let label = match source {
-                    Some(host) => format!("Load image from {host} · {}", image.alt),
-                    None => format!("Load image · {}", image.alt),
-                };
-                floem::views::Button::new(Label::new(label))
-                    .action(move || load.set(true))
-                    .debug_name("load markdown image")
+                let pictures = group.iter().map(|(image, gap)| {
+                    let gap = *gap;
+                    loaded_image_view(image.clone(), ctx.clone()).style(move |s| s.margin_top(gap))
+                });
+                Stack::vertical_from_iter(pictures)
+                    .style(|s| s.width_full())
                     .into_any()
+            } else {
+                image_prompt(origin.as_deref(), &group, page.clone(), once)
             }
         },
     )
+    .style(|s| s.width_full())
     .into_any()
+}
+
+fn image_prompt(
+    origin: Option<&str>,
+    group: &[(Image, f64)],
+    page: Option<Page>,
+    once: RwSignal<bool>,
+) -> AnyView {
+    let site = origin.map(images::site_label).unwrap_or("External image");
+    let title = match (origin, group.len()) {
+        (None, _) => site.to_owned(),
+        (_, 1) => format!("Image from {site}"),
+        (_, count) => format!("{count} images from {site}"),
+    };
+    let alt = group
+        .iter()
+        .map(|(image, _)| image.alt.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let details = Stack::horizontal((
+        sidebar_glyph(SidebarIcon::Image, theme::fg_muted)
+            .style(|s| s.size(18.0, 18.0).flex_shrink(0.0_f32)),
+        Stack::vertical((
+            Label::new(title).style(|s| {
+                s.font_size(theme::TEXT_META)
+                    .font_weight(theme::weight_emphasis())
+                    .color(theme::fg())
+                    .width_full()
+                    .text_wrap()
+            }),
+            Label::new(alt).style(|s| {
+                s.font_size(theme::TEXT_BADGE)
+                    .color(theme::fg_muted())
+                    .width_full()
+                    .text_ellipsis()
+            }),
+        ))
+        .style(|s| s.gap(2.0).min_width(0.0).flex_grow(1.0_f32).flex_basis(0.0)),
+    ))
+    .style(|s| {
+        s.items_center()
+            .gap(10.0)
+            .min_width(0.0)
+            .flex_grow(1.0_f32)
+            .flex_basis(190.0)
+    });
+    let load = on_press(
+        Label::new("Load once").style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .font_weight(theme::weight_emphasis())
+                .color(theme::fg_muted())
+                .padding_horiz(8.0)
+                .padding_vert(7.0)
+                .border_radius(theme::RADIUS)
+                .hover(|s| s.background(theme::canvas_hover()).color(theme::fg()))
+        }),
+        move || once.set(true),
+    )
+    .debug_name("load markdown image");
+    let always = if let Some((page, origin)) = page.zip(origin) {
+        let enabled = page.clone();
+        let origin = origin.to_owned();
+        let button = action_button(
+            || "Always load".to_string(),
+            "always load markdown images",
+            false,
+            move || enabled.writable(),
+            move || {
+                page.write(perch_core::Setting::ImageOrigin {
+                    origin: origin.clone(),
+                    allow: true,
+                })
+            },
+        );
+        let tip = format!("Load images from {site} in all pull requests and issues. Change this in Settings → General.");
+        super::cards::tip(button, tip).into_any()
+    } else {
+        Empty::new().style(|s| s.hide()).into_any()
+    };
+    let actions = Stack::horizontal((load, always)).style(|s| {
+        s.items_center()
+            .gap(5.0)
+            .flex_wrap(floem::style::FlexWrap::Wrap)
+    });
+    Stack::horizontal((details, actions))
+        .debug_name("markdown image prompt")
+        .style(|s| {
+            s.items_center()
+                .width_full()
+                .flex_wrap(floem::style::FlexWrap::Wrap)
+                .gap(10.0)
+                .padding_horiz(12.0)
+                .padding_vert(9.0)
+                .background(theme::canvas_subtle())
+                .border(1.0)
+                .border_color(theme::border_muted())
+                .border_radius(theme::RADIUS_LG)
+        })
+        .into_any()
 }
 
 fn loaded_image_view(image: Image, ctx: Ctx) -> AnyView {
@@ -3237,7 +3359,7 @@ fn loaded_image_view(image: Image, ctx: Ctx) -> AnyView {
         move |decoded| match decoded {
             Some(decoded) => {
                 let (width, ratio) = shown_size(&image, decoded.natural);
-                let target = image.link.clone().unwrap_or_else(|| image.src.clone());
+                let target = image.target().to_owned();
                 images::Shown::new(decoded)
                     .on_event_stop(el::Click, move |_, _| follow_link(&target))
                     .style(move |s| {
@@ -3252,7 +3374,7 @@ fn loaded_image_view(image: Image, ctx: Ctx) -> AnyView {
             None => text_view(
                 vec![Span {
                     text: image.alt.clone(),
-                    link: Some(image.src.clone()),
+                    link: Some(image.target().to_owned()),
                     ..Span::default()
                 }],
                 ctx.size,
@@ -6235,14 +6357,17 @@ mod tests {
 
     #[test]
     fn an_image_in_a_cell_or_at_a_relative_address_stays_its_linked_alt_text() {
-        let blocks =
-            parse("| a |\n|---|\n| ![shot](https://x/y.png) |\n\n![local](docs/a.png) here");
+        let blocks = parse(
+            "| a |\n|---|\n| ![shot](https://x/y.png) |\n\
+             | [![build](https://x/badge)](https://ci/run) |\n\n![local](docs/a.png) here",
+        );
         let Block::Table { rows, .. } = &blocks[0] else {
             panic!("{blocks:?}")
         };
         assert_eq!(rows[0][0].len(), 1);
         assert_eq!(rows[0][0][0].text, "shot");
         assert_eq!(rows[0][0][0].link.as_deref(), Some("https://x/y.png"));
+        assert_eq!(rows[1][0][0].link.as_deref(), Some("https://ci/run"));
         assert_eq!(
             blocks[1],
             Block::Paragraph(vec![
@@ -6570,6 +6695,36 @@ mod tests {
         }
 
         #[test]
+        fn a_badge_and_its_fallback_both_open_the_wrapping_link() {
+            let src = "https://img.shields.io/badge/Feedback-555";
+            let target = "https://example.com/feedback";
+            images::asked();
+            crate::ui::widgets::opened();
+            let mut h = harness(&format!("[![Feedback]({src})]({target})"));
+            assert!(images::asked().is_empty());
+            let at = rect(&h, "load markdown image").center();
+            h.click(at.x, at.y);
+            h.rebuild();
+            h.paint();
+            assert_eq!(images::asked(), [src]);
+            assert!(crate::ui::widgets::opened().is_empty());
+
+            let at = links_on_first_line(&mut h, 0)[0];
+            h.click(at.x, at.y);
+            assert_eq!(crate::ui::widgets::opened(), [target]);
+
+            let svg = br#"<svg width="90" height="20"><rect width="90" height="20"/></svg>"#;
+            let decoded = images::decode(svg, src).unwrap();
+            images::arrived(src.into(), Some(Arc::new(decoded)));
+            h.rebuild();
+            h.paint();
+            let badge = rect(&h, "comment picture");
+            assert_eq!((badge.width(), badge.height()), (90.0, 20.0));
+            h.click(badge.center().x, badge.center().y);
+            assert_eq!(crate::ui::widgets::opened(), [target]);
+        }
+
+        #[test]
         fn a_picture_is_its_link_until_it_comes_then_fits_the_column_and_opens_on_a_click() {
             images::asked();
             let wide = "https://x/layout-wide.png";
@@ -6580,12 +6735,10 @@ mod tests {
                  <img width=\"2400\" height=\"1200\" alt=tagged src=\"{tagged}\" />\n\nAfter"
             ));
             assert!(images::asked().is_empty());
-            for _ in 0..3 {
-                let at = rects(&h, "load markdown image")[0].center();
-                h.click(at.x, at.y);
-                h.rebuild();
-                h.paint();
-            }
+            let at = rect(&h, "load markdown image").center();
+            h.click(at.x, at.y);
+            h.rebuild();
+            h.paint();
             assert_eq!(
                 images::asked(),
                 vec![wide.to_string(), small.to_string(), tagged.to_string()]

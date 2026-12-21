@@ -2028,7 +2028,7 @@ impl VoiceInputMode {
     }
 }
 
-/// `[ui]`: how the window looks.
+/// `[ui]`: desktop appearance and image preferences.
 #[derive(Debug, Clone, Default, serde::Serialize, Deserialize, PartialEq)]
 pub struct UiConfig {
     /// The family code is set in, by its installed name. Off macOS only:
@@ -2042,6 +2042,9 @@ pub struct UiConfig {
     /// The app's palette, in either appearance.
     #[serde(default)]
     pub theme: Theme,
+    /// Exact web origins the reader lets Markdown images load from automatically.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_load_images: BTreeMap<String, bool>,
 }
 
 /// `[ui] appearance`.

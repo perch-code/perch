@@ -3559,6 +3559,7 @@ dependencies = [
  "pulldown-cmark",
  "raw-window-handle",
  "regex",
+ "resvg",
  "serde",
  "serde_json",
  "sha2",

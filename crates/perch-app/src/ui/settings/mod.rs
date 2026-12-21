@@ -1924,6 +1924,93 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn image_approval_applies_to_other_items_and_revocation_restores_the_prompt() {
+        use crate::review::{images, markdown};
+        let root = TestRoot::new();
+        let state = AppState::new();
+        state.open_item.set(Some("pr".into()));
+        state.settings_file.set(Some(file("")));
+        let (backend, mut commands) = Backend::recording();
+        floem::reactive::Context::provide(state);
+        floem::reactive::Context::provide(Page::new(state, Rc::new(backend)).here());
+        images::asked();
+        let view = dyn_container(
+            move || state.open_item.get(),
+            move |item| {
+                let body = if item.as_deref() == Some("pr") {
+                    "![first](https://img.shields.io/a) ![second](https://img.shields.io/b)"
+                } else {
+                    "![third](https://img.shields.io/c) ![other](https://other.example/d)"
+                };
+                markdown::render_blocks(markdown::parse(body), theme::TEXT_BODY)
+            },
+        )
+        .style(|s| s.width_full());
+        let mut h = HeadlessHarness::new_with_size(root, view, 680.0, 420.0);
+        settle(&mut h);
+        let mut prompts = Vec::new();
+        all_named(h.root_id(), "markdown image prompt", &mut prompts);
+        assert_eq!(prompts.len(), 1);
+        assert!(images::asked().is_empty());
+        click(&mut h, "always load markdown images");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::ImageOrigin {
+                origin: "https://img.shields.io".into(),
+                allow: true,
+            }]
+        );
+        state.settings_file.set(Some(file(
+            "[ui.auto_load_images]\n\"https://img.shields.io\" = true",
+        )));
+        settle(&mut h);
+        assert_eq!(
+            images::asked(),
+            ["https://img.shields.io/a", "https://img.shields.io/b"]
+        );
+        assert!(!shown(&h, "markdown image prompt"));
+
+        state.open_item.set(Some("issue".into()));
+        settle(&mut h);
+        assert_eq!(images::asked(), ["https://img.shields.io/c"]);
+        assert!(shown(&h, "markdown image prompt"));
+        click(&mut h, "load markdown image");
+        assert_eq!(images::asked(), ["https://other.example/d"]);
+        assert!(written(&mut commands).is_empty());
+        state.settings_file.set(Some(file("")));
+        settle(&mut h);
+        assert!(shown(&h, "always load markdown images"));
+        state.open_item.set(Some("pr".into()));
+        settle(&mut h);
+        assert!(shown(&h, "markdown image prompt"));
+        assert!(images::asked().is_empty());
+    }
+
+    #[test]
+    fn general_lists_image_sites_and_can_ask_again_for_one() {
+        let (mut h, state, mut commands) = window(1300.0, 1000.0,
+            "[ui.auto_load_images]\n\"https://img.shields.io\" = true\n\"https://other.example\" = true");
+        open_on(&mut h, state, Section::General);
+        assert!(shown(&h, "settings-group:Automatic image loading"));
+        assert!(shown(&h, "settings-row:image-site:https://other.example"));
+        state.settings.query.set("images shields".into());
+        settle(&mut h);
+        click(&mut h, "settings-revoke-images:https://img.shields.io");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::ImageOrigin {
+                origin: "https://img.shields.io".into(),
+                allow: false,
+            }]
+        );
+        state.settings.query.set(String::new());
+        state.settings_file.set(Some(file("")));
+        settle(&mut h);
+        assert!(shown(&h, "settings-row:image-sites-empty"));
+        assert!(!shown(&h, "settings-revoke-images:"));
+    }
+
     /// Picking from a dropdown writes the setting.
     #[test]
     fn a_dropdown_writes_what_is_picked() {

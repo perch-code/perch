@@ -240,6 +240,11 @@ pub enum Setting {
         dir: std::path::PathBuf,
         change: KnowledgeSetting,
     },
+    /// Edit one origin at a time so approvals in different windows compose.
+    ImageOrigin {
+        origin: String,
+        allow: bool,
+    },
 }
 
 /// Settings the desktop app reads and writes on the machine the window
@@ -253,6 +258,7 @@ impl Setting {
             self,
             Setting::Appearance(_)
                 | Setting::Theme(_)
+                | Setting::ImageOrigin { .. }
                 | Setting::CodeFont(_)
                 | Setting::Zoom(_)
                 | Setting::CodeFontSize(_)
@@ -819,6 +825,10 @@ fn place_of(change: &Setting) -> Result<(Place, Option<Value>), String> {
         Setting::Theme(theme) => (
             top(&["ui"], "theme".into()),
             theme.map(|theme| Value::from(theme.name())),
+        ),
+        Setting::ImageOrigin { origin, allow } => (
+            top(&["ui", "auto_load_images"], origin.clone().into()),
+            allow.then(|| true.into()),
         ),
         Setting::CodeFont(font) => (top(&["ui"], "code_font".into()), string(font)),
         Setting::Zoom(zoom) => (top(&["display"], "zoom".into()), float(*zoom, "zoom")?),
@@ -1784,6 +1794,37 @@ mod tests {
         assert_eq!(out, "display = { zoom = 1.75, code_font_size = 13 }\n");
         let out = edit(&out, &[Setting::Zoom(None), Setting::CodeFontSize(None)]);
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn image_permissions_persist_and_are_removed_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "[ui]\ntheme = \"blue-mist\" # keep\n";
+        let path = write(&dir, original);
+        let first = "https://img.shields.io";
+        let second = "https://example.org:8443";
+        let change = |origin: &str, allow| {
+            write_client_settings(
+                &path,
+                &[Setting::ImageOrigin {
+                    origin: origin.into(),
+                    allow,
+                }],
+            )
+            .unwrap();
+        };
+        change(first, true);
+        change(second, true);
+        change(first, true);
+        let saved = Config::read(&path).unwrap().ui.auto_load_images;
+        assert_eq!(saved.len(), 2);
+        assert!(saved[first] && saved[second]);
+        change(first, false);
+        let saved = Config::read(&path).unwrap().ui.auto_load_images;
+        assert_eq!(saved.len(), 1);
+        assert!(saved[second]);
+        change(second, false);
+        assert_eq!(read(&path), original);
     }
 
     #[test]

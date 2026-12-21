@@ -521,6 +521,11 @@ fn deliver_as_is(app: &Environment, window: WindowId, event: Event) {
     // state.
     if let Event::Settings(file) = &event {
         if let Some(config) = &file.config {
+            app.model.settings_file.with_untracked(|previous| {
+                if let Some(previous) = previous.as_ref().and_then(|f| f.config.as_ref()) {
+                    app.pictures.permissions_changed(&previous.ui, &config.ui);
+                }
+            });
             crate::theme::choose(config.ui.appearance);
             crate::theme::set_theme(config.ui.theme);
             crate::theme::set_code_font_size(config.display.code_font_size);

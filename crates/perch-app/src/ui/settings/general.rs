@@ -1,9 +1,9 @@
-//! Source forge preferences and the files backing this window’s settings.
+//! Source forge preferences, automatic image loading and configuration files.
 
 use std::rc::Rc;
 
 use floem::prelude::*;
-use floem::views::{Decorators, Stack};
+use floem::views::{Decorators, Empty, Stack};
 use perch_core::Setting;
 
 use super::controls::{self, choices, select, setting_text};
@@ -27,8 +27,68 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
             "Applies to repositories on {}.",
             host.as_deref().unwrap_or(perch_engine::host::HERE)
         )),
+        image_sites(&page.here()),
         Group::new("Configuration files", files),
     ]
+}
+
+fn image_sites(page: &Page) -> Group {
+    const KEYWORDS: &[&str] = &[
+        "privacy",
+        "domain",
+        "host",
+        "remote",
+        "images",
+        "permissions",
+        "remove",
+    ];
+    let sites = page.with_config(|c| c.ui.auto_load_images.clone());
+    let mut rows = Vec::new();
+    for (origin, allowed) in sites {
+        if !allowed {
+            continue;
+        }
+        let page = page.clone();
+        let site = crate::review::images::site_label(&origin).to_owned();
+        rows.push(
+            Row::new(
+                format!("image-site:{origin}"),
+                site,
+                String::new,
+                move || {
+                    let enabled = page.clone();
+                    let write = page.clone();
+                    let origin = origin.clone();
+                    controls::button(
+                        "Ask again",
+                        format!("settings-revoke-images:{origin}"),
+                        move || enabled.writable(),
+                        move || {
+                            write.write(Setting::ImageOrigin {
+                                origin: origin.clone(),
+                                allow: false,
+                            })
+                        },
+                    )
+                    .into_any()
+                },
+            )
+            .keywords(KEYWORDS),
+        );
+    }
+    if rows.is_empty() {
+        rows.push(
+            Row::new(
+                "image-sites-empty",
+                "No sites allowed",
+                || "Choose “Always load” on an image to add its site here.".to_string(),
+                || Empty::new().into_any(),
+            )
+            .keywords(KEYWORDS),
+        );
+    }
+    Group::new("Automatic image loading", rows)
+        .subtitle("These sites can load images in all pull requests and issues on this device.")
 }
 
 /// `secs` as a person would say it: "30 seconds", "1 minute".
@@ -214,7 +274,7 @@ fn client_config_file(_page: &Page) -> Row {
                     },
                 )
                 .unwrap_or_default();
-            format!("{path}\nAppearance, display, voice and keyboard shortcuts.")
+            format!("{path}\nAppearance, image permissions, display, voice and keyboard shortcuts.")
         },
         control,
     )

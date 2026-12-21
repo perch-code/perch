@@ -830,6 +830,12 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
                      fill="none" stroke="{c}" stroke-width="1.15" stroke-linejoin="round"/>
                <circle cx="8" cy="6.4" r="1.6" fill="none" stroke="{c}" stroke-width="1.1"/>"#
         ),
+        SidebarIcon::Image => format!(
+            r#"<g fill="none" stroke="{c}" stroke-width="1.2" stroke-linejoin="round">
+               <rect x="1.6" y="2.5" width="12.8" height="11" rx="2"/>
+               <path d="M1.9 11.5 5 8.4 7.3 10.7 10.9 7.1 14.4 10.6"/></g>
+               <circle cx="5.5" cy="5.9" r="1.15" fill="{c}"/>"#
+        ),
         SidebarIcon::Shield => format!(
             r#"<path d="M8 1.8 L13 3.7 V7.6 C13 10.7 10.9 13 8 14.2 C5.1 13 3 10.7 3 7.6 V3.7 Z"
                      fill="none" stroke="{c}" stroke-width="1.15" stroke-linejoin="round"/>"#
@@ -968,6 +974,8 @@ pub enum SidebarIcon {
     Organization,
     /// A map's pin: where someone is.
     Location,
+    /// A framed landscape for pictures in Markdown.
+    Image,
     /// A shield: what an agent run may do.
     Shield,
     /// A stack of coins: what an agent run used.
@@ -1073,7 +1081,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 96] = [
+    pub const ALL: [SidebarIcon; 97] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -1084,6 +1092,7 @@ impl SidebarIcon {
         SidebarIcon::Merge,
         SidebarIcon::Organization,
         SidebarIcon::Location,
+        SidebarIcon::Image,
         SidebarIcon::Feedback,
         SidebarIcon::Waiting,
         SidebarIcon::File,
