@@ -748,6 +748,12 @@ pub enum Command {
         item_id: String,
         approvals: perch_core::Approvals,
     },
+    StopSummary {
+        item_id: String,
+    },
+    RestartSummary {
+        item_id: String,
+    },
     /// Ask the agent a question in an item's checkout. `thread_id` of `None`
     /// starts a thread; the anchor is ignored on a follow-up.
     Ask {
@@ -4240,6 +4246,18 @@ impl Backend {
         });
     }
 
+    pub fn stop_summary(&self, item_id: &str) {
+        let _ = self.commands.send(Command::StopSummary {
+            item_id: item_id.to_string(),
+        });
+    }
+
+    pub fn restart_summary(&self, item_id: &str) {
+        let _ = self.commands.send(Command::RestartSummary {
+            item_id: item_id.to_string(),
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ask(
         &self,
@@ -6243,6 +6261,10 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                     picks.insert(item_id, approvals);
                 }
                 ctx.send_work_approvals();
+            }
+            Command::StopSummary { item_id } => description_rewrite::stop(&ctx, &item_id),
+            Command::RestartSummary { item_id } => {
+                description_rewrite::restart_stopped(&ctx, &item_id);
             }
             Command::Ask {
                 mode,

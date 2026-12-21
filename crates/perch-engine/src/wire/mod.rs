@@ -93,7 +93,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// `other_reviews` distinct from independent reports.
 /// 35: live agent steps and saved run events carry review progress separately
 /// from the response.
-pub const PROTOCOL: u32 = 35;
+/// 36: stop and restart a description summary and report when it is stopped.
+pub const PROTOCOL: u32 = 36;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

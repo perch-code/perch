@@ -61,6 +61,7 @@ pub enum DescriptionRewrite {
         model: String,
         effort: String,
     },
+    Stopped,
     Ready {
         model: String,
         effort: String,
@@ -77,6 +78,9 @@ pub enum DescriptionRewrite {
 pub(super) struct RewriteState {
     revision: u64,
     flights: HashMap<String, Flight>,
+    // A discussion refresh can ask for the same summary again. Remember
+    // the stopped input until the reader restarts it or the input changes.
+    stopped: HashMap<String, Arc<String>>,
 }
 
 struct Flight {
@@ -385,6 +389,19 @@ impl Target {
     }
 }
 
+pub(super) fn stop(ctx: &Ctx, item_id: &str) {
+    let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+    // Removing the flight cancels even a queued run and prevents its
+    // completion from publishing over a subsequent restart.
+    if let Some(flight) = state.flights.remove(item_id) {
+        state.stopped.insert(item_id.to_owned(), flight.key);
+        let _ = ctx.events.send(Event::DescriptionRewrite {
+            item_id: item_id.to_owned(),
+            state: DescriptionRewrite::Stopped,
+        });
+    }
+}
+
 /// Finish or restart work interrupted by a change to the provider, prompt, or
 /// configured environment. Unrelated Settings changes leave ongoing work alone.
 pub(super) fn restart(ctx: &Ctx, interrupted: Vec<String>) {
@@ -402,6 +419,14 @@ pub(super) fn restart(ctx: &Ctx, interrupted: Vec<String>) {
 
 /// Serve a cached rewrite or schedule a run for the item's current source.
 pub(super) fn maybe_start(ctx: &Ctx, item_id: &str) {
+    start(ctx, item_id, false);
+}
+
+pub(super) fn restart_stopped(ctx: &Ctx, item_id: &str) {
+    start(ctx, item_id, true);
+}
+
+fn start(ctx: &Ctx, item_id: &str, restart_stopped: bool) {
     loop {
         let cfg_guard = ctx.config.read().unwrap_or_else(|p| p.into_inner());
         let config = cfg_guard.clone();
@@ -417,6 +442,9 @@ pub(super) fn maybe_start(ctx: &Ctx, item_id: &str) {
         let agent = &config.agent;
         let (backend, model, level) = match runnable_summary(agent) {
             Ok(Some(choice)) => choice,
+            Ok(None) if restart_stopped => {
+                return ctx.notice("No summary model is available. Check Settings → Agents.");
+            }
             Ok(None) => return,
             Err(message) => {
                 let state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
@@ -462,6 +490,21 @@ pub(super) fn maybe_start(ctx: &Ctx, item_id: &str) {
             if revision != state.revision {
                 continue;
             }
+            // Only consume Play once we have a usable model and source.
+            // A repeated Play must not disturb a run that has since finished.
+            let stopped = state.stopped.get(item_id);
+            if restart_stopped && stopped.is_none() {
+                return;
+            }
+            if !restart_stopped && stopped == Some(&flight) {
+                // A newly opened window needs to offer Play too.
+                let _ = ctx.events.send(Event::DescriptionRewrite {
+                    item_id: item_id.to_owned(),
+                    state: DescriptionRewrite::Stopped,
+                });
+                return;
+            }
+            state.stopped.remove(item_id);
             if let Some(cached) = cached.filter(|r| {
                 r.source_hash == hash
                     && r.model == model
@@ -970,6 +1013,66 @@ print(json.dumps(output), flush=True)
                 fresh,
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_summary_stays_stopped_on_refresh_and_can_be_restarted() {
+        use super::super::tests::{ctx, nowhere, open_in_slot, store_issue};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let config = cli_config(dir.path());
+        ctx.runs
+            .set_limits(super::super::runs::BackendLimits::from_agent(&config.agent));
+        ctx.replace_config(config);
+        let item = store_issue(&ctx, 7);
+        open_in_slot(&ctx, &item);
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((item.issue().unwrap().clone(), vec![])));
+
+        let occupied = ctx
+            .runs
+            .background_slot(perch_core::CLAUDE_CODE)
+            .await
+            .unwrap();
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+        stop(&ctx, &item.id);
+        assert_eq!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Stopped
+        );
+        maybe_start(&ctx, &item.id);
+        assert_eq!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Stopped
+        );
+        assert!(ctx.rewrites.lock().unwrap().flights.is_empty());
+
+        // Play still respects Settings, and can be tried again.
+        let agent = ctx.config().agent.clone();
+        let mut off = agent.clone();
+        off.summary_model = Some("off".into());
+        ctx.replace_agent(off);
+        restart_stopped(&ctx, &item.id);
+        assert!(ctx.rewrites.lock().unwrap().flights.is_empty());
+        ctx.replace_agent(agent);
+        restart_stopped(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+        drop(occupied);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 1);
+
+        // A late Stop cannot hide a completed summary.
+        stop(&ctx, &item.id);
+        maybe_start(&ctx, &item.id);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", false);
     }
 
     #[cfg(unix)]

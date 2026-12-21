@@ -61,8 +61,8 @@ use crate::theme;
 use crate::timefmt;
 use crate::ui::profile_card::with_profile_card_for;
 use crate::ui::widgets::{
-    action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard, open_in_browser,
-    sidebar_glyph, underlined_link, Name,
+    action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard, on_press,
+    open_in_browser, sidebar_glyph, underlined_link, Name,
 };
 
 /// What a card's row in the column is keyed by. A row with the same key is
@@ -1763,10 +1763,17 @@ pub fn description_card(
                 app,
                 state,
                 backend.clone(),
-                actions(state, backend, hovered, react, more),
+                actions(state, backend.clone(), hovered, react, more),
             ),
-            description_tabs(rewrite, show_summary, can_switch, select)
-                .style(|s| s.margin_top(14.0).margin_bottom(10.0)),
+            description_tabs(rewrite, show_summary, can_switch, select, move |action| {
+                if let Some(id) = item_id.get_untracked() {
+                    match action {
+                        SummaryAction::Stop => backend.stop_summary(&id),
+                        SummaryAction::Restart => backend.restart_summary(&id),
+                    }
+                }
+            })
+            .style(|s| s.margin_top(14.0).margin_bottom(10.0)),
             shown,
             // Where the description ends: a hairline, not another box.
             Empty::new().debug_name("description foot").style(|s| {
@@ -1781,15 +1788,82 @@ pub fn description_card(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SummaryAction {
+    Stop,
+    Restart,
+}
+
+/// Keep the hit target in place when the sparkle changes under the pointer.
+fn summary_icon(
+    action: Memo<Option<SummaryAction>>,
+    hovered: RwSignal<bool>,
+    ink: impl theme::Ink,
+    activate: impl Fn(SummaryAction) + 'static,
+) -> impl IntoView {
+    let keyboard = RwSignal::new(false);
+    let icon = dyn_container(
+        move || (action.get(), hovered.get() || keyboard.get()),
+        move |state| match state {
+            (Some(SummaryAction::Stop), false) => crate::review::run_view::working_sparkles()
+                .debug_name("description-rewriting")
+                .into_any(),
+            (Some(SummaryAction::Stop), true) => sidebar_glyph(SidebarIcon::Stop, theme::running)
+                .debug_name("description-summary-stop")
+                .into_any(),
+            (Some(SummaryAction::Restart), true) => {
+                sidebar_glyph(SidebarIcon::Play, theme::running)
+                    .debug_name("description-summary-play")
+                    .into_any()
+            }
+            _ => sidebar_glyph(SidebarIcon::Agents, ink).into_any(),
+        },
+    )
+    .style(|s| s.pointer_events_none());
+    let button = on_press(Container::new(icon), move || {
+        if let Some(action) = action.get_untracked() {
+            activate(action);
+        }
+    })
+    .debug_name("description-summary-control")
+    .on_event_cont(el::FocusGained, move |_, by_key| keyboard.set(*by_key))
+    .on_event_cont(el::FocusLost, move |_, _| keyboard.set(false))
+    .style(move |s| {
+        // Fit a 24px button in the same space as the 16px glyph.
+        let s = s
+            .size(24.0, 24.0)
+            .margin_horiz(-4.0)
+            .items_center()
+            .justify_center()
+            .border_radius(12.0);
+        if action.get().is_some() {
+            s.pointer_events_auto()
+                .hover(|s| s.background(theme::badge_bg()))
+        } else {
+            s.pointer_events_none().focus_none()
+        }
+    });
+    track_hover(button, hovered)
+}
+
 /// The selected tab opens onto the description below the rule.
 fn description_tabs(
     rewrite: Memo<Option<DescriptionRewrite>>,
     show_summary: RwSignal<bool>,
     can_switch: Memo<bool>,
     select: impl Fn(bool) + Copy + 'static,
+    activate: impl Fn(SummaryAction) + Clone + 'static,
 ) -> impl IntoView {
     let original_id = floem::ViewId::new();
     let summary_id = floem::ViewId::new();
+    let icon_hovered = RwSignal::new(false);
+    let action = Memo::new(move |_| {
+        rewrite.with(|r| match r {
+            Some(DescriptionRewrite::Running { .. }) => Some(SummaryAction::Stop),
+            Some(DescriptionRewrite::Stopped) => Some(SummaryAction::Restart),
+            _ => None,
+        })
+    });
     let tab = move |summary: bool, id, other: floem::ViewId| {
         let on = move || (can_switch.get() && show_summary.get()) == summary;
         let name = if summary { "Summary" } else { "Description" };
@@ -1818,19 +1892,8 @@ fn description_tabs(
                     theme::fg_subtle()
                 }
             };
-            let star = dyn_container(
-                move || rewrite.with(|r| matches!(r, Some(DescriptionRewrite::Running { .. }))),
-                move |running| {
-                    if running {
-                        crate::review::run_view::working_sparkles()
-                            .debug_name("description-rewriting")
-                            .into_any()
-                    } else {
-                        sidebar_glyph(SidebarIcon::Agents, ink).into_any()
-                    }
-                },
-            );
-            Stack::horizontal((star, label))
+            let icon = summary_icon(action, icon_hovered, ink, activate.clone());
+            Stack::horizontal((icon, label))
         } else {
             Stack::horizontal((label,))
         }
@@ -1849,8 +1912,13 @@ fn description_tabs(
                 })
         });
         Container::with_id(id, inner)
-            .on_event_stop(el::Click, move |_, _| select(summary))
+            .on_event_stop(el::Click, move |_, _| {
+                if can_switch.get_untracked() {
+                    select(summary);
+                }
+            })
             .on_event(el::KeyDown, move |_, ev: &KeyboardEvent| match ev.code {
+                _ if !can_switch.get_untracked() => EventPropagation::Continue,
                 Code::Enter | Code::Space => {
                     select(summary);
                     EventPropagation::Stop
@@ -1870,8 +1938,10 @@ fn description_tabs(
             })
             .style(move |s| {
                 let enabled = can_switch.get();
+                let has_control = summary && action.get().is_some();
                 let s = s
-                    .set_disabled(!enabled)
+                    // Disabling a tab also disables its children.
+                    .set_disabled(!enabled && !has_control)
                     .apply_if(enabled, clickable)
                     .padding_horiz(1.0)
                     .padding_top(1.0)
@@ -1890,9 +1960,12 @@ fn description_tabs(
     };
     let summary = tip_with(tab(true, summary_id, original_id), move || {
         rewrite.with(|r| match r {
+            Some(DescriptionRewrite::Running { .. }) if icon_hovered.get() => "Stop summary".into(),
             Some(DescriptionRewrite::Running { model, .. }) => {
                 format!("Summarizing with {}…", threads::model_label(model))
             }
+            Some(DescriptionRewrite::Stopped) if icon_hovered.get() => "Restart summary".into(),
+            Some(DescriptionRewrite::Stopped) => "Summary stopped".into(),
             Some(DescriptionRewrite::Ready { .. }) if !can_switch.get() => {
                 "Finish editing to view the summary".into()
             }

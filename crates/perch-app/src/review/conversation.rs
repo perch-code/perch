@@ -3131,6 +3131,116 @@ mod tests {
         }
     }
 
+    fn summary_harness() -> (
+        HeadlessHarness,
+        AppState,
+        impl FnMut() -> Vec<crate::backend::Command>,
+    ) {
+        use crate::backend::{Backend, Command};
+        let (backend, mut commands) = Backend::recording();
+        let (mut harness, app, _) = app_harness_on(backend, discussion());
+        start_summary(app);
+        settle(&mut harness);
+        (harness, app, move || {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter(|c| {
+                    matches!(
+                        c,
+                        Command::StopSummary { .. } | Command::RestartSummary { .. }
+                    )
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn hovering_the_summary_icon_offers_stop_then_play_without_switching_tabs() {
+        use crate::backend::{Command, DescriptionRewrite, Event};
+
+        let (mut harness, app, mut actions) = summary_harness();
+        let root = harness.root_id();
+        let tab = find(root, "description-summary-tab").unwrap();
+        let before = tab.get_visual_rect_no_clip();
+        let sparkle = find(tab, "working sparkles")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let over = sparkle.center();
+        let hover = |harness: &mut HeadlessHarness| {
+            harness.pointer_move(over.x, over.y);
+            settle(harness);
+        };
+
+        hover(&mut harness);
+        let stop = find(tab, "description-summary-stop").unwrap();
+        assert_eq!(stop.get_visual_rect_no_clip(), sparkle);
+        assert!(find(tab, "working sparkles").is_none());
+        assert!(actions().is_empty());
+        click_on(&mut harness, stop);
+        assert!(
+            matches!(actions().as_slice(), [Command::StopSummary { item_id }] if item_id == "wt")
+        );
+        app.apply(Event::DescriptionRewrite {
+            item_id: "wt".into(),
+            state: DescriptionRewrite::Stopped,
+        });
+        settle(&mut harness);
+        assert!(!app.active_agent_items().contains("wt"));
+        assert_eq!(tab.get_visual_rect_no_clip(), before);
+        let label = find(tab, "Summary").unwrap();
+        let away = label.get_visual_rect_no_clip().center();
+        harness.pointer_move(away.x, away.y);
+        click_on(&mut harness, label);
+        assert!(actions().is_empty());
+        assert!(find(tab, "working sparkles").is_none());
+        assert!(find(tab, "description-summary-play").is_none());
+
+        hover(&mut harness);
+        let play = find(tab, "description-summary-play").unwrap();
+        assert_eq!(play.get_visual_rect_no_clip(), sparkle);
+        click_on(&mut harness, play);
+        assert!(
+            matches!(actions().as_slice(), [Command::RestartSummary { item_id }] if item_id == "wt")
+        );
+        start_summary(app);
+        harness.pointer_move(5.0, 5.0);
+        settle(&mut harness);
+        assert!(find(tab, "working sparkles").is_some());
+        assert!(shown(&harness, "The description."));
+        assert!(!app.summary_items.get_untracked().contains("wt"));
+
+        // Once ready the icon is part of the tab again.
+        deliver_summary(app, "wt", "A short summary.", true);
+        hover(&mut harness);
+        harness.click(over.x, over.y);
+        settle(&mut harness);
+        assert!(actions().is_empty());
+        assert!(shown(&harness, "A short summary."));
+    }
+
+    #[test]
+    fn a_key_press_only_activates_the_summary_control_once() {
+        use crate::backend::{Command, DescriptionRewrite, Event};
+        use floem::prelude::{Code, Modifiers, NamedKey};
+
+        let (mut harness, app, mut actions) = summary_harness();
+        let button = find(harness.root_id(), "description-summary-control").unwrap();
+        button.request_focus();
+        settle(&mut harness);
+        assert!(harness.is_focused(button));
+        harness.dispatch_event(key(Code::Enter, NamedKey::Enter, Modifiers::empty(), false));
+        app.apply(Event::DescriptionRewrite {
+            item_id: "wt".into(),
+            state: DescriptionRewrite::Stopped,
+        });
+        settle(&mut harness);
+        harness.dispatch_event(key(Code::Enter, NamedKey::Enter, Modifiers::empty(), true));
+        settle(&mut harness);
+        assert!(matches!(
+            actions().as_slice(),
+            [Command::StopSummary { .. }]
+        ));
+    }
+
     #[test]
     fn a_failed_summary_stops_the_stars_and_leaves_both_tabs_in_place() {
         let (mut harness, app, _) = app_harness();
