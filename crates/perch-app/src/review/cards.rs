@@ -15,7 +15,7 @@
 //! band across its white.
 //!
 //! What a GitHub entry does carry of the reader's is its reactions: the
-//! pills under its text, and the face in its byline that opens the
+//! pills under its text, and the face in its header that opens the
 //! picker. A click toggles the pill where it is and asks GitHub after.
 
 use std::cell::Cell;
@@ -400,11 +400,9 @@ pub(crate) struct Offered {
     asks: bool,
 }
 
-/// The right end of a GitHub byline, drawn only while the card is
-/// hovered: the reaction picker, and a `⋯` whose menu has the rest, as
-/// github.com's has. `react` is the subject's `RemoteId`; an entry
-/// without one has no picker, since the forge could not be told what it
-/// was for.
+/// The reaction picker and `⋯` menu appear on hover at the right end of
+/// the description tabs or a comment's byline. The picker needs the
+/// subject's `RemoteId` to tell the forge which entry to react to.
 pub(crate) fn actions(
     state: ReviewState,
     backend: Rc<Backend>,
@@ -715,8 +713,7 @@ pub(crate) mod more {
         }
     }
 
-    /// Bring `card` into view, hover its byline and press its `⋯`;
-    /// whether a menu came up.
+    /// Bring `card` into view and press its `⋯`. Return whether the menu opened.
     pub(crate) fn open(harness: &mut HeadlessHarness, card: ViewId) -> bool {
         crate::ui::menu::close();
         card.scroll_to(None);
@@ -949,14 +946,12 @@ struct Placement {
 }
 
 impl Placement {
-    /// The byline's face is at the top right of its entry, so the picker
-    /// hangs under it and runs left; the row's is at the foot, after the
-    /// pills, and the picker stands over it and runs right, as GitHub's
-    /// does from the same place.
-    fn preferred(in_byline: bool) -> Self {
+    /// Open down and left from the header, or up and right from the
+    /// reaction pills under the entry.
+    fn preferred(in_header: bool) -> Self {
         Placement {
-            above: !in_byline,
-            rightward: !in_byline,
+            above: !in_header,
+            rightward: !in_header,
         }
     }
 
@@ -983,11 +978,9 @@ impl Placement {
     }
 }
 
-/// A face that opens the picker. In a byline it is drawn only while the
-/// card is under the pointer, as its other actions are, and hidden rather
-/// than absent so the byline keeps its shape; at the end of a row of
-/// pills it is round and ruled like them, as GitHub's is, and always
-/// there. Either stays drawn, pressed, while its picker is open.
+/// The header's face appears on hover. The face at the end of a row of
+/// reaction pills is always visible and styled like the pills. Either
+/// stays drawn, pressed, while its picker is open.
 ///
 /// The face takes the focus back however the picker closes: a click on
 /// the backdrop focuses nothing, and a key must still find its way up
@@ -998,8 +991,8 @@ fn react_button(
     target: String,
     hovered: Option<RwSignal<bool>>,
 ) -> impl IntoView {
-    let in_byline = hovered.is_some();
-    let (size, rule) = if in_byline {
+    let in_header = hovered.is_some();
+    let (size, rule) = if in_header {
         (24.0, 0.0)
     } else {
         (theme::REACTION_PILL_HEIGHT, 1.0)
@@ -1016,14 +1009,14 @@ fn react_button(
             open.set(None);
             return;
         }
-        // A byline's face the pointer has left keeps the focus it took,
-        // hidden; Return on it must not open a picker from nowhere.
+        // The header button can keep focus after the pointer leaves.
+        // Ignore Return while the button is hidden.
         if hovered.is_some_and(|h| !h.get_untracked()) {
             return;
         }
         let window = face_id.root().get_size().unwrap_or_default();
         let face = face_id.get_visual_rect_no_clip();
-        open.set(Some(Placement::preferred(in_byline).fitted(face, window)));
+        open.set(Some(Placement::preferred(in_header).fitted(face, window)));
     };
     // The picker hangs from the face's outer edge, its rule included.
     let slot = dyn_container(
@@ -1061,7 +1054,7 @@ fn react_button(
                 .border_radius(size / 2.0)
                 .keyboard_navigable()
                 .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()));
-            let s = if in_byline {
+            let s = if in_header {
                 s.hover(|s| s.background(theme::badge_bg()))
                     .apply_if(hovered.is_some_and(|h| !h.get()) && !open, |s| s.hide())
             } else {
@@ -1253,9 +1246,8 @@ fn pick(
 
 /// The reactions under an entry's text: a pill per kind anyone left,
 /// each with its count, the reader's own washed blue, and the picker at
-/// the end. Nothing at all while nobody has reacted; the byline's face
-/// is the way in then. A click on a pill toggles the reader's, and a
-/// hover says who left it.
+/// the end. The first reaction comes from the picker in the header.
+/// Click a pill to toggle the reader's reaction. Hover to see who reacted.
 fn reactions_row(
     app: AppState,
     state: ReviewState,
@@ -1757,23 +1749,21 @@ pub fn description_card(
     .style(|s| s.flex_col().width_full())
     .into_any();
     let shown = edited_in_card(app, state, backend.clone(), target, shown);
+    let head = crate::review::summary::card_head(app, state, backend.clone());
+    let actions = actions(state, backend.clone(), hovered, react, more);
+    let activate = move |action| {
+        if let Some(id) = item_id.get_untracked() {
+            match action {
+                SummaryAction::Stop => backend.stop_summary(&id),
+                SummaryAction::Restart => backend.restart_summary(&id),
+            }
+        }
+    };
     track_hover(
         Stack::vertical((
-            crate::review::summary::card_head(
-                app,
-                state,
-                backend.clone(),
-                actions(state, backend.clone(), hovered, react, more),
-            ),
-            description_tabs(rewrite, show_summary, can_switch, select, move |action| {
-                if let Some(id) = item_id.get_untracked() {
-                    match action {
-                        SummaryAction::Stop => backend.stop_summary(&id),
-                        SummaryAction::Restart => backend.restart_summary(&id),
-                    }
-                }
-            })
-            .style(|s| s.margin_top(14.0).margin_bottom(10.0)),
+            head,
+            description_tabs(rewrite, show_summary, can_switch, actions, select, activate)
+                .style(|s| s.margin_top(14.0).margin_bottom(10.0)),
             shown,
             // Where the description ends: a hairline, not another box.
             Empty::new().debug_name("description foot").style(|s| {
@@ -1851,6 +1841,7 @@ fn description_tabs(
     rewrite: Memo<Option<DescriptionRewrite>>,
     show_summary: RwSignal<bool>,
     can_switch: Memo<bool>,
+    actions: floem::AnyView,
     select: impl Fn(bool) + Copy + 'static,
     activate: impl Fn(SummaryAction) + Clone + 'static,
 ) -> impl IntoView {
@@ -1988,6 +1979,7 @@ fn description_tabs(
         }),
         tab(false, original_id, summary_id),
         summary,
+        actions.style(|s| s.margin_left(LengthAuto::Auto)),
     ))
     .debug_name("description-tabs")
     .style(|s| s.items_center().gap(2.0).width_full())

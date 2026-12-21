@@ -3018,6 +3018,34 @@ mod tests {
     }
 
     #[test]
+    fn the_description_actions_line_up_with_the_tabs_at_minimum_width() {
+        let mut discussion = discussion();
+        discussion.remote_id = Some(perch_core::RemoteId::new("PR_57"));
+        let (mut harness, app, _) = app_harness_on(crate::backend::Backend::detached(), discussion);
+        let narrow = crate::theme::SIDEBAR_WIDTH + crate::theme::MAIN_MIN_WIDTH;
+        harness.set_size(narrow, 800.0);
+        app.window_width.set(narrow);
+        settle(&mut harness);
+
+        let card = find(harness.root_id(), "card:description").unwrap();
+        let rect = |name| find(card, name).unwrap().get_visual_rect_no_clip();
+        let summary = rect("description-summary-tab");
+        let over = rect("The description.").center();
+        harness.pointer_move(over.x, over.y);
+        settle(&mut harness);
+
+        assert_eq!(rect("description-summary-tab"), summary);
+        let react = rect("react-button");
+        let more = rect("comment-more");
+        assert!(summary.x1 <= react.x0 && react.x1 <= more.x0);
+        assert!((more.x1 - rect("description-tabs").x1).abs() <= 4.0);
+        for button in [react, more] {
+            assert!(button.width() > 0.0);
+            assert!((button.center().y - summary.center().y).abs() < 1.0);
+        }
+    }
+
+    #[test]
     fn the_description_tabs_stay_in_place_while_a_summary_runs() {
         use floem::prelude::{Code, Modifiers, NamedKey};
 

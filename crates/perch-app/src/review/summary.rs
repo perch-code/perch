@@ -546,13 +546,8 @@ fn non_open_state(state: ReviewState) -> impl IntoView {
     })
 }
 
-/// Keep the text column stable when the description's actions appear.
-pub fn card_head(
-    app: AppState,
-    state: ReviewState,
-    backend: Rc<Backend>,
-    actions: floem::AnyView,
-) -> impl IntoView {
+/// The title and metadata above the description tabs.
+pub fn card_head(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let author = Memo::new(move |_| github_data(app, state).author);
     Stack::vertical((
         Stack::horizontal((item_title(state),))
@@ -573,13 +568,6 @@ pub fn card_head(
             non_open_state(state),
             status_group(state, backend),
             churn(state).debug_name("byline churn"),
-            Container::new(actions).style(|s| {
-                s.margin_left(LengthAuto::Auto)
-                    .min_width(ACTIONS_WIDTH)
-                    .items_center()
-                    .justify_end()
-                    .flex_shrink(0.0_f32)
-            }),
         ))
         .debug_name("description byline")
         .style(|s| {
@@ -6723,8 +6711,7 @@ pub(crate) mod tests {
         assert!(status.width() > 0.0 && within(status, rect(&harness, "description byline")));
     }
 
-    /// The title wraps the same whether or not the pointer is on the
-    /// description: the room for its actions is kept while they hide.
+    /// Showing the description's actions leaves the title's wrapping alone.
     #[test]
     fn the_title_keeps_its_lines_when_the_pointer_comes_onto_the_description() {
         let mut pull = pull_request(812);
@@ -6739,7 +6726,7 @@ pub(crate) mod tests {
         let row = rect(&harness, "title row");
         assert!(
             at_rest.x1 <= row.x1 && at_rest.y1 <= rect(&harness, "description byline").y0,
-            "the title at {at_rest:?} runs into the actions' room in {row:?}"
+            "the title at {at_rest:?} runs outside its row {row:?}"
         );
     }
 
