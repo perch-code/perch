@@ -30,7 +30,8 @@
 //! under the pointer and a triple the whole run; a drag on from a word
 //! grows by words, and from a whole run by whole runs, into the rest of
 //! a passage too. The selection is painted from the shadow, under the
-//! glyphs as a browser paints one.
+//! glyphs as a browser paints one. In a quotable card, finishing a
+//! selection puts a Quote Reply button just above it.
 //!
 //! The views of one [`passage`], a comment's body, select together as a
 //! browser's paragraphs do: a drag that leaves the view it began in for
@@ -66,14 +67,14 @@ use floem::context::{EventCx, PaintCx, UpdateCx};
 use floem::event::{listener as el, Event, EventPropagation, FocusEvent, Phase};
 use floem::kurbo::{Point, Rect};
 use floem::peniko::Color;
-use floem::reactive::{Effect, RwSignal, SignalGet, SignalTrack, SignalUpdate};
+use floem::reactive::{Effect, RwSignal, Scope, SignalGet, SignalTrack, SignalUpdate};
 use floem::style::{CursorStyle, NoWrapOverflow, Selectable, TextOverflow};
 use floem::text::{
     Attrs, AttrsList, Cursor, OverflowWrap, Selection, TextLayout, TextSelection, TextWrapMode,
 };
 use floem::ui_events::keyboard::{Code, KeyState, KeyboardEvent};
 use floem::ui_events::pointer::{PointerButton, PointerButtonEvent, PointerEvent, PointerId};
-use floem::views::{rich_text, Decorators};
+use floem::views::{rich_text, Decorators, Label, Stack};
 use floem::{IntoView, Renderer, View, ViewId};
 
 use crate::icons::SidebarIcon;
@@ -82,8 +83,8 @@ use crate::review::math::Formula;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::link_preview::{self, Preview};
-use crate::ui::menu::{open_at, Menu, Shortcut};
-use crate::ui::widgets::{copy_to_clipboard, follow_link};
+use crate::ui::menu::{self, open_at, Menu, Shortcut};
+use crate::ui::widgets::{copy_to_clipboard, follow_link, on_press, sidebar_glyph};
 use crate::ui::OS_MOD;
 
 /// How long the pointer rests on a link before its destination or preview
@@ -335,6 +336,8 @@ struct Leaf {
     shadow: RefCell<Option<(f32, TextLayout)>>,
     /// The byte range a drag has taken, and the view it began in.
     taken: RefCell<Option<(ViewId, Range<usize>)>>,
+    /// The floating button for a selection owned by this view.
+    quote_button: Cell<Option<ViewId>>,
     /// Whether the text may be selected, as the view last styled it.
     selectable: Cell<bool>,
     /// The byte ranges the find bar found in the text, in order, and
@@ -355,8 +358,8 @@ struct Leaf {
     cut_width: Cell<f32>,
 }
 
-/// What a card registers for its text scope so right-clicking inside it
-/// can offer Quote Reply without knowing about the card itself.
+/// What a card registers so its text can offer Quote Reply on selection
+/// and in the context menu.
 #[derive(Clone)]
 struct QuoteHook {
     scope: ViewId,
@@ -395,11 +398,93 @@ pub(crate) fn unregister_quote(scope: ViewId) {
     });
 }
 
-/// The nearest quotable scope containing `id` (or `id` itself).
+/// The nearest quotable scope containing `id`, if it can take a reply now.
 fn quote_of(id: ViewId) -> Option<QuoteHook> {
-    QUOTES.with_borrow(|quotes| {
-        std::iter::successors(Some(id), |view| view.parent())
-            .find_map(|view| quotes.get(&view).cloned())
+    QUOTES
+        .with_borrow(|quotes| {
+            std::iter::successors(Some(id), |view| view.parent())
+                .find_map(|view| quotes.get(&view).cloned())
+        })
+        .filter(|hook| Effect::untrack(|| (hook.may)()))
+}
+
+/// Float over the selected words without taking focus from Copy. The
+/// button is in the window overlay so a card or scroll pane can't clip it.
+fn quote_button(owner: ViewId, selection: Rect, hook: QuoteHook) -> ViewId {
+    let scope = Scope::new();
+    scope.enter(|| {
+        let at = RwSignal::new(Point::ZERO);
+        let content = Stack::horizontal((
+            sidebar_glyph(SidebarIcon::Reply, theme::fg_muted).style(|s| s.pointer_events_none()),
+            Label::new("Quote Reply").style(|s| s.pointer_events_none()),
+        ));
+        let button = on_press(content, move || {
+            if let Some(text) = selected_under(owner) {
+                (hook.quote)(Some(text));
+                clear(owner);
+            }
+        })
+        .into_view();
+        let id = button.id();
+        let anchor = owner.get_visual_rect_no_clip();
+        let button = button
+            .debug_name("selection-quote-reply")
+            .on_event_cont(el::FocusLost, move |_, _| owner.update_state(Released))
+            .on_event_cont(el::UpdatePhaseBoxTreeCommit, move |_, _| {
+                let Some(leaf) = leaf(owner) else { return };
+                // Dismiss on scroll or reflow, ignoring subpixel rounding
+                // when the pointer leaves the card for the button.
+                let now = owner.get_visual_rect_no_clip();
+                if owner.is_hidden()
+                    || now.origin().distance(anchor.origin()) > 0.5
+                    || (now.width() - anchor.width()).abs() > 0.5
+                    || (now.height() - anchor.height()).abs() > 0.5
+                {
+                    leaf.dismiss_quote_button();
+                    return;
+                }
+                let window = owner.root().get_size().unwrap_or_default();
+                let size = id.get_layout_rect().size();
+                let gap = 6.0;
+                let x = selection.center().x - size.width / 2.0;
+                let above = selection.y0 - gap - size.height;
+                let y = if above >= gap {
+                    above
+                } else {
+                    selection.y1 + gap
+                };
+                let point = Point::new(
+                    x.min(window.width - size.width - gap).max(gap),
+                    y.min(window.height - size.height - gap).max(gap),
+                )
+                .round();
+                if at.get_untracked() != point {
+                    at.set(point);
+                }
+            })
+            .on_cleanup(move || scope.dispose())
+            .style(move |s| {
+                let at = at.get();
+                menu::surface(s)
+                    .z_index(1)
+                    .items_center()
+                    .gap(6.0)
+                    .padding_horiz(12.0)
+                    .height(36.0)
+                    .font_size(theme::TEXT_META)
+                    .font_weight(theme::weight_emphasis())
+                    .color(theme::fg())
+                    .border_radius(8.0)
+                    .hover(|s| s.background(theme::canvas_hover()))
+                    .inset_left(0.0)
+                    .inset_top(0.0)
+                    .translate_x(at.x)
+                    .translate_y(at.y)
+                    .apply_if(!(hook.may)(), |s| s.hide())
+            });
+        let overlay = add_overlay(button);
+        overlay.set_style_parent(owner);
+        overlay
     })
 }
 
@@ -450,6 +535,16 @@ pub fn clear(owner: ViewId) {
 
 fn held(id: ViewId) -> bool {
     HELD.get() == Some(id)
+}
+
+/// Pressing the floating button moves focus to it before the click.
+/// Keep the selection drawn and available through that handoff.
+fn selection_active(owner: ViewId, window: &floem::window::WindowState) -> bool {
+    window.is_focused(owner)
+        || held(owner)
+        || leaf(owner)
+            .and_then(|leaf| leaf.quote_button.get())
+            .is_some_and(|button| window.is_focused(button))
 }
 
 /// Told to a view whose selection was held and no longer is.
@@ -527,22 +622,15 @@ fn text_menu(
             });
         }
         if let Some(hook) = quote_of(anchor) {
-            if Effect::untrack(|| (hook.may)()) {
-                let quoted = selection_under(hook.scope);
-                let quote = hook.quote;
-                menu = menu.item("Quote Reply", |item| {
-                    item.icon(SidebarIcon::Reply).action(move || {
-                        let (owner, text) = match &quoted {
-                            Some((owner, text)) => (Some(*owner), Some(text.clone())),
-                            None => (None, None),
-                        };
-                        quote(text);
-                        if let Some(owner) = owner {
-                            clear(owner);
-                        }
-                    })
-                });
-            }
+            let quoted = selection_under(hook.scope);
+            menu = menu.item("Quote Reply", |item| {
+                item.icon(SidebarIcon::Reply).action(move || {
+                    (hook.quote)(quoted.as_ref().map(|(_, text)| text.clone()));
+                    if let Some((owner, _)) = &quoted {
+                        clear(*owner);
+                    }
+                })
+            });
         }
         if has_text {
             if let Some(target_id) = select_target {
@@ -814,6 +902,7 @@ fn linked(
         strikes: RefCell::new(strikes),
         shadow: RefCell::new(None),
         taken: RefCell::new(None),
+        quote_button: Cell::new(None),
         selectable: Cell::new(true),
         found: RefCell::new((Vec::new(), None)),
         formulas,
@@ -906,6 +995,7 @@ fn linked(
         }
     })
     .on_cleanup(move || {
+        leaf.dismiss_quote_button();
         if let Some(overlay) = tip.borrow_mut().take() {
             remove_overlay(overlay);
         }
@@ -929,6 +1019,12 @@ fn linked(
 }
 
 impl Leaf {
+    fn dismiss_quote_button(&self) {
+        if let Some(button) = self.quote_button.take() {
+            remove_overlay(button);
+        }
+    }
+
     /// The shadow layout at the width the wrapped view's text has now,
     /// built or rebuilt when that width is new, run through `with`.
     fn with_shadow<T>(&self, with: impl FnOnce(&TextLayout, Point) -> T) -> Option<T> {
@@ -1389,6 +1485,39 @@ impl LinkedText {
         }
     }
 
+    fn selected_range(&self) -> Option<Range<usize>> {
+        let selection = self.selection()?;
+        let range = self.with_shadow(|layout, _| layout.selection_text_range(&selection))?;
+        Some(self.leaf.text_range(range))
+    }
+
+    /// The visible part of the selection in window coordinates, including
+    /// the other paragraphs of a drag in either direction.
+    fn selection_rect(&self) -> Option<Rect> {
+        let visible = |id: ViewId, range: Range<usize>| {
+            let clip = id.get_visual_rect();
+            if range.is_empty() || clip.is_zero_area() {
+                return None;
+            }
+            let local = range_rect(id, range)?;
+            let rect = id
+                .get_visual_transform()
+                .transform_rect_bbox(local)
+                .intersect(clip);
+            (!rect.is_zero_area()).then_some(rect)
+        };
+        if self.spread.is_empty() {
+            return visible(self.id, self.selected_range()?);
+        }
+        self.spread
+            .iter()
+            .filter_map(|&id| {
+                let (owner, range) = leaf(id)?.taken.borrow().clone()?;
+                (owner == self.id).then(|| visible(id, range))?
+            })
+            .reduce(|a, b| a.union(b))
+    }
+
     /// The selected text. What a drag took of several views is their
     /// runs joined: by a tab beside one another, as a row's cells, a line
     /// break one straight under the other, as a list's items, and a blank
@@ -1420,15 +1549,23 @@ impl LinkedText {
             }
             return (!out.is_empty()).then_some(out);
         }
-        let selection = self.selection()?;
-        let range = self.with_shadow(|layout, _| layout.selection_text_range(&selection))?;
-        Some(self.leaf.copied(self.leaf.text_range(range)))
+        Some(self.leaf.copied(self.selected_range()?))
     }
 
     /// Tells [`selected_under`] what this view has selected now: its text,
     /// or nothing where the selection it had is gone.
     fn publish(&self) {
+        self.leaf.dismiss_quote_button();
         let text = self.selected_text();
+        let button = text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .and_then(|_| quote_of(self.id))
+            .and_then(|hook| {
+                self.selection_rect()
+                    .map(|rect| quote_button(self.id, rect, hook))
+            });
+        self.leaf.quote_button.set(button);
         SELECTED.with_borrow_mut(|selected| match text {
             Some(text) => *selected = Some((self.id, text)),
             None if selected
@@ -1918,8 +2055,7 @@ impl View for LinkedText {
         // took of it.
         let taken = self.leaf.taken.borrow().clone();
         let taken = taken.and_then(|(owner, range)| {
-            (!range.is_empty() && (cx.window_state.is_focused(owner) || held(owner)))
-                .then_some(range)
+            (!range.is_empty() && selection_active(owner, cx.window_state)).then_some(range)
         });
         let selection = match taken {
             Some(range) => self.with_shadow(|layout, _| {
@@ -1928,7 +2064,7 @@ impl View for LinkedText {
             }),
             None => self
                 .selection()
-                .filter(|_| cx.window_state.is_focused(self.id) || held(self.id)),
+                .filter(|_| selection_active(self.id, cx.window_state)),
         };
         let formulas = self.leaf.formula_rects();
         let citations = self.leaf.citation_rects();
@@ -2050,7 +2186,7 @@ impl View for LinkedText {
             return;
         }
         if state.is::<Released>() {
-            if !held(self.id) && !cx.window_state.is_focused(self.id) {
+            if !selection_active(self.id, cx.window_state) {
                 self.drop_selection();
                 cx.window_state.request_paint(self.id);
             }
@@ -2118,6 +2254,7 @@ impl View for LinkedText {
         }
         if self.id.is_hidden() {
             self.dismiss_tip();
+            self.leaf.dismiss_quote_button();
         }
     }
 
@@ -2153,10 +2290,20 @@ impl View for LinkedText {
                     return self.handle_pointer(&pointer, cx);
                 }
             }
-            Event::Focus(FocusEvent::Lost) if !held(self.id) => {
-                if self.drop_selection() {
+            Event::Focus(FocusEvent::Lost) => {
+                if held(self.id) {
+                    self.leaf.dismiss_quote_button();
+                } else if !selection_active(self.id, cx.window_state) && self.drop_selection() {
                     cx.window_state.request_paint(self.id);
                 }
+            }
+            Event::Key(key)
+                if key.state == KeyState::Down
+                    && key.code == Code::Escape
+                    && self.leaf.quote_button.get().is_some() =>
+            {
+                self.leaf.dismiss_quote_button();
+                return EventPropagation::Stop;
             }
             Event::Key(key) if cx.phase == Phase::Target && is_copy(key) => {
                 if let Some(text) = self.selected_text() {
@@ -2682,6 +2829,37 @@ mod tests {
                 Point::new(quick.x0 + 2.0, y),
             );
             assert_eq!(copy(&mut h), vec!["quick brown fox".to_string()]);
+        }
+
+        #[test]
+        fn quote_reply_only_appears_for_quotable_text_and_leaves_copy_alone() {
+            let (mut h, id) = harness(Vec::new(), true);
+            let root = h.root_id();
+            let popup = || find_named(root, "selection-quote-reply");
+            let word = glyphs("The");
+            let at = word.center();
+            h.double_click(at.x, at.y);
+            assert!(popup().is_none());
+
+            let may = RwSignal::new(false);
+            register_quote(id, Rc::new(move || may.get()), Rc::new(|_| panic!()));
+            h.double_click(at.x, at.y);
+            assert!(popup().is_none());
+            may.set(true);
+            h.click(at.x, at.y);
+            assert!(popup().is_none());
+            h.double_click(at.x, at.y);
+            h.rebuild();
+            let rect = popup().unwrap().get_visual_rect_no_clip();
+            assert!(
+                rect.x0 >= 0.0 && rect.y0 > word.y1,
+                "{rect:?} below {word:?}"
+            );
+            assert_eq!(copy(&mut h), vec!["The".to_string()]);
+            h.click(at.x, at.y);
+            h.rebuild();
+            assert!(popup().is_none());
+            unregister_quote(id);
         }
 
         #[test]
@@ -3319,6 +3497,7 @@ mod tests {
                 strikes: RefCell::new(Vec::new()),
                 shadow: RefCell::new(None),
                 taken: RefCell::new(None),
+                quote_button: Cell::new(None),
                 selectable: Cell::new(true),
                 found: RefCell::new((Vec::new(), None)),
                 formulas: vec![Inline {

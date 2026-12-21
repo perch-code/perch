@@ -4406,21 +4406,115 @@ mod tests {
         );
     }
 
-    /// Double-click the first word of the linked text under `card` that
-    /// reads `text`, selecting it.
-    fn select_first_word(harness: &mut HeadlessHarness, card: floem::ViewId, text: &str) {
+    /// Scroll to a card and find the linked text that reads `text`.
+    fn leaf_of(harness: &mut HeadlessHarness, card: floem::ViewId, text: &str) -> floem::ViewId {
         use crate::review::linked_text::{shown_under, with_text};
         card.scroll_to(None);
         harness.rebuild();
         harness.paint();
-        let leaf = shown_under(card)
+        shown_under(card)
             .into_iter()
             .find(|id| with_text(*id, |t| t == text).unwrap_or(false))
-            .unwrap_or_else(|| panic!("no text reading {text:?}"));
-        let rect = leaf.get_visual_rect_no_clip();
+            .unwrap_or_else(|| panic!("no text reading {text:?}"))
+    }
+
+    /// Double-click the first word of the linked text under `card` that
+    /// reads `text`, selecting it.
+    fn select_first_word(harness: &mut HeadlessHarness, card: floem::ViewId, text: &str) {
+        let rect = leaf_of(harness, card, text).get_visual_rect_no_clip();
         harness.double_click(rect.x0 + 3.0, rect.y0 + 8.0);
         harness.rebuild();
         harness.paint();
+    }
+
+    #[test]
+    fn selecting_a_passage_offers_quote_reply_above_the_highlight() {
+        use crate::review::linked_text::{range_rect, selected_under};
+
+        let mut discussion = discussion();
+        let body = "Thanks for fixing the manifest before the next release.";
+        discussion.comments[0].body = body.into();
+        let (mut harness, _, state) =
+            app_harness_on(crate::backend::Backend::detached(), discussion);
+        let root = harness.root_id();
+        let comment = find(root, "card:comment").unwrap();
+        let leaf = leaf_of(&mut harness, comment, body);
+        let words = "fixing the manifest";
+        let start = body.find(words).unwrap();
+        let rect = range_rect(leaf, start..start + words.len()).unwrap()
+            + leaf.get_visual_rect_no_clip().origin().to_vec2();
+        let y = rect.center().y;
+        let button = || find(root, "selection-quote-reply");
+        harness.pointer_down(rect.x0 + 1.0, y);
+        harness.pointer_move(rect.x1 - 1.0, y);
+        assert!(button().is_none());
+        harness.pointer_up(rect.x1 - 1.0, y);
+        harness.rebuild();
+        harness.paint();
+        assert!(harness.is_focused(leaf));
+        assert_eq!(selected_under(comment).as_deref(), Some(words));
+        let popup = button().expect("a selection offers Quote Reply");
+        let bounds = popup.get_visual_rect_no_clip();
+        assert!(bounds.y1 < rect.y0, "{bounds:?} over {rect:?}");
+        assert!(
+            (bounds.center().x - rect.center().x).abs() < 1.0,
+            "{bounds:?} over {rect:?}"
+        );
+        let at = bounds.center();
+        harness.pointer_move(at.x, at.y);
+        harness.pointer_down(at.x, at.y);
+        assert_eq!(selected_under(comment).as_deref(), Some(words));
+        harness.pointer_up(at.x, at.y);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(state.composer_draft.get(), "> fixing the manifest\n\n");
+        assert!(state.composer.get().unwrap().destination.is_github());
+        assert!(button().is_none());
+        assert_eq!(selected_under(comment), None);
+    }
+
+    #[test]
+    fn the_selection_quote_reply_button_on_an_answer_follows_up_privately() {
+        let (mut harness, _, state) = app_harness();
+        let mut thread = thread();
+        thread.messages[1].body = "because the lock".into();
+        state.set_comment_threads(Arc::new(vec![thread]));
+        harness.rebuild();
+        harness.paint();
+        let root = harness.root_id();
+        let card = find(root, "card:thread").unwrap();
+        select_first_word(&mut harness, card, "because the lock");
+        let button = find(root, "selection-quote-reply").unwrap();
+        let at = button.get_visual_rect_no_clip().center();
+        harness.pointer_move(at.x, at.y);
+        click_on(&mut harness, button);
+        let composer = state.composer.get().unwrap();
+        assert_eq!(composer.thread_id.as_deref(), Some("t1"));
+        assert!(!composer.destination.is_github());
+        assert_eq!(state.composer_draft.get(), "> because\n\n");
+        assert!(find(root, "selection-quote-reply").is_none());
+    }
+
+    #[test]
+    fn escape_and_scrolling_dismiss_the_quote_reply_button() {
+        use crate::review::linked_text::selected_under;
+        let (mut harness, _, _) = short_harness(discussion(), 600.0);
+        let root = harness.root_id();
+        let description = find(root, "card:description").unwrap();
+        let button = || find(root, "selection-quote-reply");
+        select_first_word(&mut harness, description, "The description.");
+        assert!(button().is_some());
+        harness.dispatch_event(escape());
+        harness.rebuild();
+        assert!(button().is_none());
+        assert_eq!(selected_under(description).as_deref(), Some("The"));
+
+        select_first_word(&mut harness, description, "The description.");
+        assert!(button().is_some());
+        let c = description.get_visual_rect_no_clip().center();
+        harness.scroll_down(c.x, c.y, 60.0);
+        harness.rebuild();
+        assert!(button().is_none());
     }
 
     /// With words of a comment selected, Quote reply quotes those words
@@ -4516,7 +4610,7 @@ mod tests {
     /// keeping link actions when right-clicking a link.
     #[test]
     fn right_click_on_comment_text_offers_copy_quote_reply_and_select_all() {
-        use crate::review::linked_text::{selected_under, shown_under, with_text};
+        use crate::review::linked_text::selected_under;
         use crate::ui::widgets::copied;
 
         fn menu_rows(harness: &HeadlessHarness) -> Vec<String> {
@@ -4552,20 +4646,6 @@ mod tests {
             harness.click(c.x, c.y);
             harness.rebuild();
             harness.paint();
-        }
-
-        fn leaf_of(
-            harness: &mut HeadlessHarness,
-            card: floem::ViewId,
-            text: &str,
-        ) -> floem::ViewId {
-            card.scroll_to(None);
-            harness.rebuild();
-            harness.paint();
-            shown_under(card)
-                .into_iter()
-                .find(|id| with_text(*id, |t| t == text).unwrap_or(false))
-                .unwrap_or_else(|| panic!("no text reading {text:?}"))
         }
 
         let mut discussion = discussion();

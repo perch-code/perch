@@ -296,9 +296,10 @@ makes no change. It’s absent on drafts, outdated threads, and closed PRs.
 ### Comments and closing items
 
 At the bottom of **Conversation**, choose the forge and click **Comment** to
-post after confirmation. To quote the description, a review summary, or a
-comment, hover over it and choose **Quote reply**. Select a passage first to
-quote just that text. Perch appends the quote to your message.
+post after confirmation. Select text in the description, a review summary,
+or a comment and click **Quote Reply** beside the selection. To quote a
+whole message, choose **Quote Reply** from its **⋯** menu with nothing
+selected. Perch appends the quote to your draft.
 
 On GitHub and GitLab, **Close with comment** posts your comment and closes
 the PR or merge request when you have permission. On Bitbucket, choose
@@ -341,8 +342,8 @@ the forge, choose **Reply**. Sending the reply posts it immediately.
 
 The agent answer’s menu offers **Post to GitHub**, **Post to GitLab**, or
 **Post to Bitbucket**. Edit the answer and check its destination before sending
-under your name. **Quote reply** copies all or part of an answer into
-a private follow-up. **Copy** puts an answer’s markdown on the clipboard,
+under your name. **Quote Reply** opens a private follow-up with the selected
+text or the whole answer. **Copy** puts an answer’s markdown on the clipboard,
 including while the agent is still answering or after a stopped or failed run.
 [Agent review findings](#worktree-reviews) start as drafts.
 
