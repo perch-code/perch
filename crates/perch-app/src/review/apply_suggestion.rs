@@ -31,10 +31,6 @@ use crate::ui::widgets::{self, action_button, icon_action, prose_editor};
 
 /// The popover's width, GitHub's.
 const WIDTH: f64 = 400.0;
-/// The least room kept between the popover and the window's edge.
-const EDGE: f64 = 8.0;
-/// Between the button and the popover.
-const GAP: f64 = 4.0;
 
 /// The foot under a suggested change in a message of `thread` that is on
 /// GitHub. None where Apply suggestion can never be pressed: a thread off
@@ -242,26 +238,6 @@ pub fn window_closed(window: floem::window::WindowId) {
     }
 }
 
-/// Where a popover `size` big goes under `trigger`, its right edge at
-/// the trigger's, in a window `window` big: above it without room below.
-fn place(trigger: Rect, size: Size, window: Size) -> (f64, f64) {
-    let x = (trigger.x1 - size.width)
-        .min(window.width - EDGE - size.width)
-        .max(EDGE);
-    let below = trigger.y1 + GAP;
-    let above = trigger.y0 - GAP - size.height;
-    let y = if below + size.height <= window.height - EDGE {
-        below
-    } else if above >= EDGE {
-        above
-    } else {
-        // The draft or the voice setup prompt grew past the space on
-        // either side. Let the popover cover its button to keep it in view.
-        (window.height - EDGE - size.height).max(EDGE)
-    };
-    (x, y)
-}
-
 fn open_popover(state: ReviewState, backend: Rc<Backend>, trigger: ViewId, seed: Commit) {
     crate::ui::menu::close();
     remove();
@@ -465,7 +441,7 @@ fn popover(
                 .apply(crate::ui::menu::surface(floem::style::Style::new()));
             match measured.get() {
                 Some(size) if window.get().width > 0.0 => {
-                    let (x, y) = place(trigger, size, window.get());
+                    let (x, y) = widgets::popover_position(trigger, size, window.get());
                     s.inset_left(x).inset_top(y)
                 }
                 // Laid out once in the corner to be measured, where the
@@ -478,6 +454,16 @@ fn popover(
     let root = Container::new(panel);
     let root_id = root.id();
     root.on_event_stop(el::PointerDown, |_, _| close())
+        .on_event_with_config(
+            el::PointerDown,
+            floem::context::EventCallbackConfig {
+                phases: floem::context::Phases::CAPTURE,
+            },
+            move |cx, _| {
+                crate::voice::dismiss_setup(root_id, cx.hit_path.as_deref());
+                EventPropagation::Continue
+            },
+        )
         .on_event_stop(el::PointerWheel, |_, _| {})
         // This overlay is outside the main window view's key handlers.
         .on_event_with_config(
@@ -881,6 +867,11 @@ mod tests {
         settle(&mut harness);
         assert!(named(harness.root_id(), "voice-download").is_none());
         assert!(is_open());
+        harness.dispatch_event(dictate());
+        settle(&mut harness);
+        click(&mut harness, "voice-cancel");
+        assert!(named(harness.root_id(), "voice-download").is_none());
+        assert!(is_open());
         // A press outside still puts it away without committing.
         harness.click(5.0, 790.0);
         settle(&mut harness);
@@ -1021,28 +1012,6 @@ mod tests {
         assert!(
             named(harness.root_id(), "apply-suggestion").is_none(),
             "outdated: gone"
-        );
-    }
-
-    #[test]
-    fn the_popover_hangs_under_the_button_from_its_right_edge() {
-        let window = Size::new(1000.0, 800.0);
-        let size = Size::new(400.0, 240.0);
-        let button = Rect::new(700.0, 100.0, 820.0, 130.0);
-        assert_eq!(place(button, size, window), (420.0, 134.0));
-        let near_left = Rect::new(20.0, 100.0, 140.0, 130.0);
-        assert_eq!(place(near_left, size, window).0, EDGE, "kept in the window");
-        let low = Rect::new(700.0, 700.0, 820.0, 730.0);
-        assert_eq!(
-            place(low, size, window),
-            (420.0, 456.0),
-            "above without room below"
-        );
-        let middle = Rect::new(700.0, 370.0, 820.0, 400.0);
-        let grown = Size::new(400.0, 420.0);
-        assert_eq!(
-            place(middle, grown, window).1 + grown.height,
-            window.height - EDGE
         );
     }
 }

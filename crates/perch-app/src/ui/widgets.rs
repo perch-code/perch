@@ -7,11 +7,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use floem::event::EventPropagation;
+use floem::kurbo::{Rect, Size};
 use floem::peniko::{
     Blob, Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality,
 };
 use floem::prelude::*;
-use floem::reactive::Effect;
+use floem::reactive::{Effect, Memo};
 use floem::style::Style;
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, SvgClass, SvgColor};
 use floem::{Renderer, View, ViewId};
@@ -781,6 +782,44 @@ fn prose_editor_menu(
     })
 }
 
+/// Cycle through the controls of a page or popover without tabbing into
+/// the content underneath it.
+pub(crate) fn cycle_focus(cx: &mut floem::context::EventCx<'_>, root: ViewId, backwards: bool) {
+    cx.prevent_default();
+    let mut stops = Vec::new();
+    tab_stops(root, &mut stops);
+    if stops.is_empty() {
+        return;
+    }
+    let at = stops.iter().position(|id| cx.window_state.is_focused(*id));
+    let last = stops.len() - 1;
+    let next = match (at, backwards) {
+        (None, false) => 0,
+        (None, true) => last,
+        (Some(at), false) if at == last => 0,
+        (Some(at), false) => at + 1,
+        (Some(0), true) => last,
+        (Some(at), true) => at - 1,
+    };
+    stops[next].request_focus();
+}
+
+/// The views under `id` that Tab stops at, in the order they are built.
+fn tab_stops(id: ViewId, stops: &mut Vec<ViewId>) {
+    if id.is_hidden() {
+        return;
+    }
+    let stop = id
+        .focus_nav_meta_for_element(id.get_element_id())
+        .is_some_and(|meta| meta.is_keyboard_navigable() && meta.enabled);
+    if stop && !id.is_disabled() {
+        stops.push(id);
+    }
+    for child in id.children() {
+        tab_stops(child, stops);
+    }
+}
+
 /// Activate a custom control once per click or key press. Floem also
 /// synthesizes a click on key release, which would undo a toggle.
 pub(crate) fn on_press(
@@ -1157,6 +1196,90 @@ pub(crate) fn confirmation(
             .border_color(theme::notice_border())
             .border_radius(theme::RADIUS)
     })
+}
+
+pub(crate) fn progress_bar(
+    percent: impl Fn() -> u8 + 'static,
+    fill: &'static str,
+) -> impl IntoView {
+    Container::new(Empty::new().debug_name(fill).style(move |s| {
+        s.height_full()
+            .width_pct(f64::from(percent()))
+            .background(theme::running())
+            .border_radius(3.0)
+    }))
+    .style(move |s| {
+        s.width_full()
+            .height(4.0)
+            .background(theme::running().with_alpha(0.14))
+            .border_radius(2.0)
+    })
+}
+
+/// Keep the spinner's size and track when a transfer gets a byte count,
+/// but only repaint the measured ring when progress changes.
+pub(crate) fn progress_ring(percent: Memo<Option<u8>>, debug: &'static str) -> impl IntoView {
+    use floem::kurbo::{Arc, Circle, Stroke, Vec2};
+    use std::f64::consts::TAU;
+
+    let measured = Memo::new(move |_| percent.get().is_some());
+    dyn_container(
+        move || measured.get(),
+        move |measured| {
+            if !measured {
+                return crate::review::run_view::spinner(theme::running)
+                    .style(|s| s.size_full())
+                    .into_any();
+            }
+            floem::views::canvas(move |cx, size| {
+                let radius = size.width.min(size.height) / 2.0 - 1.0;
+                if radius <= 0.0 {
+                    return;
+                }
+                let center = size.to_rect().center();
+                let stroke = Stroke::new(1.75);
+                cx.stroke(&Circle::new(center, radius), theme::border(), &stroke);
+                let arc = Arc {
+                    center,
+                    radii: Vec2::new(radius, radius),
+                    start_angle: -TAU / 4.0,
+                    sweep_angle: TAU * f64::from(percent.get().unwrap_or(0)) / 100.0,
+                    x_rotation: 0.0,
+                };
+                cx.stroke(&arc, theme::running(), &stroke);
+            })
+            .debug_name(debug)
+            .style(|s| s.size_full())
+            .into_any()
+        },
+    )
+    .style(|s| {
+        s.size(15.0, 15.0)
+            .flex_shrink(0.0_f32)
+            .pointer_events_none()
+    })
+}
+
+pub(crate) const POPOVER_EDGE: f64 = 8.0;
+
+/// Where a popover `size` big goes under `trigger`, its right edge at
+/// the trigger's, in a window `window` big: above it without room below.
+pub(crate) fn popover_position(trigger: Rect, size: Size, window: Size) -> (f64, f64) {
+    const GAP: f64 = 4.0;
+    let x = (trigger.x1 - size.width)
+        .min(window.width - POPOVER_EDGE - size.width)
+        .max(POPOVER_EDGE);
+    let below = trigger.y1 + GAP;
+    let above = trigger.y0 - GAP - size.height;
+    let y = if below + size.height <= window.height - POPOVER_EDGE {
+        below
+    } else if above >= POPOVER_EDGE {
+        above
+    } else {
+        // Without room on either side, cover the trigger to keep the controls in view.
+        (window.height - POPOVER_EDGE - size.height).max(POPOVER_EDGE)
+    };
+    (x, y)
 }
 
 /// A small round icon button, as sits at the end of an item row.
@@ -1811,7 +1934,36 @@ pub fn news_pill(
 mod tests {
     use std::sync::Arc;
 
-    use super::{is_browser_url, profile_url, spawn_detached, Name};
+    use super::{
+        is_browser_url, popover_position, profile_url, spawn_detached, Name, Rect, Size,
+        POPOVER_EDGE,
+    };
+
+    #[test]
+    fn the_popover_hangs_under_the_button_from_its_right_edge() {
+        let window = Size::new(1000.0, 800.0);
+        let size = Size::new(400.0, 240.0);
+        let button = Rect::new(700.0, 100.0, 820.0, 130.0);
+        assert_eq!(popover_position(button, size, window), (420.0, 134.0));
+        let near_left = Rect::new(20.0, 100.0, 140.0, 130.0);
+        assert_eq!(
+            popover_position(near_left, size, window).0,
+            POPOVER_EDGE,
+            "kept in the window"
+        );
+        let low = Rect::new(700.0, 700.0, 820.0, 730.0);
+        assert_eq!(
+            popover_position(low, size, window),
+            (420.0, 456.0),
+            "above without room below"
+        );
+        let middle = Rect::new(700.0, 370.0, 820.0, 400.0);
+        let grown = Size::new(400.0, 420.0);
+        assert_eq!(
+            popover_position(middle, grown, window).1 + grown.height,
+            window.height - POPOVER_EDGE
+        );
+    }
 
     /// A program handed off and forgotten is still reaped when it exits,
     /// not left in the process table as a zombie.

@@ -28,7 +28,7 @@ use floem::views::{Container, Decorators, Stack, TextEditor};
 use floem::window::WindowId;
 use floem::ViewId;
 use perch_core::config::{VoiceConfig, VoiceInputMode};
-use perch_voice::{draft::Draft, Activity, Recording};
+use perch_voice::{draft::Draft, models::Progress, Activity, Recording};
 
 use crate::keymap::{self, Action};
 use service::{Event, Task};
@@ -45,7 +45,7 @@ thread_local! {
     // not rebuild the controls or invalidate unrelated editors.
     static SESSION: RwSignal<Option<Session>> = Scope::new().create_rw_signal(None);
     static LEVELS: RwSignal<[f32; 22]> = Scope::new().create_rw_signal([0.; 22]);
-    static PROGRESS: RwSignal<String> = Scope::new().create_rw_signal(String::new());
+    static PROGRESS: RwSignal<Option<Progress>> = Scope::new().create_rw_signal(None);
 }
 
 pub fn configure(config: VoiceConfig) {
@@ -61,6 +61,7 @@ pub fn cleanup_models() {
 #[derive(Clone)]
 struct Target {
     id: ViewId,
+    controls: ViewId,
     // Settings can manage the models without ever opening a microphone.
     editor: Option<Editor>,
 }
@@ -68,12 +69,24 @@ struct Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
     Confirm,
-    Downloading { start_recording: bool },
+    Downloading {
+        start_recording: bool,
+        expanded: bool,
+    },
     Preparing,
     Recording,
     Transcribing,
     Deleting,
     Error(String, Retry),
+}
+
+impl Phase {
+    fn setup_open(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirm | Self::Downloading { expanded: true, .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +152,26 @@ fn cancel(id: ViewId) {
             state.set(None);
         }
     });
+}
+
+/// A press outside the setup popover goes on to the editor or button it
+/// landed on. Once the download starts, only an explicit cancel stops it.
+pub fn dismiss_setup(root: ViewId, hit_path: Option<&[floem::ElementId]>) {
+    let Some(mut s) = active().filter(|s| s.phase.setup_open() && s.target.within(root)) else {
+        return;
+    };
+    let hit = hit_path
+        .and_then(|path| path.last())
+        .map(|leaf| leaf.owning_id());
+    if std::iter::successors(hit, ViewId::parent).any(|id| id == s.target.controls) {
+        return;
+    }
+    if let Phase::Downloading { expanded, .. } = &mut s.phase {
+        *expanded = false;
+        show(Some(s));
+    } else {
+        cancel(s.target.id);
+    }
 }
 
 fn forget(id: ViewId) {
@@ -212,24 +245,14 @@ impl Target {
         }
     }
 
-    fn install(&self) {
-        let Some(session) = self.session(Phase::Downloading {
-            start_recording: self.editor.is_some(),
-        }) else {
-            return;
-        };
-        PROGRESS.with(|p| p.set("Downloading…".into()));
-        session.submit(Task::Install);
-    }
-
     fn begin(&self, key: Option<&KeyboardEvent>) {
-        if self.editor.is_none() {
-            self.install();
-            return;
-        }
         let Some(mut session) = self.session(Phase::Confirm) else {
             return;
         };
+        if self.editor.is_none() {
+            session.install();
+            return;
+        }
         if key.is_none() {
             self.focus_editor();
         }
@@ -252,6 +275,17 @@ impl Session {
         let recording = self.recording.clone();
         show(Some(self));
         service::submit(&recording, task);
+    }
+
+    fn install(mut self) {
+        let in_editor = self.target.editor.is_some();
+        self.target.focus_editor();
+        self.phase = Phase::Downloading {
+            start_recording: in_editor,
+            expanded: in_editor,
+        };
+        PROGRESS.with(|p| p.set(None));
+        self.submit(Task::Install);
     }
 
     fn record(mut self) {
@@ -302,13 +336,7 @@ fn receive(recording: &Recording, event: Event) {
     }
     match event {
         Event::Download(p) => {
-            PROGRESS.with(|v| {
-                v.set(if p.verifying {
-                    "Verifying…".into()
-                } else {
-                    format!("Downloading… {}%", p.downloaded * 100 / p.total)
-                })
-            });
+            PROGRESS.with(|v| v.set(Some(p)));
             return;
         }
         Event::Installed(warning) => {
@@ -318,7 +346,8 @@ fn receive(recording: &Recording, event: Event) {
             if matches!(
                 s.phase,
                 Phase::Downloading {
-                    start_recording: true
+                    start_recording: true,
+                    ..
                 }
             ) {
                 s.warning = warning;
@@ -443,6 +472,9 @@ pub fn key_down(root: ViewId, key: &KeyboardEvent) -> bool {
     let here = active().filter(|s| s.target.within(root));
     if key.code == Code::Escape && key.modifiers.is_empty() {
         if let Some(s) = here {
+            if s.phase.setup_open() {
+                s.target.focus_editor();
+            }
             if s.phase != Phase::Deleting {
                 cancel(s.target.id);
             }
@@ -513,16 +545,14 @@ pub fn lost_focus(root: ViewId) {
     let Some(mut s) = active().filter(|s| s.target.id.window_id() == root.window_id()) else {
         return;
     };
-    if s.press.is_some() {
+    if s.press.is_some() || s.phase == Phase::Confirm {
         cancel(s.target.id);
-    } else if let Phase::Downloading {
-        start_recording: true,
-    } = s.phase
-    {
+    } else if matches!(s.phase, Phase::Downloading { .. }) && s.target.editor.is_some() {
         // A large download can outlast the user's time in this window.
         // Finish installing, but don't turn on a background microphone.
         s.phase = Phase::Downloading {
             start_recording: false,
+            expanded: false,
         };
         show(Some(s));
     }
@@ -530,15 +560,33 @@ pub fn lost_focus(root: ViewId) {
 
 pub fn attach(write: Container, editor: &Editor) -> (Container, impl IntoView) {
     let id = write.id();
+    let controls = ViewId::new();
     let target = Target {
         id,
+        controls,
         editor: Some(editor.clone()),
     };
     let focused = target.clone();
     let capture = || EventCallbackConfig {
         phases: Phases::CAPTURE_AND_TARGET,
     };
+    // Leave the caret in the draft until Tab moves to a setup action.
+    // The editor would otherwise insert a tab into the draft.
+    let setup_tab = move |cx: &mut floem::context::EventCx<'_>, key: &KeyboardEvent| {
+        if key.code == Code::Tab
+            && (key.modifiers.is_empty() || key.modifiers == Modifiers::SHIFT)
+            && !key.is_composing
+            && !crate::ui::menu::is_open()
+            && active().is_some_and(|s| s.target.id == id && s.phase.setup_open())
+        {
+            crate::ui::widgets::cycle_focus(cx, controls, key.modifiers == Modifiers::SHIFT);
+            EventPropagation::Stop
+        } else {
+            EventPropagation::Continue
+        }
+    };
     let write = write
+        .on_event_with_config(el::KeyDown, capture(), setup_tab)
         .on_event_with_config(el::FocusGained, capture(), move |_, _| {
             FOCUS.with_borrow_mut(|f| f.insert(id.root(), focused.clone()));
             EventPropagation::Continue
@@ -557,7 +605,10 @@ pub fn attach(write: Container, editor: &Editor) -> (Container, impl IntoView) {
             Effect::untrack(|| cancel(id));
         }
     });
-    (write, controls::control(target))
+    let control = Container::with_id(controls, controls::control(target))
+        .on_event_with_config(el::KeyDown, capture(), setup_tab)
+        .style(|s| s.min_width(0.).max_width_full());
+    (write, control)
 }
 
 pub fn editor_box(

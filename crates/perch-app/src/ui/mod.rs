@@ -617,6 +617,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     }
                     return EventPropagation::Stop;
                 }
+                crate::voice::dismiss_setup(root_id, cx.hit_path.as_deref());
                 dismiss_popovers(state, review, cx.hit_path.as_deref());
                 EventPropagation::Continue
             },

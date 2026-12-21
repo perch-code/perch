@@ -628,7 +628,7 @@ pub fn key(
     }
     if key.code == Code::Tab && (key.modifiers.is_empty() || key.modifiers == Modifiers::SHIFT) {
         if let Some(page) = settings.page.get_untracked() {
-            tab(cx, page, key.modifiers == Modifiers::SHIFT);
+            crate::ui::widgets::cycle_focus(cx, page, key.modifiers == Modifiers::SHIFT);
             return EventPropagation::Stop;
         }
     }
@@ -699,46 +699,6 @@ fn page_view(page: Page) -> impl IntoView {
     })
     .debug_name("settings-page")
     .style(|s| s.size_full().background(theme::canvas()))
-}
-
-/// Move the keyboard to the next of the page's controls, or the one before,
-/// round from the last to the first. floem's own Tab would walk on into
-/// the window under the page, where nothing typed can be seen.
-fn tab(cx: &mut floem::context::EventCx<'_>, page: floem::ViewId, backwards: bool) {
-    cx.prevent_default();
-    let mut stops = Vec::new();
-    tab_stops(page, &mut stops);
-    if stops.is_empty() {
-        return;
-    }
-    let at = stops.iter().position(|id| cx.window_state.is_focused(*id));
-    let last = stops.len() - 1;
-    let next = match (at, backwards) {
-        (None, false) => 0,
-        (None, true) => last,
-        (Some(at), false) if at == last => 0,
-        (Some(at), false) => at + 1,
-        (Some(0), true) => last,
-        (Some(at), true) => at - 1,
-    };
-    stops[next].request_focus();
-}
-
-/// The views under `id` that Tab stops at, in the order they are built,
-/// which is the order they read: the column, then the pane top to bottom.
-fn tab_stops(id: floem::ViewId, stops: &mut Vec<floem::ViewId>) {
-    if id.is_hidden() {
-        return;
-    }
-    let stop = id
-        .focus_nav_meta_for_element(id.get_element_id())
-        .is_some_and(|meta| meta.is_keyboard_navigable() && meta.enabled);
-    if stop && !id.is_disabled() {
-        stops.push(id);
-    }
-    for child in id.children() {
-        tab_stops(child, stops);
-    }
 }
 
 // ---------------------------------------------------------------------

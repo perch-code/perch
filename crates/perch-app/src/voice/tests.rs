@@ -87,6 +87,7 @@ fn settings_takes_escape_and_prevents_starting_a_covered_microphone() {
     let token = session.recording.clone();
     session.phase = Phase::Downloading {
         start_recording: true,
+        expanded: true,
     };
     show(Some(session));
     crate::ui::settings::show(state, None);
@@ -95,7 +96,8 @@ fn settings_takes_escape_and_prevents_starting_a_covered_microphone() {
     assert!(matches!(
         active().unwrap().phase,
         Phase::Downloading {
-            start_recording: false
+            start_recording: false,
+            expanded: false
         }
     ));
     h.dispatch_event(key(
@@ -158,10 +160,15 @@ fn silence_filter_repair_failure_stays_visible_until_dismissed() {
     let id = view.id();
     let mut h = HeadlessHarness::new_with_size(root, view, 440., 180.);
     h.rebuild();
-    let target = Target { id, editor: None };
+    let target = Target {
+        id,
+        controls: id,
+        editor: None,
+    };
     let session = target
         .session(Phase::Downloading {
             start_recording: false,
+            expanded: false,
         })
         .unwrap();
     let token = session.recording.clone();
@@ -281,6 +288,7 @@ fn download_owns_one_editor_and_never_opens_a_background_microphone() {
     let token = session.recording.clone();
     session.phase = Phase::Downloading {
         start_recording: true,
+        expanded: true,
     };
     show(Some(session));
     lost_focus(h.root_id());
@@ -288,7 +296,8 @@ fn download_owns_one_editor_and_never_opens_a_background_microphone() {
     assert!(matches!(
         active().unwrap().phase,
         Phase::Downloading {
-            start_recording: false
+            start_recording: false,
+            expanded: false
         }
     ));
     receive(&token, Event::Installed(None));
@@ -482,11 +491,179 @@ fn settings_download_starts_in_one_click() {
     assert!(matches!(
         active().unwrap().phase,
         Phase::Downloading {
-            start_recording: false
+            start_recording: false,
+            expanded: false
         }
     ));
     let submitted = backend.take_submitted();
     assert_eq!(submitted.len(), 1);
     assert!(matches!(submitted[0].1, Task::Install));
+    receive(
+        &submitted[0].0,
+        Event::Download(Progress {
+            downloaded: 35,
+            total: 100,
+            verifying: false,
+        }),
+    );
+    h.rebuild();
+    assert!(named(id, "35%").is_some());
+    assert!(named(id, "voice-track").is_some());
+    assert!(named(id, "voice-setup").is_none());
     cancel(id);
+}
+
+#[test]
+fn setup_leaves_the_draft_and_toolbar_in_place() {
+    let backend = service::TestBackend::start(false);
+    let root = TestRoot::new();
+    let state = crate::review::model::ReviewState::new();
+    let view = widgets::prose_editor("My draft", "", None).style(|s| s.size_full());
+    let ed = view.editor().clone();
+    let tabs = crate::review::markdown_toolbar::Tabs::new(&ed, || false);
+    let view = tabs.view(state, widgets::editor_box(view, || (90., 120.), true), 140.);
+    let mut h = HeadlessHarness::new_with_size(root, view, 436., 300.);
+    let root = h.root_id();
+    let rect = |name| named(root, name).unwrap().get_visual_rect_no_clip();
+    h.rebuild();
+    let mic = rect("voice-mic");
+    let editor = rect("markdown-toolbar-write");
+    h.click(mic.center().x, mic.center().y);
+    h.rebuild();
+    assert_eq!(rect("voice-mic"), mic);
+    assert_eq!(rect("markdown-toolbar-write"), editor);
+    let card = rect("voice-setup");
+    assert!(card.y0 >= mic.y1 && card.x1 <= 436. && card.x0 >= 0.);
+    assert!(card.contains(rect("voice-download").center()));
+    assert!(card.contains(rect("voice-cancel").center()));
+    let button = rect("voice-download").center();
+    h.click(button.x, button.y);
+    h.rebuild();
+    let tasks = backend.take_submitted();
+    assert!(matches!(&tasks[..], [(_, Task::Install)]));
+    let token = &tasks[0].0;
+    let at = |downloaded, verifying| {
+        Event::Download(Progress {
+            downloaded,
+            total: 700,
+            verifying,
+        })
+    };
+    receive(token, at(245, false));
+    h.rebuild();
+    assert_eq!(rect("voice-progress"), mic);
+    assert_eq!(rect("markdown-toolbar-write"), editor);
+    assert!(named(root, "35%").is_some());
+    assert!((rect("voice-fill").width() - 0.35 * rect("voice-track").width()).abs() < 1.);
+
+    h.click(mic.center().x, mic.center().y);
+    h.rebuild();
+    assert!(named(root, "voice-setup").is_none());
+    assert!(named(root, "voice-ring").is_some());
+    assert_eq!(rect("markdown-toolbar-write"), editor);
+    receive(token, at(630, false));
+    h.click(mic.center().x, mic.center().y);
+    h.rebuild();
+    assert!(named(root, "90%").is_some());
+    assert!(backend.take_submitted().is_empty());
+    receive(token, at(700, true));
+    h.rebuild();
+    assert!(named(root, "Verifying speech model").is_some());
+    assert!(named(root, "90%").is_none());
+    let button = rect("voice-cancel").center();
+    h.click(button.x, button.y);
+    h.rebuild();
+    assert!(token.cancel.load(Relaxed));
+    receive(token, Event::Installed(None));
+    assert!(active().is_none());
+    assert!(backend.take_submitted().is_empty());
+    assert_eq!(rect("voice-mic"), mic);
+    assert_eq!(ed.doc().text().to_string(), "My draft");
+}
+
+#[test]
+fn outside_press_dismisses_only_unconfirmed_setup() {
+    let backend = service::TestBackend::start(false);
+    let (mut h, state) = new_work_window();
+    let root = h.root_id();
+    let point = |name| {
+        named(root, name)
+            .unwrap()
+            .get_visual_rect_no_clip()
+            .center()
+    };
+    h.dispatch_event(shortcut());
+    h.rebuild();
+    let message = point("new-work-message");
+    h.click(message.x, message.y);
+    h.rebuild();
+    assert!(active().is_none());
+    assert!(backend.take_submitted().is_empty());
+    assert!(state.new_work.open.get_untracked());
+
+    h.dispatch_event(shortcut());
+    h.rebuild();
+    let download = point("voice-download");
+    h.click(download.x, download.y);
+    h.rebuild();
+    let tasks = backend.take_submitted();
+    assert!(matches!(&tasks[..], [(_, Task::Install)]));
+    h.click(message.x, message.y);
+    h.rebuild();
+    assert!(matches!(
+        active().unwrap().phase,
+        Phase::Downloading {
+            start_recording: true,
+            expanded: false
+        }
+    ));
+    let token = &tasks[0].0;
+    receive(token, Event::Installed(None));
+    assert!(matches!(
+        &backend.take_submitted()[..],
+        [(_, Task::Dictate(_))]
+    ));
+    cancel(active().unwrap().target.id);
+}
+
+#[test]
+fn tab_reaches_setup_actions_without_editing_the_draft() {
+    let backend = service::TestBackend::start(false);
+    let (mut h, state) = new_work_window();
+    h.dispatch_event(shortcut());
+    h.rebuild();
+    let tab = |h: &mut HeadlessHarness, modifiers, button| {
+        h.dispatch_event(key(Code::Tab, Key::Named(NamedKey::Tab), modifiers));
+        h.rebuild();
+        assert!(
+            h.is_focused(named(h.root_id(), button).unwrap()),
+            "{button}"
+        );
+    };
+    tab(&mut h, Modifiers::empty(), "voice-cancel");
+    tab(&mut h, Modifiers::empty(), "voice-download");
+    tab(&mut h, Modifiers::SHIFT, "voice-cancel");
+    assert!(state.new_work.text.get_untracked().is_empty());
+    h.dispatch_event(key(
+        Code::Escape,
+        Key::Named(NamedKey::Escape),
+        Modifiers::empty(),
+    ));
+    h.rebuild();
+    assert!(active().is_none());
+    h.dispatch_event(shortcut());
+    h.rebuild();
+    tab(&mut h, Modifiers::SHIFT, "voice-download");
+    h.dispatch_event(key(
+        Code::Enter,
+        Key::Named(NamedKey::Enter),
+        Modifiers::empty(),
+    ));
+    h.rebuild();
+    assert!(matches!(
+        &backend.take_submitted()[..],
+        [(_, Task::Install)]
+    ));
+    assert!(state.new_work.text.get_untracked().is_empty());
+    cancel(active().unwrap().target.id);
 }
