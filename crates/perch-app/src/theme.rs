@@ -270,6 +270,14 @@ pub fn draft() -> Color {
 pub fn running() -> Color {
     pick(rgb(0x0969da), rgb(0x4493f8))
 }
+/// A provider's mark and the tint of its remaining quota.
+pub fn usage_color(backend: perch_agent::Backend) -> Color {
+    match backend {
+        perch_agent::Backend::ClaudeCode => pick(rgb(0xd96c48), rgb(0xff966f)),
+        perch_agent::Backend::Gemini => pick(rgb(0x7960cc), rgb(0xb299ff)),
+        perch_agent::Backend::Codex | perch_agent::Backend::OpenCode => fg(),
+    }
+}
 /// A check still running: GitHub's pending yellow.
 pub fn draft_yellow() -> Color {
     pick(rgb(0xbf8700), rgb(0xd29922))
@@ -479,6 +487,8 @@ pub const AGENTS_DROPDOWN_MAX_HEIGHT: f64 = 560.0;
 /// The popovers over the drawer's footer, bug reports and plan usage, one
 /// width for both: the bug report's preview wants the room.
 pub const FOOTER_POPOVER_WIDTH: f64 = 440.0;
+/// Additional limits scroll within the panel above the drawer footer.
+pub const USAGE_POPOVER_MAX_HEIGHT: f64 = 520.0;
 /// Past this the dropdown scrolls: the preview, with similar issues, is
 /// taller.
 pub const FEEDBACK_DROPDOWN_MAX_HEIGHT: f64 = 640.0;

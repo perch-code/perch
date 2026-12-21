@@ -1,8 +1,7 @@
-//! The gauge in the bar, and the popover it opens: how much of each agent
-//! CLI's plan limits is used, and when each window resets.
+//! The gauge in the drawer footer and the popover it opens. Each bar
+//! shows the quota left and, where known, the time left until reset.
 //!
-//! The gauge sits beside the Agents button, on an item's bar and on the
-//! pane with nothing open. It turns amber when a window is past four fifths
+//! The gauge turns amber when a window is past four fifths
 //! and red when a CLI is refusing work, so a limit is seen coming without
 //! opening anything. The numbers are what the CLIs last said: a poll every
 //! five minutes, every run as it goes, and a poll as the popover opens.
@@ -10,11 +9,12 @@
 use std::rc::Rc;
 
 use floem::event::EventPropagation;
+use floem::kurbo::{Line, Rect, Stroke};
 use floem::peniko::Color;
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate};
 use floem::style::Position;
-use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
+use floem::views::{canvas, dyn_container, Container, Decorators, Empty, Label, ScrollExt, Stack};
 use jiff::Timestamp;
 use perch_agent::usage::{Account, Board, Usage, Window};
 
@@ -24,7 +24,7 @@ use crate::review::cards::tip;
 use crate::review::model::ReviewState;
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::icon_in;
+use crate::ui::widgets::{icon_in, sidebar_glyph};
 
 /// Past this share of a window, it is getting close.
 const WARM_PERCENT: f64 = 80.0;
@@ -233,7 +233,7 @@ fn popover(app: AppState) -> impl IntoView {
         opencode: app.agent.with(|agent| !agent.opencode.models.is_empty()),
         now: now.get(),
     });
-    dyn_container(
+    let body = dyn_container(
         move || shown.get(),
         |shown| {
             if shown.accounts.is_empty() {
@@ -242,7 +242,7 @@ fn popover(app: AppState) -> impl IntoView {
                 } else {
                     "No agent CLI found"
                 };
-                return Label::derived(move || text.to_string())
+                return Label::new(text)
                     .style(|s| {
                         s.font_size(theme::TEXT_META)
                             .color(theme::fg_subtle())
@@ -254,19 +254,35 @@ fn popover(app: AppState) -> impl IntoView {
             let sections = shown
                 .accounts
                 .into_iter()
-                .enumerate()
-                .map(|(i, (backend, account))| {
-                    section(backend, account, shown.now, i > 0).into_any()
-                })
-                .collect::<Vec<_>>();
+                .map(|(backend, account)| section(backend, account, shown.now));
             Stack::vertical_from_iter(sections)
-                .style(|s| s.flex_col().width_full())
+                .style(|s| {
+                    s.flex_col()
+                        .width_full()
+                        .gap(16.0)
+                        .padding_vert(6.0)
+                        .padding_left(14.0)
+                        .padding_right(14.0 - crate::ui::menu::GUTTER)
+                })
                 .into_any()
         },
     )
-    .style(|s| {
+    .style(|s| s.width_full());
+    // Keep the scroller mounted across clock ticks and quota updates.
+    Container::new(body.scroll().style(|s| {
+        s.width_full()
+            .min_height(0.0)
+            .overflow_x(floem::taffy::Overflow::Hidden)
+            .scrollbar_width(crate::ui::menu::GUTTER)
+    }))
+    .style(move |s| {
         s.width(theme::FOOTER_POPOVER_WIDTH)
+            .max_height(crate::ui::sidebar::footer_popover_room(
+                app,
+                theme::USAGE_POPOVER_MAX_HEIGHT,
+            ))
             .flex_col()
+            .padding_vert(6.0)
             .apply(crate::ui::menu::panel_surface(floem::style::Style::new()))
     })
     .debug_name("usage-popover")
@@ -284,75 +300,66 @@ fn tick(now: RwSignal<Timestamp>) {
 
 /// One CLI: its mark, name and plan, each window, what is wrong if
 /// anything is, and how old the numbers are.
-fn section(
-    backend: perch_agent::Backend,
-    account: Account,
-    now: Timestamp,
-    divided: bool,
-) -> impl IntoView {
+fn section(backend: perch_agent::Backend, account: Account, now: Timestamp) -> impl IntoView {
     let name = backend.label();
-    let plan = account
-        .usage
-        .as_ref()
-        .and_then(|u| u.plan.clone())
-        .unwrap_or_default();
+    let usage = account.usage.as_ref();
+    let plan = usage.and_then(|u| u.plan.as_deref()).unwrap_or_default();
+    let age = usage.map_or_else(String::new, |u| {
+        format!("Updated {}", crate::timefmt::relative(u.observed_at, now))
+    });
     let mut rows: Vec<floem::AnyView> = vec![Stack::horizontal((
         logo(backend),
-        Label::derived(move || name.to_string()).style(|s| {
-            s.font_size(theme::TEXT_META)
-                .font_weight(theme::weight_emphasis())
+        Label::new(name).style(|s| {
+            s.font_size(theme::TEXT_TITLE)
+                .font_weight(theme::weight_strong())
                 .color(theme::fg())
-                .selectable(false)
                 .flex_shrink(0.0_f32)
         }),
-        Empty::new().style(|s| s.flex_grow(1.0_f32)),
-        Label::derived(move || plan.clone()).style(|s| {
+        Label::new(plan).style(|s| {
             s.font_size(theme::TEXT_BADGE)
-                .color(theme::fg_subtle())
-                .selectable(false)
+                .color(theme::fg_muted())
                 .text_ellipsis()
                 .min_width(0.0)
         }),
+        Empty::new().style(|s| s.flex_grow(1.0_f32)),
+        Label::new(age).style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .color(theme::fg_subtle())
+                .flex_shrink(0.0_f32)
+        }),
     ))
-    .style(|s| s.width_full().items_center().gap(6.0))
+    .style(|s| s.width_full().items_center().gap(7.0).selectable(false))
     .into_any()];
-    match &account.usage {
+    match usage {
         Some(usage) => {
             for window in &usage.windows {
-                rows.push(window_row(window.clone(), now).into_any());
+                rows.push(window_row(backend, window, now).into_any());
             }
-            for (text, color) in notes(usage) {
-                rows.push(line(text, color).into_any());
-            }
-            let mut age = format!(
-                "Updated {}",
-                crate::timefmt::relative(usage.observed_at, now)
-            );
+            let mut notices = notes(usage);
             if account.error.is_some() {
-                age.push_str(" · the last check failed");
+                notices.push(("The last check failed".into(), theme::alert_warning));
             }
-            rows.push(line(age, theme::fg_subtle).into_any());
+            if !notices.is_empty() {
+                let labels = notices.into_iter().map(|(text, color)| line(text, color));
+                rows.push(
+                    Stack::horizontal_from_iter(labels)
+                        .style(|s| {
+                            s.width_full()
+                                .flex_wrap(floem::style::FlexWrap::Wrap)
+                                .gap(14.0)
+                                .row_gap(4.0)
+                        })
+                        .into_any(),
+                );
+            }
         }
         None => {
-            let text = account
-                .error
-                .clone()
-                .unwrap_or_else(|| "Checking…".to_string());
+            let text = account.error.unwrap_or_else(|| "Checking…".to_string());
             rows.push(line(text, theme::fg_subtle).into_any());
         }
     }
     Stack::vertical_from_iter(rows)
-        .style(move |s| {
-            s.flex_col()
-                .width_full()
-                .gap(8.0)
-                .padding_horiz(14.0)
-                .padding_top(10.0)
-                .padding_bottom(12.0)
-                .apply_if(divided, |s| {
-                    s.border_top(1.0).border_color(theme::border_muted())
-                })
-        })
+        .style(|s| s.flex_col().width_full().gap(7.0))
         .debug_name(format!("usage-section:{name}"))
 }
 
@@ -373,66 +380,177 @@ fn notes(usage: &Usage) -> Vec<(String, fn() -> Color)> {
     notes
 }
 
-/// A window: its name and when it resets, how much is used, and a bar.
-fn window_row(window: Window, now: Timestamp) -> impl IntoView {
-    let tone = Tone::of(window.used_percent, false);
-    let resets = match window.resets_at {
-        Some(at) if at > now => format!("resets {}", crate::timefmt::ahead(at, now)),
-        Some(_) => "reset since".to_string(),
-        None => String::new(),
-    };
-    let percent = format!("{:.0}%", window.used_percent);
-    let fill = window.used_percent.clamp(0.0, 100.0);
-    let key = window.key.clone();
-    Stack::vertical((
-        Stack::horizontal((
-            Label::derived(move || window.label.clone()).style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .color(theme::fg())
-                    .selectable(false)
-                    .flex_shrink(0.0_f32)
-            }),
-            Label::derived(move || resets.clone()).style(|s| {
-                s.font_size(theme::TEXT_BADGE)
-                    .color(theme::fg_subtle())
-                    .selectable(false)
-                    .text_ellipsis()
-                    .min_width(0.0)
-                    .flex_grow(1.0_f32)
-            }),
-            Label::derived(move || percent.clone()).style(move |s| {
-                s.font_size(theme::TEXT_META)
-                    .font_weight(theme::weight_emphasis())
-                    .color(tone.color(theme::fg()))
-                    .selectable(false)
-                    .flex_shrink(0.0_f32)
-            }),
-        ))
-        .style(|s| s.width_full().items_center().gap(8.0)),
-        Container::new(Empty::new().style(move |s| {
-            s.height_full()
-                .width_pct(fill)
-                .background(tone.color(theme::fg_subtle()))
-                .border_radius(2.0)
-        }))
-        .style(|s| {
-            s.width_full()
-                .height(4.0)
-                .background(theme::badge_bg())
-                .border_radius(2.0)
-        }),
-    ))
-    .style(|s| s.flex_col().width_full().gap(5.0))
-    .debug_name(format!("usage-window:{key}"))
+/// Two units at most. The clock only ticks once every half minute.
+fn countdown(seconds: i64) -> String {
+    if seconds <= 0 {
+        return "Reset due".into();
+    }
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    match (hours / 24, hours % 24, minutes % 60) {
+        (0, 0, 0) => "<1m".into(),
+        (0, 0, m) => format!("{m}m"),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, 0, _) => format!("{d}d"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
 }
 
-/// The CLI's mark, as tall as its name's capitals, drawn in the name's
-/// colour.
+/// Where the fill would end if usage were spread evenly over the window.
+/// Only the five-hour and weekly limits have a known length here.
+fn time_left(key: &str, seconds: i64) -> Option<f64> {
+    let hours = match key {
+        "session" => 5,
+        "weekly" => 7 * 24,
+        _ if key.starts_with("weekly:") => 7 * 24,
+        _ => return None,
+    };
+    let duration = hours * 3600;
+    (1..duration)
+        .contains(&seconds)
+        .then_some(seconds as f64 / duration as f64)
+}
+
+/// Keep a fraction of a percent distinct from a full or exhausted plan.
+fn percent(value: f64) -> String {
+    if value > 0.0 && value < 1.0 {
+        "<1%".into()
+    } else if value > 99.0 && value < 100.0 {
+        ">99%".into()
+    } else {
+        format!("{value:.0}%")
+    }
+}
+
+fn window_tip(window: &Window, now: Timestamp, marker: Option<f64>) -> String {
+    let mut detail = format!("{} · {} used", window.label, percent(window.used_percent));
+    if let Some(at) = window.resets_at {
+        if at > now {
+            detail.push_str(&format!(" · Resets {}", crate::timefmt::ahead(at, now)));
+        } else {
+            detail.push_str(" · Reset since last update");
+        }
+    }
+    if let Some(time) = marker {
+        detail.push_str(&format!(
+            "\nThe line marks the time remaining ({}).",
+            percent(time * 100.0)
+        ));
+    }
+    detail
+}
+
+fn window_row(backend: perch_agent::Backend, window: &Window, now: Timestamp) -> impl IntoView {
+    let tone = Tone::of(window.used_percent, false);
+    let left = (100.0 - window.used_percent).clamp(0.0, 100.0);
+    let seconds = window.resets_at.map(|at| at.as_second() - now.as_second());
+    let marker = seconds.and_then(|s| time_left(&window.key, s));
+    let label = Label::new(&window.label).style(|s| {
+        s.font_size(theme::TEXT_BADGE)
+            .font_weight(theme::weight_emphasis())
+            .color(theme::fg())
+            .text_ellipsis()
+            .min_width(0.0)
+            .flex_grow(1.0_f32)
+    });
+    let reset = match seconds {
+        Some(seconds) => Stack::horizontal((
+            sidebar_glyph(SidebarIcon::Refresh, theme::fg_muted).style(|s| s.size(12.0, 12.0)),
+            Label::new(countdown(seconds))
+                .style(|s| s.font_size(theme::TEXT_BADGE).color(theme::fg_muted())),
+        ))
+        .style(|s| s.items_center().gap(4.0).flex_shrink(0.0_f32))
+        .debug_name("usage-reset")
+        .into_any(),
+        None => Empty::new().into_any(),
+    };
+    let amount = Stack::horizontal((
+        Label::new(percent(left)).style(move |s| {
+            s.font_size(20.0)
+                .font_weight(theme::weight_strong())
+                .color(tone.color(theme::fg()))
+        }),
+        Label::new("left").style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .color(theme::fg_muted())
+                .padding_bottom(2.0)
+        }),
+    ))
+    .style(|s| s.width(88.0).items_end().gap(4.0));
+    let bar = meter(
+        move || tone.color(theme::usage_color(backend)),
+        left / 100.0,
+        marker,
+    );
+    let row = Stack::vertical((
+        Stack::horizontal((label, reset)).style(|s| s.width_full().items_center().gap(8.0)),
+        Stack::horizontal((amount, bar)).style(|s| s.width_full().items_center().gap(10.0)),
+    ))
+    .style(|s| {
+        s.flex_col()
+            .width_full()
+            .padding_horiz(10.0)
+            .padding_vert(6.0)
+            .border(1.0)
+            .border_radius(8.0)
+            .border_color(theme::menu_separator())
+            .selectable(false)
+    });
+    tip(row, window_tip(window, now, marker))
+        .style(|s| s.width_full())
+        .debug_name(format!("usage-window:{}", window.key))
+}
+
+/// The line projects just past the track so it is visible even at the
+/// boundary between the solid quota left and the hatched quota spent.
+fn meter(ink: impl theme::Ink, left: f64, marker: Option<f64>) -> impl IntoView {
+    canvas(move |cx, size| {
+        let (w, h) = (size.width, size.height);
+        let end = w * left;
+        let color = ink();
+        if end > 0.0 {
+            cx.fill(
+                &Rect::new(0.0, 2.0, end, h - 2.0).to_rounded_rect(3.0),
+                color.with_alpha(0.42),
+                0.0,
+            );
+        }
+        if end < w {
+            let used = Rect::new(end, 2.0, w, h - 2.0).to_rounded_rect((0.0, 3.0, 3.0, 0.0));
+            cx.clip(&used);
+            let stroke = Stroke::new(1.0);
+            let mut x = w;
+            while x > end - h {
+                cx.stroke(
+                    &Line::new((x, h), (x + h, 0.0)),
+                    color.with_alpha(0.29),
+                    &stroke,
+                );
+                x -= 5.0;
+            }
+            cx.clear_clip();
+        }
+        if let Some(time) = marker {
+            let x = (w * time).round();
+            cx.fill(&Rect::new(x - 2.5, 0.0, x + 2.5, h), theme::menu_bg(), 0.0);
+            cx.fill(
+                &Rect::new(x - 1.0, 0.0, x + 1.0, h).to_rounded_rect(1.0),
+                theme::fg(),
+                0.0,
+            );
+        }
+    })
+    .style(|s| s.flex_grow(1.0_f32).height(14.0))
+    .debug_name("usage-meter")
+}
+
+/// The CLI's mark in the same colour as its bars.
 fn logo(backend: perch_agent::Backend) -> floem::AnyView {
     if !icons::has_agent_logo(backend) {
         return Empty::new().into_any();
     }
-    crate::ui::widgets::agent_logo_glyph(backend, theme::fg)
+    crate::ui::widgets::agent_logo_glyph(backend, move || theme::usage_color(backend))
         .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32))
         .debug_name(format!("usage-logo:{}", backend.name()))
         .into_any()
@@ -443,7 +561,8 @@ fn line(text: String, color: impl theme::Ink) -> impl IntoView {
         s.font_size(theme::TEXT_BADGE)
             .color(color())
             .selectable(false)
-            .width_full()
+            .max_width_full()
+            .text_wrap()
     })
 }
 
@@ -475,8 +594,7 @@ mod tests {
         }
     }
 
-    /// Both CLIs installed: Claude most of the way through its week,
-    /// Codex out.
+    /// Three CLIs installed, with Codex out of quota.
     fn window_with_usage() -> (HeadlessHarness, AppState, ReviewState) {
         let (mut harness, app, review) = pull_request_harness();
         app.agent.update(|agent| {
@@ -538,6 +656,84 @@ mod tests {
     }
 
     #[test]
+    fn resets_count_down_and_only_known_windows_have_a_time_marker() {
+        assert_eq!(countdown(0), "Reset due");
+        assert_eq!(countdown(37), "<1m");
+        assert_eq!(countdown(60), "1m");
+        assert_eq!(countdown(3 * 3600 + 16 * 60), "3h 16m");
+        assert_eq!(countdown(5 * 86400 + 2 * 3600), "5d 2h");
+        assert_eq!(time_left("session", 9000), Some(0.5));
+        assert_eq!(time_left("weekly", 84 * 3600), Some(0.5));
+        assert_eq!(time_left("weekly:Fable", 84 * 3600), Some(0.5));
+        assert_eq!(time_left("window", 9000), None);
+        assert_eq!(time_left("weekly", 0), None);
+        assert_eq!(time_left("session", 6 * 3600), None);
+    }
+
+    #[test]
+    fn the_tooltip_keeps_the_used_share_and_local_reset_time() {
+        let now = at("2026-09-27T17:00:00Z");
+        let reset = now + jiff::SignedDuration::from_mins(150);
+        let mut session = window("session", "5-hour", 99.8);
+        session.resets_at = Some(reset);
+        let text = window_tip(&session, now, Some(0.5));
+        assert!(text.contains(">99% used"));
+        assert!(text.contains(&crate::timefmt::ahead(reset, now)));
+        assert!(text.contains("50%"));
+    }
+
+    #[test]
+    fn windows_show_quota_left_and_only_their_own_reset() {
+        let (mut harness, app, _) = window_with_usage();
+        app.usage.update(|board| {
+            let windows = &mut board.claude.usage.as_mut().unwrap().windows;
+            windows[0].used_percent = 99.8;
+            windows[0].resets_at = None;
+            windows[1].used_percent = 101.0;
+            windows[1].resets_at = Some(Timestamp::now() - jiff::SignedDuration::from_hours(1));
+        });
+        open(&mut harness);
+        let session = named(harness.root_id(), "usage-window:session").unwrap();
+        assert!(named(session, "\"<1%\"").is_some());
+        assert!(named(session, "usage-reset").is_none());
+        let weekly = named(harness.root_id(), "usage-window:weekly").unwrap();
+        assert!(named(weekly, "\"0%\"").is_some());
+        assert!(named(weekly, "Reset due").is_some());
+        let model = named(harness.root_id(), "usage-window:weekly:Fable").unwrap();
+        assert!(named(model, "\"84%\"").is_some());
+        assert!(named(model, "\"left\"").is_some());
+        assert!(named(model, "usage-reset").is_some());
+        let bar = named(model, "usage-meter")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let label = rect(&harness, "\"Weekly · Fable\"");
+        let reset = named(model, "usage-reset")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert!((reset.center().y - label.center().y).abs() < 1.0);
+        assert!(reset.x0 > label.x1 && reset.y1 <= bar.y0);
+        assert!((bar.x1 - reset.x1).abs() < 1.0);
+        assert!(bar.height() <= 14.0);
+        assert!(bar.width() > theme::FOOTER_POPOVER_WIDTH / 2.0);
+    }
+
+    #[test]
+    fn a_short_window_scrolls_to_the_last_provider_without_moving_the_panel() {
+        let (mut harness, _, _) = window_with_usage();
+        harness.set_size(1000.0, 420.0);
+        settle(&mut harness);
+        open(&mut harness);
+        let panel = rect(&harness, "usage-popover");
+        assert!(panel.y0 >= theme::TITLEBAR_HEIGHT && panel.y1 < 420.0 - theme::BOTTOM_BAR_HEIGHT);
+        assert!(rect(&harness, "usage-section:Gemini").y1 > panel.y1);
+        let at = panel.center();
+        harness.scroll_down(at.x, at.y, 1000.0);
+        settle(&mut harness);
+        assert_eq!(rect(&harness, "usage-popover"), panel);
+        assert!(rect(&harness, "usage-section:Gemini").y1 <= panel.y1);
+    }
+
+    #[test]
     fn the_gauge_is_as_hot_as_the_worst_limit() {
         let (_harness, app, _review) = window_with_usage();
         assert_eq!(board_tone(app), Tone::Hot);
@@ -552,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn the_popover_lists_each_clis_windows_under_the_gauge() {
+    fn the_popover_lists_each_clis_windows_above_the_gauge() {
         let (mut harness, _app, review) = window_with_usage();
         let gauge = rect(&harness, "usage-button");
         let footer = rect(&harness, "drawer footer");
@@ -564,7 +760,11 @@ mod tests {
         open(&mut harness);
         assert!(review.usage_open.get());
         let popover = rect(&harness, "usage-popover");
-        assert!(popover.y1 <= gauge.y0, "{popover:?} {gauge:?}");
+        assert!(
+            (footer.y0 - popover.y1 - 6.0).abs() < 1.0,
+            "{popover:?} {footer:?}"
+        );
+        assert!(popover.height() <= theme::USAGE_POPOVER_MAX_HEIGHT + 1.0);
         assert!(
             (popover.x0 - gauge.x0).abs() < 1.0,
             "left edges aligned: {popover:?} {gauge:?}"
@@ -587,10 +787,11 @@ mod tests {
         ] {
             assert!(named(harness.root_id(), name).is_some(), "no {name}");
         }
-        // The mark, then the name, and the plan against the right edge.
+        // The plan beside the name, the last check against the right edge.
         let logo = rect(&harness, "usage-logo:claude-code");
         let name = rect(&harness, "\"Claude\"");
         let plan = rect(&harness, "\"Max 20x\"");
+        let age = rect(&harness, "\"Updated just now\"");
         assert!(
             (logo.width() - 14.0).abs() < 0.5 && (logo.height() - 14.0).abs() < 0.5,
             "{logo:?}"
@@ -604,8 +805,8 @@ mod tests {
             "{logo:?} {name:?}"
         );
         assert!(
-            (plan.x1 - (claude.x1 - 14.0)).abs() < 1.0,
-            "{plan:?} {claude:?}"
+            plan.x1 < age.x0 && (age.x1 - claude.x1).abs() < 1.0,
+            "{plan:?} {age:?} {claude:?}"
         );
         // Names and plans as they are spelled, not shouted.
         for text in [
@@ -615,7 +816,7 @@ mod tests {
             "\"Google AI Ultra\"",
             "\"Limit reached\"",
             "\"1 free reset available\"",
-            "the last check failed",
+            "The last check failed",
         ] {
             assert!(
                 named(harness.root_id(), text).is_some(),
@@ -647,14 +848,14 @@ mod tests {
         let (mut harness, _app, review) = window_with_usage();
         open(&mut harness);
         // Inside it stays.
-        let popover = rect(&harness, "usage-popover").center();
-        harness.click(popover.x, popover.y);
+        let popover = rect(&harness, "usage-popover");
+        harness.click(popover.center().x, popover.center().y);
         settle(&mut harness);
         assert!(review.usage_open.get(), "a press in it shut it");
 
         // Anywhere else, the page under the bar, it goes.
-        let page = rect(&harness, "main-pane");
-        harness.click(page.x0 + 100.0, page.y0 + 400.0);
+        let outside = popover.x1 + 20.0;
+        harness.click(outside, popover.center().y);
         settle(&mut harness);
         assert!(!review.usage_open.get(), "a press outside left it up");
 
@@ -662,7 +863,7 @@ mod tests {
         harness.click(agents.x, agents.y);
         settle(&mut harness);
         assert!(review.agents_dropdown_open.get());
-        harness.click(page.x0 + 100.0, page.y0 + 400.0);
+        harness.click(outside, popover.center().y);
         settle(&mut harness);
         assert!(
             !review.agents_dropdown_open.get(),
