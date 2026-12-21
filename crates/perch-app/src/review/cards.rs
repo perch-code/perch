@@ -2004,14 +2004,23 @@ pub const DESCRIPTION_CLAMP: f64 = 320.0;
 /// a match in the cut-off part could not be scrolled to. A summary's
 /// attribution sits opposite Show more, even when the text fits.
 ///
-/// Show less sits at the foot of the whole text, often a screen or more
-/// under its top, and cutting it takes all that from over the reader:
-/// the page, kept at its offset, would show them the timeline far below.
-/// So the cut text comes back into view once it is laid out.
+/// Show less can be several screens below the start of the text. Bring
+/// the top back into view as the text slides shut so the reader stays
+/// with the description throughout.
 pub(crate) fn clamped(
     state: ReviewState,
     text: floem::AnyView,
     whole: RwSignal<bool>,
+    summary_model: impl Fn() -> Option<String> + 'static,
+) -> impl IntoView {
+    clamped_with_slide(state, text, whole, RwSignal::new(None), summary_model)
+}
+
+fn clamped_with_slide(
+    state: ReviewState,
+    text: floem::AnyView,
+    whole: RwSignal<bool>,
+    slide: RwSignal<Option<f64>>,
     summary_model: impl Fn() -> Option<String> + 'static,
 ) -> impl IntoView {
     // The text's own height: it does not shrink to the cut, which only
@@ -2019,8 +2028,17 @@ pub(crate) fn clamped(
     let height = RwSignal::new(0.0_f64);
     let can_toggle =
         Memo::new(move |_| height.get() > DESCRIPTION_CLAMP && !state.conversation_find_open.get());
-    let cut_again = Rc::new(Cell::new(false));
-    let asked = cut_again.clone();
+    let runs = RwSignal::new(0);
+    let shown = Memo::new(move |_| {
+        if can_toggle.get() {
+            slide.get().unwrap_or_else(|| f64::from(whole.get()))
+        } else {
+            1.0
+        }
+    });
+    let scroll_back = Rc::new(Cell::new(None));
+    let returning = scroll_back.clone();
+    let text_id = text.id();
     let text = text
         .on_event_cont(
             floem::context::LayoutChanged::listener(),
@@ -2032,7 +2050,6 @@ pub(crate) fn clamped(
             },
         )
         .style(|s| s.width_full().flex_shrink(0.0_f32));
-    let cut = Memo::new(move |_| can_toggle.get() && !whole.get());
     let more = action_button_with_icon(
         move || {
             if whole.get() {
@@ -2052,10 +2069,14 @@ pub(crate) fn clamped(
         false,
         || true,
         move || {
-            if whole.get_untracked() {
-                asked.set(true);
-            }
-            whole.update(|whole| *whole = !*whole)
+            let open = !whole.get_untracked();
+            returning.set((!open).then(|| {
+                // How much is above the viewport, allowing for a click
+                // that reverses an unfinished slide.
+                let above = text_id.get_visual_rect().y0 - text_id.get_visual_rect_no_clip().y0;
+                above.max(0.0) / shown.get_untracked().max(f64::EPSILON)
+            }));
+            crate::state::slide_to(whole, slide, runs, open);
         },
     )
     .style(move |s| {
@@ -2088,7 +2109,7 @@ pub(crate) fn clamped(
             s.width_full()
                 .items_center()
                 .gap(12.0)
-                .margin_top(if cut.get() { 2.0 } else { 12.0 })
+                .margin_top(2.0 + 10.0 * shown.get())
                 .apply_if(!can_toggle.get() && model.with(Option::is_none), |s| {
                     s.hide()
                 })
@@ -2096,11 +2117,12 @@ pub(crate) fn clamped(
     let clamped = Stack::vertical((
         Stack::vertical((
             text.clip().debug_name("description-text").style(move |s| {
-                s.flex_col()
-                    .width_full()
-                    .apply_if(cut.get(), |s| s.max_height(DESCRIPTION_CLAMP))
+                let fraction = shown.get();
+                s.flex_col().width_full().apply_if(fraction < 1.0, |s| {
+                    s.max_height(DESCRIPTION_CLAMP + (height.get() - DESCRIPTION_CLAMP) * fraction)
+                })
             }),
-            cut_fade(cut),
+            cut_fade(shown),
         ))
         .style(|s| s.flex_col().width_full()),
         footer,
@@ -2109,7 +2131,16 @@ pub(crate) fn clamped(
     let id = clamped.id();
     clamped
         .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-            if cut_again.replace(false) {
+            let Some(above) = scroll_back.get() else {
+                return;
+            };
+            if !can_toggle.get_untracked() {
+                scroll_back.set(None);
+            } else if let Some(fraction) = slide.get_untracked() {
+                let y = above * fraction;
+                id.scroll_to(Some(Rect::new(0.0, y, 0.0, y)));
+            } else {
+                scroll_back.set(None);
                 id.scroll_to(None);
             }
         })
@@ -2179,7 +2210,7 @@ impl floem::View for CutFadeView {
     }
 }
 
-fn cut_fade(cut: Memo<bool>) -> impl IntoView {
+fn cut_fade(shown: Memo<f64>) -> impl IntoView {
     let color = Rc::new(Cell::new(floem::reactive::Effect::untrack(theme::canvas)));
     let view = CutFadeView::new(color.clone());
     let fade_id = view.id;
@@ -2188,13 +2219,15 @@ fn cut_fade(cut: Memo<bool>) -> impl IntoView {
         if color.replace(next) != next {
             fade_id.request_paint();
         }
+        let fraction = shown.get();
         s.absolute()
             .inset_left(0.0)
             .inset_right(0.0)
             .inset_bottom(0.0)
             .height(CUT_FADE as f32)
             .pointer_events_none()
-            .apply_if(!cut.get(), |s| s.hide())
+            .opacity((1.0 - fraction) as f32)
+            .apply_if(fraction >= 1.0, |s| s.hide())
     })
 }
 
@@ -6988,10 +7021,64 @@ mod tests {
     }
 
     #[test]
+    fn description_slides_with_its_footer_and_scrolls_back_as_it_closes() {
+        let root = TestRoot::new();
+        let whole = RwSignal::new(false);
+        let slide = RwSignal::new(None);
+        // The headless harness skips timers. Hold each click halfway
+        // through its slide until we let it finish.
+        floem::reactive::Effect::new(move |was: Option<bool>| {
+            let open = whole.get();
+            if was.is_some() {
+                slide.set(Some(0.5));
+            }
+            open
+        });
+        let text = Empty::new().style(|s| s.height(1120.0)).into_any();
+        let view = Stack::vertical((
+            clamped_with_slide(ReviewState::new(), text, whole, slide, || None),
+            // Leave enough page below for the scroll to stay where it was.
+            Empty::new().style(|s| s.height(1600.0)),
+        ))
+        .style(|s| s.width_full())
+        .scroll()
+        .style(|s| s.size_full());
+        let mut harness = HeadlessHarness::new_with_size(root, view, 500.0, 600.0);
+        harness.rebuild();
+        let more = named(harness.root_id(), "description-more").unwrap();
+        let body = named(harness.root_id(), "description-text").unwrap();
+        let click = |harness: &mut HeadlessHarness| {
+            let at = more.get_visual_rect_no_clip().center();
+            harness.click(at.x, at.y);
+            harness.rebuild();
+            let text = body.get_visual_rect_no_clip();
+            assert_eq!(text.height(), 720.0);
+            assert_eq!(more.get_visual_rect_no_clip().y0 - text.y1, 7.0);
+            assert_eq!(rect(harness, "description-fade").y1, text.y1);
+        };
+        click(&mut harness);
+        assert!(whole.get());
+        slide.set(None);
+        harness.rebuild();
+        assert_eq!(body.get_visual_rect_no_clip().height(), 1120.0);
+
+        more.scroll_to(None);
+        harness.rebuild();
+        let top = body.get_visual_rect_no_clip().y0;
+        assert!(top < -DESCRIPTION_CLAMP);
+        click(&mut harness);
+        assert!(!whole.get());
+        assert!((body.get_visual_rect_no_clip().y0 - top / 2.0).abs() < 1.0);
+        slide.set(None);
+        harness.rebuild();
+        let cut = body.get_visual_rect_no_clip();
+        assert_eq!((cut.y0, cut.height()), (0.0, DESCRIPTION_CLAMP));
+    }
+
+    #[test]
     fn cut_fade_is_a_single_leaf_view() {
         let root = TestRoot::new();
-        let cut = Memo::new(|_| true);
-        let fade = cut_fade(cut).into_view();
+        let fade = cut_fade(Memo::new(|_| 0.0)).into_view();
         let fade_id = fade.id();
         let mut harness = HeadlessHarness::new_with_size(root, fade, 200.0, 80.0);
         harness.rebuild();

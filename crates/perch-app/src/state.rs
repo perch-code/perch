@@ -6058,9 +6058,9 @@ fn by_item(activity: Vec<perch_core::ItemActivity>) -> HashMap<String, perch_cor
 /// test, where no timer runs to end the fade.
 pub(crate) const TOAST_FADE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 180 });
 
-/// How long a drawer takes to slide all the way open or shut. The
-/// headless harness never runs a timer, so under test it moves at once.
-const DRAWER_SLIDE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 200 });
+/// How long a full slide takes. The headless harness never runs a
+/// timer, so under test it moves at once.
+const SLIDE_DURATION: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 200 });
 
 /// Where a slide from `from` to `to` has got to, `t` of the way through
 /// its time: fast at first and settling, as the system's sidebars do.
@@ -6069,9 +6069,9 @@ fn slide_at(from: f64, to: f64, t: f64) -> f64 {
     from + (to - from) * (1.0 - (1.0 - t).powi(3))
 }
 
-/// Open or shut a drawer, sliding it there: `slide` is how much of it is
-/// in the window on the way, and `runs` counts its slides.
-fn slide_to(
+/// Slide a drawer or description open or shut. `slide` is the fraction
+/// open while moving and None at rest. A new run supersedes the last.
+pub(crate) fn slide_to(
     is_open: RwSignal<bool>,
     slide: RwSignal<Option<f64>>,
     runs: RwSignal<u64>,
@@ -6082,7 +6082,7 @@ fn slide_to(
     }
     let run = runs.get_untracked() + 1;
     runs.set(run);
-    if DRAWER_SLIDE.is_zero() {
+    if SLIDE_DURATION.is_zero() {
         slide.set(None);
         is_open.set(open);
         return;
@@ -6096,7 +6096,7 @@ fn slide_to(
     slide.set(Some(from));
     is_open.set(open);
     // A slide cut short has less far to go, and takes less time.
-    let length = DRAWER_SLIDE.mul_f64((to - from).abs());
+    let length = SLIDE_DURATION.mul_f64((to - from).abs());
     slide_on(
         slide,
         runs,
@@ -6108,7 +6108,7 @@ fn slide_to(
     );
 }
 
-/// Move the drawer along on the next frame, and again until it is there.
+/// Move along on the next frame, and again until the slide finishes.
 fn slide_on(
     slide: RwSignal<Option<f64>>,
     runs: RwSignal<u64>,
