@@ -56,11 +56,12 @@ pub use provider::{
 };
 pub use review::{
     assess_review_capability, detect_review_capability, detect_review_capability_with_env,
-    extract_review, preserve_native_response, review_output_schema, review_verification_schema,
-    CliVersion, EvidenceSpan, ReviewCapability, ReviewEffort, ReviewExtraction, ReviewFinding,
-    ReviewLocation, ReviewManifest, ReviewManifestEntry, ReviewSeverity, ReviewSide, ReviewSpec,
-    ReviewVerificationSpec, MIN_CLAUDE_VERSION, REPORT_DELIMITER, REVIEW_ADAPTER_VERSION,
-    REVIEW_OUTPUT_FORMAT_VERSION,
+    extract_review, is_explicit_clean_phrase, preserve_native_response, review_output_schema,
+    review_verification_schema, CliVersion, EvidenceSpan, ReviewCapability, ReviewEffort,
+    ReviewExtraction, ReviewFinding, ReviewLocation, ReviewManifest, ReviewManifestEntry,
+    ReviewSeverity, ReviewSide, ReviewSpec, ReviewVerificationSpec, MIN_CLAUDE_VERSION,
+    REPORT_DELIMITER, REVIEW_ADAPTER_VERSION, REVIEW_OUTPUT_FORMAT_VERSION,
+    UNRECOGNIZED_REVIEW_FORMAT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

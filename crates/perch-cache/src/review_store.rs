@@ -286,16 +286,15 @@ const SNAPSHOT_COLUMNS: &str = "id, item_id, repository, branch_label, requested
     manifest_path, diff_path, created_at, worktree_parent_sha";
 const GROUP_COLUMNS: &str = "id, item_id, snapshot_id, number, status, new_findings,
     still_present, verified_fixed, not_verified, created_at, started_at, ended_at, instructions";
-/// An attempt the extractor at version `?1` may read again: completed and
-/// incomplete, with saved output, an older adapter, no observation, and a
-/// group that was not stopped.
+/// An incomplete attempt with saved output from before adapter version
+/// `?1`. Only an attempt without observations can go through ingestion again.
 const OUTDATED_INCOMPLETE: &str = "ingestion_state='incomplete' AND phase='completed'
     AND output_id IS NOT NULL AND raw_result IS NOT NULL
     AND CAST(adapter_version AS INTEGER) < ?1
-    AND NOT EXISTS(SELECT 1 FROM review_observations o
-                   WHERE o.attempt_id=reviewer_attempts.id)
     AND NOT EXISTS(SELECT 1 FROM review_groups g
                    WHERE g.id=reviewer_attempts.group_id AND g.status IN ('stopping','stopped'))";
+const HAS_OBSERVATIONS: &str =
+    "EXISTS(SELECT 1 FROM review_observations o WHERE o.attempt_id=reviewer_attempts.id)";
 
 const ATTEMPT_COLUMNS: &str = "id, group_id, run_id, backend, executable, executable_version,
     model, effort, adapter_version, output_format_version, attempt_number, retry_of_id, phase,
@@ -1510,16 +1509,68 @@ impl Cache {
         rows.into_iter().map(attempt_from_row).collect()
     }
 
-    /// Completed attempts whose saved output an older extractor could not
-    /// read and which recorded nothing, so a newer extractor may read it
-    /// again. An attempt with any observation stays as it was ingested.
+    /// A newly recognized clean verdict can complete an attempt that already
+    /// recorded all its prior-finding checks. Update only the verdict, since
+    /// replaying the checks could overwrite a later review's conclusions.
+    pub fn complete_verified_reviews(
+        &self,
+        adapter_version: u32,
+        format_diagnostic: &str,
+        is_clean: impl Fn(&ReviewerAttempt) -> bool,
+    ) -> Result<usize, CacheError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let sql = format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM reviewer_attempts
+             WHERE {OUTDATED_INCOMPLETE} AND {HAS_OBSERVATIONS} AND diagnostics=?2"
+        );
+        let mut completed = Vec::new();
+        {
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![adapter_version, format_diagnostic],
+                read_attempt_row,
+            )?;
+            for row in rows {
+                let attempt = attempt_from_row(row?)?;
+                let input = &attempt.verification_input;
+                if input.truncated || !is_clean(&attempt) {
+                    continue;
+                }
+                let observations = observations_for_attempt_on(&tx, &attempt.id)?;
+                // Each source ID is unique within the attempt. A placeholder
+                // for a missing verification has no supporting evidence.
+                if observations.len() == input.finding_ids.len()
+                    && observations.iter().all(|o| {
+                        o.source_output_id == format!("verification:{}", o.finding_id)
+                            && input.finding_ids.contains(&o.finding_id)
+                            && !o.evidence.spans.is_empty()
+                    })
+                {
+                    completed.push(attempt.id);
+                }
+            }
+        }
+        // As in normal ingestion, verified observations count as findings
+        // even when discovery itself was clean.
+        for id in &completed {
+            tx.execute(
+                "UPDATE reviewer_attempts SET adapter_version=?2, diagnostics=NULL,
+                 ingestion_state='complete', result_kind='findings' WHERE id=?1",
+                params![id, adapter_version.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(completed.len())
+    }
+
+    /// Only attempts that recorded nothing are eligible for re-ingestion.
     pub fn outdated_incomplete_ingestions(
         &self,
         adapter_version: u32,
     ) -> Result<Vec<ReviewerAttempt>, CacheError> {
         let sql = format!(
             "SELECT {ATTEMPT_COLUMNS} FROM reviewer_attempts
-             WHERE {OUTDATED_INCOMPLETE}
+             WHERE {OUTDATED_INCOMPLETE} AND NOT {HAS_OBSERVATIONS}
              ORDER BY COALESCE(output_saved_at, created_at), id"
         );
         let rows = {
@@ -1547,7 +1598,7 @@ impl Cache {
                ingestion_state=CASE WHEN ?5 THEN 'raw_saved' ELSE ingestion_state END,
                result_kind=CASE WHEN ?5 THEN NULL ELSE result_kind END,
                phase=CASE WHEN ?5 THEN 'reconciling' ELSE phase END
-             WHERE id=?2 AND {OUTDATED_INCOMPLETE}"
+             WHERE id=?2 AND {OUTDATED_INCOMPLETE} AND NOT {HAS_OBSERVATIONS}"
         );
         let changed = tx.execute(
             &sql,
@@ -4422,6 +4473,88 @@ mod tests {
             }),
             Err(CacheError::ReviewConflict(_))
         ));
+    }
+
+    #[test]
+    fn a_clean_reread_preserves_prior_checks_and_never_replays_them() {
+        let cache = Cache::open_in_memory().unwrap();
+        reviewed_item(&cache);
+        cache
+            .ingest_review_output(&ingestion(vec![new_report(
+                "f1", "stable", "t1", "o1", "source", "s1", 3,
+            )]))
+            .unwrap();
+        cache
+            .finish_review_group("g1", ReviewGroupStatus::Completed, stamp(4))
+            .unwrap();
+        cache
+            .admit_review_group(&admission(
+                "g2",
+                "s2",
+                "item",
+                vec![
+                    attempt("ok", "claude", 5),
+                    attempt("partial", "other", 5),
+                    attempt("missing", "third", 5),
+                ],
+                5,
+            ))
+            .unwrap();
+        for (id, diagnostic) in [
+            ("ok", "format"),
+            ("partial", "format\nverification failed"),
+            ("missing", "format"),
+        ] {
+            cache
+                .save_reviewer_output(&StoredReviewerOutput {
+                    attempt_id: id.into(),
+                    output_id: id.into(),
+                    raw_result: "bug".into(),
+                    diagnostics: Some(diagnostic.into()),
+                    verification_input: ReviewVerificationInput {
+                        finding_ids: vec!["f1".into()],
+                        truncated: false,
+                    },
+                    saved_at: stamp(6),
+                })
+                .unwrap();
+            let mut check = new_report("f1", "stable", "t1", id, "verification:f1", "s2", 7);
+            check.finding = FindingTarget::Existing {
+                finding_id: "f1".into(),
+            };
+            check.observation.kind = ObservationKind::VerifiedPresent;
+            if id == "missing" {
+                check.observation.kind = ObservationKind::NotVerified;
+                check.observation.evidence = ReviewEvidence::default();
+            }
+            cache
+                .ingest_review_output(&ReviewIngestion {
+                    attempt_id: id.into(),
+                    output_id: id.into(),
+                    result_kind: ReviewResultKind::Incomplete,
+                    observations: vec![check],
+                    anchor_mappings: vec![],
+                    completed_at: stamp(7),
+                })
+                .unwrap();
+        }
+        let before = cache.list_finding_observations("f1").unwrap();
+        assert!(cache.outdated_incomplete_ingestions(8).unwrap().is_empty());
+        assert!(cache.reread_reviewer_output("ok", 8, None, true).is_err());
+        let recover = |clean| {
+            cache
+                .complete_verified_reviews(8, "format", |_| clean)
+                .unwrap()
+        };
+        assert_eq!(recover(false), 0);
+        assert_eq!(recover(true), 1);
+        assert_eq!(recover(true), 0);
+        let saved = cache.load_reviewer_attempt("ok").unwrap().unwrap();
+        assert_eq!(saved.result_kind, Some(ReviewResultKind::Findings));
+        assert_eq!(saved.ingestion_state, ReviewIngestionState::Complete);
+        assert_eq!(saved.diagnostics, None);
+        assert_eq!(saved.ended_at, Some(stamp(7)));
+        assert_eq!(cache.list_finding_observations("f1").unwrap(), before);
     }
 
     #[test]

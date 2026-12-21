@@ -28,8 +28,11 @@ use crate::{
 /// 5 reads Claude's numbered-list findings; 6 also accepts a leading
 /// severity badge (such as `🔴 Important` or `🟡 Nit`) before the location.
 /// 7 reads Claude's ungraded first-pass findings.
-pub const REVIEW_ADAPTER_VERSION: u32 = 7;
+/// 8 recognizes Claude Code's "Code review found no issues." verdict.
+pub const REVIEW_ADAPTER_VERSION: u32 = 8;
 pub const REVIEW_OUTPUT_FORMAT_VERSION: u32 = 1;
+pub const UNRECOGNIZED_REVIEW_FORMAT: &str =
+    "the native review response did not match the supported findings format";
 
 const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_CODEX_VERSION: CliVersion = CliVersion::new(0, 155, 1);
@@ -1981,7 +1984,7 @@ fn extract_text_review(raw: &str, manifest: &ReviewManifest) -> ReviewExtraction
         } else if raw.trim() == "(none)" {
             "the reviewer said only \"(none)\" and filed no findings report"
         } else {
-            "the native review response did not match the supported findings format"
+            UNRECOGNIZED_REVIEW_FORMAT
         };
         return ReviewExtraction::incomplete(raw, diagnostic);
     }
@@ -2761,7 +2764,7 @@ fn attach_document_footnotes(findings: &mut [ReviewFinding], raw: &str) {
 /// the phrase. "(none)" is not one: it is what Claude Code's review skill
 /// says when it has nothing to add beyond the report it filed, and the
 /// report is what says clean.
-fn is_explicit_clean_phrase(paragraph: &str) -> bool {
+pub fn is_explicit_clean_phrase(paragraph: &str) -> bool {
     let phrase = paragraph
         .trim()
         .trim_start_matches('#')
@@ -2774,6 +2777,7 @@ fn is_explicit_clean_phrase(paragraph: &str) -> bool {
         "no findings"
             | "no important findings"
             | "no issues found"
+            | "code review found no issues"
             | "no actionable findings"
             | "no findings to report"
     )
@@ -4010,6 +4014,26 @@ mod tests {
             .diagnostics
             .iter()
             .any(|line| line.contains("rejected")));
+    }
+
+    #[test]
+    fn claude_code_clean_summary_is_an_explicit_verdict() {
+        let result = extract_review(
+            Backend::ClaudeCode,
+            "Code review found no issues.",
+            &manifest(),
+        );
+        assert!(result.explicit_clean, "{:?}", result.diagnostics);
+        assert!(!result.incomplete);
+        assert!(result.findings.is_empty());
+
+        let qualified = extract_review(
+            Backend::ClaudeCode,
+            "Code review found no issues in the first file.",
+            &manifest(),
+        );
+        assert!(!qualified.explicit_clean);
+        assert!(qualified.incomplete);
     }
 
     #[test]

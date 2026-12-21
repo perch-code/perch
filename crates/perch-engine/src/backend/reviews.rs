@@ -3264,12 +3264,29 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
     Ok(())
 }
 
-/// Give output an older extractor could not read to the current one. An
-/// attempt it now reads as findings or clean goes back to awaiting
-/// ingestion, which the caller's pending pass then completes; any other
-/// keeps its result and takes the new diagnostics, so it is read once.
+/// Give output an older extractor could not read to the current one.
+/// Preserve existing verifications in place. Only attempts that recorded
+/// nothing can go back through the caller's pending ingestion pass.
 async fn reread_outdated_outputs(ctx: &Ctx) {
     let version = perch_agent::REVIEW_ADAPTER_VERSION;
+    // Discovery and verification share a diagnostics field. Match the
+    // format error alone so a separate verification error always survives.
+    if let Err(error) = cache(ctx, |cache| {
+        cache.complete_verified_reviews(
+            version,
+            perch_agent::UNRECOGNIZED_REVIEW_FORMAT,
+            |attempt| {
+                attempt.backend == AgentBackend::ClaudeCode.name()
+                    && attempt
+                        .raw_result
+                        .as_deref()
+                        .and_then(|raw| raw.split_once(VERIFICATION_DELIMITER))
+                        .is_some_and(|(native, _)| perch_agent::is_explicit_clean_phrase(native))
+            },
+        )
+    }) {
+        tracing::warn!(%error, "could not recover clean reviews with saved verifications");
+    }
     let outdated =
         cache(ctx, |cache| cache.outdated_incomplete_ingestions(version)).unwrap_or_default();
     for attempt in outdated {
