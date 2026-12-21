@@ -532,7 +532,7 @@ fn stacked_view(
         cursor,
         epoch,
     );
-    wire_jump(state, live_file, doc, scroll_to, cursor, None, epoch);
+    wire_jump(state, live_file, doc, &editor, None, epoch);
     wire_page(state, doc, viewport, scroll_delta, cursor, epoch);
     let editor = navigation::navigable(editor, state, backend.clone(), file.clone(), doc);
 
@@ -1764,8 +1764,7 @@ fn split_view(
         state,
         live_file,
         right_doc,
-        right_scroll_to,
-        right_cursor,
+        &right,
         Some((left_doc, left_cursor, active)),
         epoch,
     );
@@ -2373,11 +2372,13 @@ fn wire_jump(
     state: ReviewState,
     file: LiveFile,
     doc: RwSignal<Arc<Doc>>,
-    scroll_to: RwSignal<Option<Vec2>>,
-    cursor: RwSignal<Cursor>,
+    editor: &TextEditor,
     split_base: Option<SplitBase>,
     epoch: u64,
 ) {
+    let viewport = editor.editor().viewport;
+    let scroll_to = editor.editor().scroll_to;
+    let cursor = editor.editor().cursor;
     Effect::new(move |_| {
         let Some(target_line) = state.jump_to_line.get() else {
             return;
@@ -2389,8 +2390,35 @@ fn wire_jump(
         if state.editor_epoch.get_untracked() != epoch {
             return;
         }
-        state.jump_to_line.set(None);
         let on_base = state.jump_base.get_untracked();
+        // In a split, filler rows can put a finding's comment a screen
+        // away from its first line. Center the start of the card itself.
+        // A newly opened editor has no height until its first layout.
+        let card_row = state.jump_card.with_untracked(|card| {
+            let card = card.as_ref()?;
+            let side = match (on_base, split_base) {
+                (true, Some((left, _, _))) => left,
+                _ => doc,
+            };
+            side.with_untracked(|d| d.first_spacer_row(card))
+        });
+        let line_height = theme::code_line_height() as f64;
+        let card_y = if let Some(row) = card_row {
+            let height = viewport.get().height();
+            if height <= 0.0 {
+                return;
+            }
+            Some((row as f64 * line_height - height / 2.0).max(0.0))
+        } else {
+            None
+        };
+        let scroll = |row: usize| {
+            // Leave four lines of context above an ordinary line jump.
+            let y = card_y.unwrap_or_else(|| row.saturating_sub(4) as f64 * line_height);
+            scroll_to.set(Some(Vec2::new(0.0, y)));
+        };
+        state.jump_to_line.set(None);
+        state.jump_card.set(None);
         state.jump_base.set(false);
         let caret = state
             .jump_caret
@@ -2418,11 +2446,7 @@ fn wire_jump(
                             c.set_offset(offset, CursorAffinity::Backward, false, false)
                         });
                     }
-                    let target = row.saturating_sub(4) as f64;
-                    scroll_to.set(Some(Vec2::new(
-                        0.0,
-                        target * theme::code_line_height() as f64,
-                    )));
+                    scroll(row);
                 }
                 Some((left_doc, left_cursor, active)) => {
                     let mut row = left_doc.with_untracked(|d| d.row_of_display(target_line));
@@ -2444,11 +2468,7 @@ fn wire_jump(
                             c.set_offset(offset, CursorAffinity::Backward, false, false)
                         });
                     }
-                    let target = row.saturating_sub(4) as f64;
-                    scroll_to.set(Some(Vec2::new(
-                        0.0,
-                        target * theme::code_line_height() as f64,
-                    )));
+                    scroll(row);
                 }
             }
             return;
@@ -2483,13 +2503,7 @@ fn wire_jump(
             let offset = doc.with_untracked(|d| d.offset_at(row, column));
             cursor.update(|c| c.set_offset(offset, CursorAffinity::Backward, false, false));
         }
-        // Land the target a few lines below the top rather than flush
-        // against it, so its context is visible.
-        let target = row.saturating_sub(4) as f64;
-        scroll_to.set(Some(Vec2::new(
-            0.0,
-            target * theme::code_line_height() as f64,
-        )));
+        scroll(row);
     });
 }
 
@@ -5741,6 +5755,39 @@ mod window {
             8.0 * line_height,
             "the anchor's last line, above the card, is the first row in view"
         );
+    }
+
+    #[test]
+    fn a_finding_opens_and_centers_its_own_card_when_two_share_a_base_line() {
+        let (mut harness, state) = harness();
+        let threads = ["first", "second"].map(|id| {
+            let mut thread = thread_with(id, 50, 50, &[id]);
+            thread.anchor.as_mut().unwrap().side = perch_core::Side::Left;
+            thread
+        });
+        let anchor = threads[1].anchor.clone().unwrap();
+        let card = super::CardId::Thread("second".into());
+        state.set_comment_threads(Arc::new(threads.into()));
+        for layout in [Layout::Stacked, Layout::Split] {
+            state.layout.set(layout);
+            state.toggle_card(&card);
+            rebuilt(&mut harness);
+            assert!(state.is_collapsed(&card));
+
+            state.go_to_finding("second", &anchor);
+            rebuilt(&mut harness);
+            assert!(!state.is_collapsed(&card));
+            let viewport = match layout {
+                Layout::Stacked => super::STACKED_VIEWPORT.with(|v| v.get()).unwrap(),
+                Layout::Split => super::SPLIT_VIEWPORTS.with(|v| v.get()).unwrap().1,
+            };
+            let top = card_rect(&harness, "second").y0;
+            assert!(
+                (top - viewport.get().center().y).abs() <= crate::theme::code_line_height() as f64,
+                "{layout:?}: second card at {top}, viewport {:?}",
+                viewport.get()
+            );
+        }
     }
 
     #[test]

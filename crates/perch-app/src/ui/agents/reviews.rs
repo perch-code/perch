@@ -3,7 +3,7 @@
 //! behind a count. A line says who reviewed and what they found, or how
 //! the review runs, with Retry or Stop at its end, and opens in place to
 //! its reviewers, each with its raw output a word away, and its findings,
-//! each a way to its line in Code.
+//! each a way to its comment in Code.
 //!
 //! A review's output is its findings, which are threads on the page; the
 //! reviewers' raw responses are the data they were read from, kept a word
@@ -714,8 +714,8 @@ struct FindingRow {
     thread_id: String,
     severity: perch_core::FindingSeverity,
     line: String,
-    /// The file and line it is on, to go to, and how the row names it.
-    at: Option<(String, usize)>,
+    /// The lines its comment is on, and how the row names them.
+    at: Option<perch_core::Anchor>,
     place: Option<String>,
     /// Fixed or Dismissed, once it is either.
     settled: Option<&'static str>,
@@ -756,7 +756,7 @@ fn findings(app: AppState, review: ReviewState, summary: ReviewGroupSummary) -> 
                         thread_id: f.finding.thread_id.clone(),
                         severity: f.severity,
                         line,
-                        at: anchor.map(|a| (a.path.clone(), a.start_line.min(a.line) as usize)),
+                        at: anchor.cloned(),
                         place: anchor.map(|a| {
                             let file = a.path.rsplit('/').next().unwrap_or(&a.path);
                             format!("{file}:{}", a.line)
@@ -837,7 +837,7 @@ fn findings(app: AppState, review: ReviewState, summary: ReviewGroupSummary) -> 
 }
 
 /// A finding: its severity, its first line and where it is. A press goes
-/// to its line in Code and shuts the popover; one with no line, as on a
+/// to its comment in Code and shuts the popover; one with no line, as on a
 /// thread about the whole change, goes to its thread on Conversation. So
 /// does a fixed or dismissed one, whose thread Code leaves out, and which
 /// opens on Conversation, where it is folded.
@@ -867,9 +867,9 @@ fn finding_row(review: ReviewState, row: FindingRow, first: bool) -> impl IntoVi
         if folded_away {
             review_menu::close(review, false);
             super::show_thread(review, &thread_id);
-        } else if let Some((path, line)) = &at {
+        } else if let Some(anchor) = &at {
             review_menu::close(review, false);
-            review.go_to_file(path, Some((line.saturating_sub(1), 0)));
+            review.go_to_finding(&thread_id, anchor);
         } else if shown {
             review_menu::close(review, false);
             super::show_thread(review, &thread_id);
@@ -1388,6 +1388,52 @@ mod tests {
             Some(("src/a.rs".to_string(), 6, 0)),
             "not at the finding's line"
         );
+    }
+
+    /// The finding spans R75–R79, but deletions put R79 more than a
+    /// screen below R75 in the split. The file arrives after the click.
+    #[test]
+    fn a_finding_centers_its_inline_comment_across_a_large_deletion() {
+        let (mut harness, app, state) = crate::review::header::tests::pull_request_harness();
+        state.layout.set(crate::review::model::Layout::Split);
+        let mut comment = thread("t", "**Medium · Skip obsolete versions.**", 79);
+        comment.anchor.as_mut().unwrap().start_line = 75;
+        state.set_comment_threads(Arc::new(vec![comment]));
+        set_reviews(app, vec![review(3, &[])]);
+        app.update_review_finding(
+            "pr".into(),
+            finding("f", "t", "group-3", perch_core::FindingSeverity::Medium),
+        );
+        super::super::open_review(state, "group-3".into());
+        settle(&mut harness);
+        click(&mut harness, "\"Skip obsolete versions.\"");
+        assert_eq!(state.active.get().as_deref(), Some("src/a.rs"));
+
+        let head: String = (1..=160).map(|i| format!("line {i}\n")).collect();
+        let base = head.replace("line 79\n", &format!("{}line 79\n", "removed\n".repeat(60)));
+        let file = crate::backend::build_loaded_file(
+            "src/a.rs".into(),
+            head,
+            base,
+            Some(perch_git::ChangeStatus::Modified),
+            false,
+            perch_git::Scope::Branch,
+            String::new(),
+        );
+        state.toggle_whole();
+        state.finish_load("src/a.rs", Arc::new(file));
+        settle(&mut harness);
+        let pane = rect(&harness, "tinted editor");
+        let card = rect(&harness, "inline-card:t");
+        assert!(
+            (card.y0 - pane.center().y).abs() <= crate::theme::code_line_height() as f64,
+            "the comment should start midway down the code pane: {card:?} in {pane:?}"
+        );
+
+        // A regular jump to the start of the same range still shows R75.
+        state.go_to_file("src/a.rs", Some((74, 0)));
+        settle(&mut harness);
+        assert!(rect(&harness, "inline-card:t").y0 > pane.y1);
     }
 
     /// A dismissed finding's row goes to its thread on Conversation and

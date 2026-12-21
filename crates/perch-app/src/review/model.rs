@@ -1858,6 +1858,10 @@ pub struct ReviewState {
     pub pending_jump: RwSignal<Option<(String, usize, usize)>>,
     /// True when `pending_jump` counts its line in the file's base side.
     pub pending_jump_base: RwSignal<bool>,
+    /// For a finding, center this card once the editor has a viewport.
+    /// The line still places the caret and serves as a fallback if the
+    /// file no longer has the card.
+    pub jump_card: RwSignal<Option<CardId>>,
     /// A file to open with no line to go to, as a link that names only the
     /// file opens it. Taken by the same view as `pending_jump`.
     pub pending_open: RwSignal<Option<String>>,
@@ -2235,6 +2239,7 @@ impl ReviewState {
             recent_files: RwSignal::new(HashMap::new()),
             pending_jump: RwSignal::new(None),
             pending_jump_base: RwSignal::new(false),
+            jump_card: RwSignal::new(None),
             pending_open: RwSignal::new(None),
             opening_for_jump: RwSignal::new(false),
             names: RwSignal::new(HashMap::new()),
@@ -2490,6 +2495,7 @@ impl ReviewState {
             self.pending_calls.set(Vec::new());
             self.pending_jump.set(None);
             self.pending_jump_base.set(false);
+            self.jump_card.set(None);
             self.jump_base.set(false);
             self.changed_files.set(Arc::new(Vec::new()));
             self.tree.set(Arc::new(Vec::new()));
@@ -3764,9 +3770,7 @@ impl ReviewState {
     /// caret lands at `column` on the line.
     pub fn navigate_to(&self, path: &str, line: usize, column: usize) {
         self.remember_here();
-        self.pending_jump_base.set(false);
-        self.pending_jump
-            .set(Some((path.to_string(), line, column)));
+        self.queue_jump(path, line, column, false, None);
     }
 
     /// Jump to a zero-based base line of a file, remembering where the jump
@@ -3774,9 +3778,28 @@ impl ReviewState {
     /// left side in a split.
     pub fn navigate_to_base(&self, path: &str, line: usize, column: usize) {
         self.remember_here();
-        self.pending_jump_base.set(true);
+        self.queue_jump(path, line, column, true, None);
+    }
+
+    fn queue_jump(&self, path: &str, line: usize, column: usize, base: bool, card: Option<CardId>) {
+        self.pending_jump_base.set(base);
+        self.jump_card.set(card);
         self.pending_jump
             .set(Some((path.to_string(), line, column)));
+    }
+
+    /// Open a finding in Code, with its comment in view even when a
+    /// deletion separates the start of the range from the comment.
+    pub fn go_to_finding(&self, thread_id: &str, anchor: &Anchor) {
+        self.remember_here();
+        let card = CardId::Thread(thread_id.to_string());
+        self.expand_card(&card);
+        let line = anchor.start_line.min(anchor.line).saturating_sub(1) as usize;
+        let base = anchor.side == perch_core::Side::Left;
+        self.queue_jump(&anchor.path, line, 0, base, Some(card));
+        if self.tab.get_untracked() != ItemTab::Code {
+            self.tab.set(ItemTab::Code);
+        }
     }
 
     /// Back, `Ctrl--`, or Forward, `Ctrl-Shift--`. A place on the open
@@ -3902,8 +3925,7 @@ impl ReviewState {
                 }
             }
             Spot::Line { path, line } => {
-                self.pending_jump_base.set(false);
-                self.pending_jump.set(Some((path, line, 0)));
+                self.queue_jump(&path, line, 0, false, None);
                 if self.tab.get_untracked() != ItemTab::Code {
                     self.tab.set(ItemTab::Code);
                 }
