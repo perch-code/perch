@@ -1849,6 +1849,10 @@ offers **Copy**.
 You can [change these shortcuts](#keyboard-shortcuts) or assign one to **Go to
 Type Definition**. `Cmd-click` and `Escape` are fixed.
 
+Click **Back** or **Forward** in the title bar to move one step. Hold either
+arrow to see up to ten places in that direction, nearest first. Click a row
+or drag to it and release to jump there.
+
 A single match opens immediately. Pick from the results when several match.
 In **Show Call Hierarchy**, expand a caller or switch to **Callees** to follow
 calls in the other direction. Perch shows likely test callers in grey. It looks

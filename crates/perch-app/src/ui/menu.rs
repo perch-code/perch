@@ -895,7 +895,7 @@ const DROP_GAP: f64 = 4.0;
 /// How long a submenu stays after the pointer leaves its row for another,
 /// so a diagonal on the way to it does not shut it.
 const SUBMENU_GRACE: Duration = Duration::from_millis(300);
-/// A release this soon after the menu opened, or with the pointer still
+/// A release this soon after the press, or with the pointer still
 /// where it pressed, is the end of the press that opened it, not a pick:
 /// a menu can open over the view it hangs from.
 const RELEASE_GRACE: Duration = Duration::from_millis(300);
@@ -1015,7 +1015,7 @@ struct Host {
     levels: RwSignal<Vec<Level>>,
     window: RwSignal<Size>,
     min_width: f64,
-    opened: Instant,
+    drag_after: Instant,
     pressed_inside: Cell<bool>,
     /// Whether the pointer has moved since the menu opened.
     moved: Cell<bool>,
@@ -1060,21 +1060,41 @@ pub fn window_closed(window: floem::window::WindowId) {
     host.scope.dispose();
 }
 
-/// Open `menu` under `trigger`, at least as wide as it. `keyboard` when a
-/// key opened it: the first row starts picked.
-pub fn open_below(cx: &floem::context::EventCx<'_>, trigger: ViewId, menu: Menu, keyboard: bool) {
-    let rect = trigger.get_visual_rect_no_clip();
-    let restore = crate::ui::focused_descendant(cx, trigger.root());
-    open(Anchor::Below(rect), menu, rect.width(), keyboard, restore);
+enum Trigger {
+    Press,
+    Hold,
+    Keyboard,
+}
+
+/// Open `menu` under a control, at least as wide as it.
+fn open_below(cx: &floem::context::EventCx<'_>, id: ViewId, menu: Menu, trigger: Trigger) {
+    let restore = crate::ui::focused_descendant(cx, id.root());
+    open(
+        Anchor::Below(id.get_visual_rect_no_clip()),
+        menu,
+        trigger,
+        restore,
+    );
+}
+
+/// A held press has already waited out the grace period. Moving onto a
+/// row and releasing picks it immediately. Releasing in place picks nothing.
+pub(super) fn open_held(id: ViewId, menu: Menu) {
+    open(
+        Anchor::Below(id.get_visual_rect_no_clip()),
+        menu,
+        Trigger::Hold,
+        None,
+    );
 }
 
 /// Open `menu` with its corner at `at`, in window coordinates.
 pub fn open_at(cx: &floem::context::EventCx<'_>, near: ViewId, at: Point, menu: Menu) {
     let restore = crate::ui::focused_descendant(cx, near.root());
-    open(Anchor::At(at), menu, 0.0, false, restore);
+    open(Anchor::At(at), menu, Trigger::Press, restore);
 }
 
-fn open(anchor: Anchor, menu: Menu, min_width: f64, keyboard: bool, restore: Option<ViewId>) {
+fn open(anchor: Anchor, menu: Menu, trigger: Trigger, restore: Option<ViewId>) {
     close();
     let menu = menu.tidy();
     if menu.is_empty() {
@@ -1087,8 +1107,14 @@ fn open(anchor: Anchor, menu: Menu, min_width: f64, keyboard: bool, restore: Opt
             scope,
             levels: RwSignal::new(Vec::new()),
             window: RwSignal::new(Size::ZERO),
-            min_width: min_width.max(MIN_WIDTH),
-            opened: Instant::now(),
+            min_width: match anchor {
+                Anchor::Below(r) => r.width().max(MIN_WIDTH),
+                _ => MIN_WIDTH,
+            },
+            drag_after: match trigger {
+                Trigger::Hold => Instant::now(),
+                _ => Instant::now() + RELEASE_GRACE,
+            },
             pressed_inside: Cell::new(false),
             moved: Cell::new(false),
             restore,
@@ -1100,7 +1126,7 @@ fn open(anchor: Anchor, menu: Menu, min_width: f64, keyboard: bool, restore: Opt
         })
     });
     let first = host.level(0, Rc::new(menu), anchor);
-    if keyboard {
+    if matches!(trigger, Trigger::Keyboard) {
         first.highlight.set(first.step(None, 1));
     }
     host.levels.set(vec![first]);
@@ -2034,7 +2060,7 @@ fn row(
         }
     })
     .on_event_stop(el::PointerUp, move |cx, up: &PointerButtonEvent| {
-        let dragged = up_host.moved.get() && up_host.opened.elapsed() >= RELEASE_GRACE;
+        let dragged = up_host.moved.get() && Instant::now() >= up_host.drag_after;
         let released = up_host.pressed_inside.get() || dragged;
         if !(live() && released) {
             return;
@@ -2095,14 +2121,14 @@ pub trait MenuExt: View + Sized + 'static {
             if press.button != Some(PointerButton::Primary) {
                 return EventPropagation::Continue;
             }
-            open_below(cx, id, menu(), false);
+            open_below(cx, id, menu(), Trigger::Press);
             EventPropagation::Stop
         })
         .on_event(el::KeyDown, move |cx, key: &KeyboardEvent| {
             let opens = matches!(key.code, Code::Enter | Code::Space | Code::ArrowDown)
                 && key.modifiers.is_empty();
             if opens && cx.window_state.is_focused(id) {
-                open_below(cx, id, key_menu(), true);
+                open_below(cx, id, key_menu(), Trigger::Keyboard);
                 EventPropagation::Stop
             } else {
                 EventPropagation::Continue

@@ -548,8 +548,14 @@ impl History {
         !self.back.is_empty()
     }
 
-    pub fn peek_back(&self) -> Option<&Place> {
-        self.back.last()
+    /// The places in one direction, nearest first, as the arrows list them.
+    pub fn places<'a>(
+        &'a self,
+        back: bool,
+        current: Option<&'a Place>,
+    ) -> impl Iterator<Item = &'a Place> {
+        let places = if back { &self.back } else { &self.forward };
+        places.iter().rev().skip_while(move |p| Some(*p) == current)
     }
 
     /// Back from `current` with nothing before it, as from new work over
@@ -567,10 +573,6 @@ impl History {
 
     pub fn can_go_forward(&self) -> bool {
         !self.forward.is_empty()
-    }
-
-    pub fn peek_forward(&self) -> Option<&Place> {
-        self.forward.last()
     }
 
     fn step(from: &mut Vec<Place>, to: &mut Vec<Place>, current: Option<Place>) -> Option<Place> {
@@ -3822,6 +3824,12 @@ impl ReviewState {
     /// to. Back from new work over the empty pane with nothing before it
     /// shuts it.
     pub fn travel(&self, back: bool) -> Option<Place> {
+        self.travel_past(back, 0)
+    }
+
+    /// Jump over `skip` places to a history menu choice. Keep the places
+    /// passed on the opposite stack without opening the items along the way.
+    pub fn travel_past(&self, back: bool, skip: usize) -> Option<Place> {
         let current = self.current_place();
         let from_new_work = current.as_ref().is_some_and(|p| p.spot == Spot::NewWork);
         let before = self.history.get_untracked();
@@ -3830,13 +3838,11 @@ impl ReviewState {
             .try_update(|h| {
                 // Moving to new work over an item still on its way keeps
                 // that item in history, so stepping back returns to it.
-                let current = current.clone().or_else(|| {
-                    let to_new_work = if back {
-                        h.peek_back()
-                    } else {
-                        h.peek_forward()
-                    }
-                    .is_some_and(|p| p.spot == Spot::NewWork);
+                let mut at = current.clone().or_else(|| {
+                    let to_new_work = h
+                        .places(back, None)
+                        .nth(skip)
+                        .is_some_and(|p| p.spot == Spot::NewWork);
                     to_new_work
                         .then(|| self.open_item.get_untracked())
                         .flatten()
@@ -3845,11 +3851,10 @@ impl ReviewState {
                             spot: Spot::Opening,
                         })
                 });
-                if back {
-                    h.back(current)
-                } else {
-                    h.forward(current)
+                for _ in 0..=skip {
+                    at = Some(if back { h.back(at) } else { h.forward(at) }?);
                 }
+                at
             })
             .flatten();
         let Some(place) = place else {
