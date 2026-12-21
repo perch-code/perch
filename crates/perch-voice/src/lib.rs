@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
     mpsc, Arc,
 };
+use std::time::Instant;
 use worker::Worker;
 
 #[derive(Clone, Default)]
@@ -27,7 +28,7 @@ pub enum Activity {
 impl Recording {
     /// Run capture alongside the worker. The first audio can arrive while
     /// the model is loading. The five-minute recording limit bounds the
-    /// backlog to 1500 chunks, even on a very slow CPU.
+    /// backlog to 3000 chunks, even on a very slow CPU.
     pub fn transcribe(
         &self,
         worker: &mut Worker,
@@ -36,7 +37,7 @@ impl Recording {
         filter: bool,
         report: impl Fn(Activity) + Sync,
     ) -> Result<String> {
-        let vad = (filter && models.vad_installed()).then(|| models.vad_path());
+        let vad = models.silence_detector(filter);
         let (samples, chunks) = mpsc::channel();
         let result = std::thread::scope(|scope| {
             let report = &report;
@@ -53,34 +54,49 @@ impl Recording {
                             .map_err(|_| anyhow::anyhow!("Recording stopped"))
                     },
                 );
+                let ended = Instant::now();
                 if result.is_ok() && !self.cancel.load(Relaxed) {
                     report(Activity::Transcribing);
                 }
-                result
+                result.map(|()| ended)
             });
-            // Wait for actual audio before starting a potentially expensive
-            // load. A permission prompt or missing device needs no worker.
-            let decode = || -> Result<bool> {
-                let mut started = false;
+            // A shortcut can skip the microphone button's preload. Start
+            // loading alongside device setup, but only begin on real audio.
+            let asr = models.asr_path();
+            if !self.cancel.load(Relaxed) && !self.stop.load(Relaxed) {
+                // A failed speculative spawn is retried by begin().
+                let _ = worker.preload(&asr, vad.as_deref());
+            }
+            let decode = || -> Result<usize> {
+                let mut samples = 0;
                 for chunk in chunks {
                     if self.cancel.load(Relaxed) {
                         break;
                     }
-                    if !started {
-                        worker.begin(&models.asr_path(), vad.as_deref(), filter, &self.cancel)?;
-                        started = true;
+                    if samples == 0 {
+                        worker.begin(&asr, vad.as_deref(), filter, &self.cancel)?;
                     }
                     worker.feed(&chunk)?;
+                    samples += chunk.len();
                 }
-                Ok(started)
+                Ok(samples)
             };
             let result = decode();
             self.stop.store(true, Relaxed);
             let recorded = capture.join().ok().context("Microphone capture failed")?;
-            let started = result?;
-            recorded?;
-            if started && !self.cancel.load(Relaxed) {
-                worker.finish()
+            let samples = result?;
+            let ended = recorded?;
+            if samples > 0 && !self.cancel.load(Relaxed) {
+                let finishing = Instant::now();
+                let text = worker.finish()?;
+                tracing::info!(
+                    backend = worker.backend(),
+                    audio_ms = samples / 16,
+                    drain_ms = finishing.duration_since(ended).as_millis(),
+                    finish_ms = finishing.elapsed().as_millis(),
+                    "Voice transcription finished"
+                );
+                Ok(text)
             } else {
                 Ok(String::new())
             }

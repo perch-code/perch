@@ -32,15 +32,17 @@ while True:
         mode = cmd['Load']['model_path']
         cpu = cmd['Load']['force_cpu']
         if cpu: assert os.environ.get('TRANSCRIBE_BACKENDS') == 'cpu'
+        if mode == 'slow_load': time.sleep(5)
         if not cpu and mode == 'load':
             reply({'Error': {'message': 'Metal unavailable'}})
             break
-        reply({'Loaded': {'backend': 'cpu' if cpu else 'metal', 'supports_streaming': True}})
+        reply({'Loaded': {'backend': 'cpu' if cpu else 'metal', 'supports_streaming': True, 'low_latency': not cpu}})
     elif 'Begin' in cmd:
         vad = cmd['Begin']['filter_silence']
         samples = 0
         reply('Ack')
     elif 'FeedPcm' in cmd:
+        assert 0 < len(cmd['FeedPcm']) <= 1600
         samples += len(cmd['FeedPcm'])
         reply('RetryWithoutVad' if vad and mode == 'vad' else 'Ack')
     elif cmd == 'Finish':
@@ -50,16 +52,52 @@ while True:
             sys.exit(1)
         reply({'Finished': {'text': str(samples)}})
 "#;
-    static CPU_ONLY: AtomicBool = AtomicBool::new(false);
     Worker {
         command: || {
             let mut command = Command::new("python3");
             command.args(["-I", "-c", SCRIPT]);
             Ok(command)
         },
-        metal: &CPU_ONLY,
+        metal: false,
         ..Worker::default()
     }
+}
+
+#[test]
+fn preloading_is_reused_and_never_begins_a_recording() {
+    let mut worker = stub();
+    let model = Path::new("ok");
+    let vad = Some(Path::new("vad"));
+    worker.preload(model, vad).unwrap();
+    let pid = worker.process.as_ref().unwrap().child.id();
+    worker.preload(model, vad).unwrap();
+    assert!(worker.recording.is_none());
+    assert!(worker.finish().is_err());
+    start(&mut worker, "ok");
+    assert_eq!(worker.process.as_ref().unwrap().child.id(), pid);
+    assert_eq!(worker.backend(), Some("cpu"));
+    worker.feed(&[0.1; 3201]).unwrap();
+    assert_eq!(worker.finish().unwrap(), "3201");
+    worker.preload(model, None).unwrap();
+    assert_ne!(worker.process.as_ref().unwrap().child.id(), pid);
+}
+
+#[test]
+fn preload_does_not_block_capture_or_cancellation() {
+    let mut worker = stub();
+    let model = Path::new("slow_load");
+    let now = Instant::now();
+    worker.preload(model, None).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(75));
+        stop.store(true, Ordering::Release);
+    });
+    let error = worker.begin(model, None, false, &cancel).unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    assert!(now.elapsed() < Duration::from_secs(3));
+    assert!(worker.process.is_none());
 }
 
 fn start(worker: &mut Worker, mode: &str) -> Arc<AtomicBool> {
@@ -128,19 +166,21 @@ fn cancel_interrupts_a_hung_call() {
 
 #[test]
 fn metal_failures_fall_back_once_and_replay_recording() {
-    static GPU: AtomicBool = AtomicBool::new(true);
     for mode in ["load", "finish"] {
-        GPU.store(true, Ordering::Relaxed);
         let mut worker = Worker {
-            metal: &GPU,
+            metal: true,
             ..stub()
         };
+        worker
+            .preload(Path::new(mode), Some(Path::new("vad")))
+            .unwrap();
         start(&mut worker, mode);
-        assert_eq!(GPU.load(Ordering::Relaxed), mode == "finish");
+        assert_eq!(worker.metal, mode == "finish");
         worker.feed(&[0.1; 3200]).unwrap();
         worker.feed(&[0.3; 29]).unwrap();
         assert_eq!(worker.finish().unwrap(), "3229");
-        assert!(!GPU.load(Ordering::Relaxed));
+        assert!(!worker.metal);
+        assert_eq!(worker.backend(), Some("cpu"));
     }
 }
 
@@ -185,7 +225,7 @@ fn real_worker() -> Result<()> {
             filter,
             &cancel,
         )?;
-        for bytes in sample.chunks(3200 * 4) {
+        for bytes in sample.chunks(crate::audio::CHUNK * 4) {
             let pcm: Vec<_> = bytes
                 .chunks_exact(4)
                 .map(|x| f32::from_le_bytes(x.try_into().unwrap()))

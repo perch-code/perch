@@ -89,6 +89,7 @@ struct Session {
     recording: Recording,
     phase: Phase,
     press: Option<Press>,
+    stopped_at: Option<Instant>,
     draft: Option<Rc<Draft>>,
     warning: Option<String>,
 }
@@ -199,6 +200,7 @@ impl Target {
             recording: Recording::default(),
             phase,
             press: None,
+            stopped_at: None,
             draft: None,
             warning: None,
         })
@@ -279,6 +281,7 @@ impl Session {
             // of flashing "No speech heard".
             Phase::Preparing => cancel(self.target.id),
             Phase::Recording => {
+                self.stopped_at = Some(Instant::now());
                 self.recording.stop.store(true, Relaxed);
                 self.phase = Phase::Transcribing;
                 self.press = None;
@@ -348,6 +351,8 @@ fn receive(recording: &Recording, event: Event) {
             return;
         }
         Event::Activity(Activity::Transcribing) => {
+            // Capture can also stop at the five-minute limit.
+            s.stopped_at.get_or_insert_with(Instant::now);
             s.press = None;
             s.phase = Phase::Transcribing;
         }
@@ -376,6 +381,12 @@ fn receive(recording: &Recording, event: Event) {
             } else {
                 show(None);
                 insert(editor, draft, &words);
+                if let Some(stopped_at) = s.stopped_at {
+                    tracing::info!(
+                        stop_to_insert_ms = stopped_at.elapsed().as_millis(),
+                        "Voice transcript inserted"
+                    );
+                }
                 return;
             }
         }

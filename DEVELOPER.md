@@ -76,6 +76,16 @@ PERCH_BIN="$PWD/target/debug/perch" \
   cargo test -p perch-voice real_worker -- --ignored
 ```
 
+To diagnose the wait after Stop, look in the desktop's
+`$PERCH_HOME/logs/perch.<date>.log` (by default under `~/.perch/logs`).
+`Voice model loaded` reports the backend, load time and whether the model
+uses the shorter Metal streaming windows. Hovering over the microphone or
+focusing it can load installed models before recording starts.
+`Voice transcription finished` reports how long the worker spent catching
+up after capture ended (`drain_ms`) and finishing the transcript
+(`finish_ms`). `stop_to_insert_ms` measures the full wait in the editor.
+These timings contain no audio or transcript text.
+
 ## README animation
 
 The [demo generator](scripts/demo/README.md) uses the website's UI captures.

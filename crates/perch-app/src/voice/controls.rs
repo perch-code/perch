@@ -100,6 +100,15 @@ pub(super) fn control(target: Target) -> impl IntoView {
                         return settings(target, busy).into_any();
                     };
                     let disabled = ed.read_only;
+                    let preload = move || {
+                        if !busy && !disabled.get_untracked() && service::installed() {
+                            let filter_silence = CONFIG.with_borrow(|c| c.filter_silence);
+                            service::submit(
+                                &Recording::default(),
+                                Task::Preload { filter_silence },
+                            );
+                        }
+                    };
                     return tip_with(
                         icon_button(
                             || SidebarIcon::Mic,
@@ -107,8 +116,14 @@ pub(super) fn control(target: Target) -> impl IntoView {
                             move || target.begin(None),
                         )
                         .debug_name("voice-mic")
+                        .on_event_cont(el::PointerEnter, move |_, _| preload())
+                        .on_event_cont(el::FocusGained, move |_, _| preload())
                         .style(move |s| {
-                            s.set_disabled(busy || disabled.get())
+                            s.keyboard_navigable()
+                                .focus_visible(|s| {
+                                    s.outline(2.0).outline_color(theme::accent_ring())
+                                })
+                                .set_disabled(busy || disabled.get())
                                 .apply_if(busy || disabled.get(), |s| s.opacity(0.42_f32))
                         }),
                         || keymap::tip("Voice input", Action::Dictation),

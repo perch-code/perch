@@ -16,6 +16,7 @@ use perch_voice::{
 pub enum Task {
     Install,
     Delete,
+    Preload { filter_silence: bool },
     Dictate(VoiceConfig),
 }
 
@@ -147,6 +148,17 @@ fn start() -> mpsc::Sender<(Recording, Task)> {
                 }
             };
             let result = match task {
+                Task::Preload { filter_silence } => {
+                    // A deletion could have run since the hover. Only load
+                    // verified files, and never start capture or change the UI.
+                    if models.installed() {
+                        let vad = models.silence_detector(filter_silence);
+                        if let Err(error) = worker.preload(&models.asr_path(), vad.as_deref()) {
+                            tracing::debug!(%error, "Could not preload voice model");
+                        }
+                    }
+                    continue;
+                }
                 Task::Install => {
                     worker = Worker::default();
                     models

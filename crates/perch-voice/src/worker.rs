@@ -38,6 +38,7 @@ enum Reply {
     Loaded {
         backend: String,
         supports_streaming: bool,
+        low_latency: bool,
     },
     Ack,
     Finished {
@@ -50,7 +51,7 @@ enum Reply {
     },
 }
 
-// A normal audio message is 200 ms at 16 kHz. Bound both ends so a broken
+// A normal audio message is 100 ms at 16 kHz. Bound both ends so a broken
 // worker (including native code writing to stdout) cannot request huge reads.
 const FRAME_LIMIT: usize = 1024 * 1024;
 
@@ -75,13 +76,21 @@ fn read_frame<T: DeserializeOwned>(input: &mut impl Read) -> Result<T> {
 
 struct Process {
     child: Child,
+    // None until the first request consumes the asynchronous Load reply.
+    backend: Option<String>,
     requests: mpsc::Sender<Request>,
     replies: mpsc::Receiver<Result<Reply>>,
     stderr: Option<thread::JoinHandle<Vec<u8>>>,
 }
 
 impl Process {
-    fn spawn(mut command: Command, force_cpu: bool) -> Result<Self> {
+    fn spawn(
+        mut command: Command,
+        model_path: PathBuf,
+        vad_path: Option<PathBuf>,
+        force_cpu: bool,
+    ) -> Result<Self> {
+        let started = Instant::now();
         if force_cpu {
             command.env("TRANSCRIBE_BACKENDS", "cpu");
         }
@@ -111,9 +120,30 @@ impl Process {
         let (requests, reader) = mpsc::channel();
         let (writer, replies) = mpsc::channel();
         thread::spawn(move || {
-            for request in reader {
+            // Start loading on the pipe thread. A click during preload can
+            // open the microphone immediately and queue audio as usual.
+            let cores = thread::available_parallelism().map_or(1, usize::from);
+            let load = Request::Load {
+                model_path,
+                vad_path,
+                force_cpu,
+                n_threads: (cores / 2).max(2).min(cores) as i32,
+            };
+            for request in std::iter::once(load).chain(reader) {
                 let result =
                     write_frame(&mut input, &request).and_then(|_| read_frame(&mut output));
+                if let Ok(Reply::Loaded {
+                    backend,
+                    supports_streaming,
+                    low_latency,
+                }) = &result
+                {
+                    tracing::info!(
+                        %backend, supports_streaming, low_latency,
+                        load_ms = started.elapsed().as_millis(),
+                        "Voice model loaded"
+                    );
+                }
                 if writer.send(result).is_err() {
                     break;
                 }
@@ -121,6 +151,7 @@ impl Process {
         });
         Ok(Self {
             child,
+            backend: None,
             requests,
             replies,
             stderr: Some(stderr),
@@ -128,10 +159,20 @@ impl Process {
     }
 
     fn request(&mut self, request: Request, cancel: &AtomicBool) -> Result<Reply> {
+        if self.backend.is_none() {
+            let Reply::Loaded { backend, .. } = self.receive(cancel)? else {
+                bail!("Voice model did not load");
+            };
+            self.backend = Some(backend);
+        }
         ensure!(!cancel.load(Ordering::Acquire), "Dictation cancelled");
         self.requests
             .send(request)
             .map_err(|_| anyhow::anyhow!("Voice worker stopped"))?;
+        self.receive(cancel)
+    }
+
+    fn receive(&mut self, cancel: &AtomicBool) -> Result<Reply> {
         let start = Instant::now();
         loop {
             ensure!(!cancel.load(Ordering::Acquire), "Dictation cancelled");
@@ -167,9 +208,6 @@ impl Drop for Process {
     }
 }
 
-static USE_METAL: AtomicBool =
-    AtomicBool::new(cfg!(all(target_os = "macos", target_arch = "aarch64")));
-
 /// Reuse the loaded model across dictations. Drop to unload it. All methods
 /// run on the capture pump thread and accept only 16 kHz, mono PCM.
 pub struct Worker {
@@ -177,7 +215,9 @@ pub struct Worker {
     model: PathBuf,
     vad: Option<PathBuf>,
     recording: Option<Recording>,
-    metal: &'static AtomicBool,
+    // A failed Metal call falls back for this worker. A fresh worker
+    // after idle unload can try the GPU again.
+    metal: bool,
     command: fn() -> Result<Command>,
 }
 
@@ -188,7 +228,7 @@ impl Default for Worker {
             model: PathBuf::new(),
             vad: None,
             recording: None,
-            metal: &USE_METAL,
+            metal: cfg!(all(target_os = "macos", target_arch = "aarch64")),
             command: || {
                 let mut command = Command::new(std::env::current_exe()?);
                 command.arg("--speech-worker");
@@ -214,6 +254,40 @@ impl Worker {
         self.recording = None;
     }
 
+    fn select_model(&mut self, asr: &Path, vad: Option<&Path>) {
+        if self.model != asr || self.vad.as_deref() != vad || self.recording.is_some() {
+            self.process = None;
+            self.model = asr.to_owned();
+            self.vad = vad.map(Path::to_owned);
+        }
+    }
+
+    fn start_load(&mut self) -> Result<()> {
+        if self.process.is_none() {
+            self.process = Some(Process::spawn(
+                (self.command)()?,
+                self.model.clone(),
+                self.vad.clone(),
+                !self.metal,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Start the load without starting a recording or waiting for the model.
+    /// A later begin checks the reply with the recording's cancellation flag.
+    pub fn preload(&mut self, asr: &Path, vad: Option<&Path>) -> Result<()> {
+        if self.recording.is_some() {
+            return Ok(());
+        }
+        self.select_model(asr, vad);
+        self.start_load()
+    }
+
+    pub(crate) fn backend(&self) -> Option<&str> {
+        self.process.as_ref()?.backend.as_deref()
+    }
+
     pub fn begin(
         &mut self,
         asr: &Path,
@@ -221,11 +295,7 @@ impl Worker {
         filter: bool,
         cancel: &Arc<AtomicBool>,
     ) -> Result<()> {
-        if self.model != asr || self.vad.as_deref() != vad || self.recording.is_some() {
-            self.process = None;
-        }
-        self.model = asr.to_owned();
-        self.vad = vad.map(Path::to_owned);
+        self.select_model(asr, vad);
         self.recording = Some(Recording {
             cancel: cancel.clone(),
             filter: filter && vad.is_some(),
@@ -243,6 +313,7 @@ impl Worker {
     }
 
     pub fn finish(&mut self) -> Result<String> {
+        ensure!(self.recording.is_some(), "No active dictation");
         let result = self.advance(true);
         self.recording = None;
         result
@@ -250,8 +321,7 @@ impl Worker {
 
     fn advance(&mut self, finish: bool) -> Result<String> {
         loop {
-            let metal = self.metal.load(Ordering::Relaxed);
-            let reply = self.attempt(finish, metal);
+            let reply = self.attempt(finish);
             let recording = self.recording.as_mut().context("No active dictation")?;
             if recording.cancel.load(Ordering::Acquire) {
                 self.abort();
@@ -261,9 +331,9 @@ impl Worker {
                 Ok(Reply::Finished { text }) if finish => return Ok(text),
                 Ok(Reply::Ack) if !finish => return Ok(String::new()),
                 Ok(Reply::RetryWithoutVad) if recording.filter => recording.filter = false,
-                Err(error) if metal => {
+                Err(error) if self.metal => {
                     tracing::warn!(error = %format_args!("{error:#}"), "Retrying dictation on CPU");
-                    self.metal.store(false, Ordering::Relaxed);
+                    self.metal = false;
                 }
                 unexpected => {
                     self.process = None;
@@ -280,27 +350,10 @@ impl Worker {
         }
     }
 
-    fn attempt(&mut self, finish: bool, metal: bool) -> Result<Reply> {
+    fn attempt(&mut self, finish: bool) -> Result<Reply> {
+        self.start_load()?;
         let recording = self.recording.as_mut().context("No active dictation")?;
         let cancel = &recording.cancel;
-        if self.process.is_none() {
-            let mut process = Process::spawn((self.command)()?, !metal)?;
-            let cores = thread::available_parallelism().map_or(1, usize::from);
-            let reply = process.request(
-                Request::Load {
-                    model_path: self.model.clone(),
-                    vad_path: self.vad.clone(),
-                    force_cpu: !metal,
-                    n_threads: (cores / 2).max(2).min(cores) as i32,
-                },
-                cancel,
-            )?;
-            ensure!(
-                matches!(reply, Reply::Loaded { .. }),
-                "Voice model did not load"
-            );
-            self.process = Some(process);
-        }
         let process = self.process.as_mut().unwrap();
         if !recording.begun {
             let reply = process.request(
@@ -315,7 +368,7 @@ impl Worker {
             );
             recording.begun = true;
         }
-        for samples in recording.pcm[recording.sent..].chunks(3200) {
+        for samples in recording.pcm[recording.sent..].chunks(crate::audio::CHUNK) {
             let reply = process.request(Request::FeedPcm(samples.to_vec()), cancel)?;
             if !matches!(reply, Reply::Ack) {
                 return Ok(reply);

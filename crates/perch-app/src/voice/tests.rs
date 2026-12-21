@@ -351,6 +351,35 @@ fn toolbar_owns_recording_and_preview_discards_late_results() {
 }
 
 #[test]
+fn microphone_hover_and_focus_only_preload_installed_models() {
+    for installed in [false, true] {
+        let backend = service::TestBackend::start(installed);
+        let root = TestRoot::new();
+        let editor = widgets::prose_editor("", "", None);
+        let view = editor_box(editor, || (70., 90.), || false);
+        let mut h = HeadlessHarness::new_with_size(root, view, 460., 180.);
+        h.rebuild();
+        h.paint();
+        let mic = named(h.root_id(), "voice-mic").unwrap();
+        let point = mic.get_visual_rect_no_clip().center();
+        let check = || {
+            let tasks = backend.take_submitted();
+            if installed {
+                assert!(matches!(tasks.as_slice(), [(_, Task::Preload { .. })]));
+            } else {
+                assert!(tasks.is_empty());
+            }
+            assert!(active().is_none());
+        };
+        h.pointer_move(point.x, point.y);
+        check();
+        mic.request_focus();
+        h.rebuild();
+        check();
+    }
+}
+
+#[test]
 fn click_to_record_to_insert_runs_end_to_end_when_installed() {
     let backend = service::TestBackend::start(true);
     let root = TestRoot::new();
@@ -384,9 +413,12 @@ fn click_to_record_to_insert_runs_end_to_end_when_installed() {
     click(&mut h, "voice-mic");
     assert_eq!(active().unwrap().phase, Phase::Preparing);
     let submitted = backend.take_submitted();
-    assert_eq!(submitted.len(), 1);
-    let (token, task) = &submitted[0];
-    assert!(matches!(task, Task::Dictate(_)));
+    let Some(((token, Task::Dictate(_)), earlier)) = submitted.split_last() else {
+        panic!("expected a single dictation");
+    };
+    assert!(earlier
+        .iter()
+        .all(|(_, task)| matches!(task, Task::Preload { .. })));
 
     receive(token, Event::Activity(Activity::Recording));
     receive(token, Event::Activity(Activity::Level(0.6)));

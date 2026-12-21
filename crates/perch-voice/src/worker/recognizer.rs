@@ -8,8 +8,9 @@ use std::thread;
 
 use anyhow::{bail, ensure, Result};
 use transcribe_cpp::{
-    Backend, Capabilities, Model, ModelOptions, RunOptions, Session, SessionOptions, VadSession,
-    VadSessionOptions,
+    sys::TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM, Backend, Capabilities, ExtSlot, Model,
+    ModelOptions, ParakeetBufferedStreamOptions, RunOptions, Session, SessionOptions,
+    StreamExtension, StreamOptions, TimestampKind, VadSession, VadSessionOptions,
 };
 
 use super::{read_frame, write_frame, Reply, Request};
@@ -64,6 +65,15 @@ fn serve(requests: &Receiver<Request>, out: &mut impl Write) -> Result<()> {
         },
     )?;
     let capabilities = model.capabilities()?;
+    let backend = model.backend();
+    let streaming = stream_options(
+        &backend,
+        capabilities.supports_streaming
+            && model.accepts_ext(
+                ExtSlot::Stream,
+                TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM,
+            ),
+    );
     let mut session = model.session_with(&SessionOptions {
         n_threads,
         ..Default::default()
@@ -74,8 +84,9 @@ fn serve(requests: &Receiver<Request>, out: &mut impl Write) -> Result<()> {
     write_frame(
         out,
         &Reply::Loaded {
-            backend: model.backend(),
+            backend,
             supports_streaming: capabilities.supports_streaming,
+            low_latency: streaming.family.is_some(),
         },
     )?;
 
@@ -83,12 +94,36 @@ fn serve(requests: &Receiver<Request>, out: &mut impl Write) -> Result<()> {
         let reply = match requests.recv()? {
             Request::Begin { filter_silence } => {
                 let detector = vad.as_mut().filter(|_| filter_silence);
-                record(&mut session, &capabilities, detector, requests, out)?
+                record(
+                    &mut session,
+                    &capabilities,
+                    &streaming,
+                    detector,
+                    requests,
+                    out,
+                )?
             }
             _ => bail!("Expected a new dictation"),
         };
         write_frame(out, &reply)?;
     }
+}
+
+// Shorter windows leave less speech for finalize(), but re-encode the
+// left context more often. Keep the model defaults on CPU, even after a
+// fallback from Metal.
+fn stream_options(backend: &str, buffered: bool) -> StreamOptions {
+    let mut options = StreamOptions::default();
+    if backend == "metal" && buffered {
+        options.family = Some(StreamExtension::ParakeetBuffered(
+            ParakeetBufferedStreamOptions {
+                chunk_ms: Some(560),
+                right_ms: Some(560),
+                ..Default::default()
+            },
+        ));
+    }
+    options
 }
 
 const FRAME: usize = 512;
@@ -112,6 +147,7 @@ fn load_vad(path: &Path) -> Result<VadSession> {
 fn record(
     session: &mut Session,
     caps: &Capabilities,
+    streaming: &StreamOptions,
     mut vad: Option<&mut VadSession>,
     requests: &Receiver<Request>,
     out: &mut impl Write,
@@ -120,9 +156,12 @@ fn record(
     if let Some(detector) = vad.as_deref_mut() {
         detector.stream_reset();
     }
-    let options = RunOptions::default();
+    let options = RunOptions {
+        timestamps: TimestampKind::None,
+        ..Default::default()
+    };
     let mut stream = if caps.supports_streaming {
-        Some(session.stream(&options, &Default::default())?)
+        Some(session.stream(&options, streaming)?)
     } else {
         None
     };
@@ -233,13 +272,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_buffered_parakeet_on_metal_uses_shorter_windows() {
+        assert!(stream_options("cpu", true).family.is_none());
+        assert!(stream_options("metal", false).family.is_none());
+        let Some(StreamExtension::ParakeetBuffered(options)) = stream_options("metal", true).family
+        else {
+            panic!("expected buffered streaming");
+        };
+        assert_eq!(options.left_ms, None);
+        assert_eq!(options.chunk_ms, Some(560));
+        assert_eq!(options.right_ms, Some(560));
+    }
+
+    #[test]
     fn detector_frames_straddle_chunks_and_keep_pre_roll_and_hangover() {
         let mut gate = Gate::default();
         // One frame of speech between stretches of silence. Frame values
         // label the samples so padding can be checked for duplication.
         let pcm: Vec<_> = (0..25).flat_map(|i| [i as f32; FRAME]).collect();
         let mut actual = Vec::new();
-        for chunk in pcm.chunks(3200) {
+        for chunk in pcm.chunks(crate::audio::CHUNK) {
             actual.extend(
                 gate.apply(chunk.to_vec(), false, |frame| {
                     assert_eq!(frame.len(), FRAME);

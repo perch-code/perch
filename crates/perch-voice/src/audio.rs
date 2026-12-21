@@ -13,8 +13,8 @@ use cpal::{
 };
 
 const RATE: u32 = 16_000;
-const LEVEL: usize = RATE as usize / 25;
-const CHUNK: usize = LEVEL * 5;
+pub(crate) const CHUNK: usize = RATE as usize / 10; // 100 ms
+const LEVEL: usize = CHUNK / 2;
 const MAX_SAMPLES: usize = RATE as usize * 300;
 
 fn name(device: &Device) -> Option<String> {

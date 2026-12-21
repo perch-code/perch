@@ -82,6 +82,10 @@ impl Models {
         VAD.installed(&self.dir)
     }
 
+    pub fn silence_detector(&self, filter: bool) -> Option<PathBuf> {
+        (filter && self.vad_installed()).then(|| self.vad_path())
+    }
+
     /// A cancelled or unverified download also takes up space. Let the
     /// user remove it without having to finish installing the model.
     pub fn has_files(&self) -> bool {
