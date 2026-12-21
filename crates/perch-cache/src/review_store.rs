@@ -1666,6 +1666,26 @@ impl Cache {
         load_observation_on(&self.conn, observation_id)
     }
 
+    /// The reviewer report behind a finding's opening message, including
+    /// an alternate the reader chose as the draft.
+    pub fn report_for_message(&self, message_id: &str) -> Result<Option<Observation>, CacheError> {
+        let sql = format!(
+            "SELECT {OBSERVATION_COLUMNS} FROM review_observations WHERE id = (
+                 SELECT coalesce(f.primary_observation_id, o.id)
+                 FROM comment_messages m
+                 JOIN review_findings f ON f.thread_id = m.thread_id
+                 JOIN review_observations o ON o.finding_id = f.id AND o.message_id = m.id
+                 WHERE m.id = ?1
+             )"
+        );
+        self.conn
+            .query_row(&sql, params![message_id], read_observation)
+            .optional()?
+            .map(observation_from_row)
+            .transpose()
+            .map(|obs| obs.filter(Observation::is_report))
+    }
+
     pub fn list_finding_observations(
         &self,
         finding_id: &str,
@@ -5697,6 +5717,10 @@ mod tests {
             .unwrap();
         assert_eq!(selected.primary_observation_id.as_deref(), Some("o-codex"));
         assert_eq!(thread_of(&cache, "t-neon").messages[0].body, codex_body);
+        assert_eq!(
+            cache.report_for_message("message-o-neon").unwrap().as_ref(),
+            Some(&codex_obs)
+        );
 
         // Unlinking Claude leaves Codex selected on f-neon.
         let (unlinked_claude, prev) = cache

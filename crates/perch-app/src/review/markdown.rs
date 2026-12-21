@@ -7057,6 +7057,31 @@ mod tests {
         }
 
         #[test]
+        fn a_finding_thread_link_opens_the_comment_and_keeps_its_citation() {
+            use crate::ui::widgets::opened;
+            let url = "https://github.com/slatedb/slatedb/pull/2330#discussion_r4952868822";
+            let review = "https://github.com/slatedb/slatedb/pull/2330#pullrequestreview-9";
+            let mut text = format!(
+                "See `threads/r4952868822.md` for details.[^1]\n\n[^1]: [Review]({review})"
+            );
+            perch_knowledge::discussion::link_thread_files(
+                &mut text,
+                &std::collections::BTreeMap::from([("threads/r4952868822.md".into(), url.into())]),
+            );
+            let (mut h, _) = linked_harness(&text, &[]);
+            let links = links_on_first_line(&mut h, 0);
+            assert_eq!(links.len(), 2, "the thread link and the citation pill");
+            opened();
+            h.click(links[0].x, links[0].y);
+            assert_eq!(opened(), [url]);
+            h.click(links[1].x, links[1].y);
+            assert_eq!(opened(), [review]);
+            let row = rect(&h, "reference:row:1");
+            h.click(row.center().x, row.center().y);
+            assert_eq!(opened(), [review]);
+        }
+
+        #[test]
         fn a_path_in_code_opens_its_file_at_the_line_on_files() {
             use crate::review::model::ItemTab;
             let (mut h, state) = linked_harness(

@@ -115,19 +115,17 @@ pub fn archive(
     .filter_map(|thread| {
         let root_id = thread.remote.as_ref()?.root_comment_id.clone();
         let anchor = thread.anchor.as_ref()?;
+        let root = thread.messages.first()?;
         Some(ThreadEntry {
             root_id,
+            permalink: root.html_url.as_deref().and_then(comment_permalink),
             path: anchor.path.clone(),
             start_line: anchor.start_line,
             line: anchor.line,
             side: anchor.side.name().to_string(),
             resolved: thread.resolved,
             outdated: thread.outdated,
-            diff_hunk: thread
-                .messages
-                .first()
-                .and_then(|m| m.diff_hunk.clone())
-                .unwrap_or_default(),
+            diff_hunk: root.diff_hunk.clone().unwrap_or_default(),
             messages: thread
                 .messages
                 .iter()
@@ -160,6 +158,14 @@ pub fn archive(
         events,
         checks: checks.map(check_entries).unwrap_or_default(),
     }
+}
+
+/// Only a complete web address supplied by the forge can be shared in a finding.
+fn comment_permalink(raw: &str) -> Option<String> {
+    if !raw.starts_with("https://") && !raw.starts_with("http://") {
+        return None;
+    }
+    perch_forge::web::browser_url(raw).map(Into::into)
 }
 
 pub(crate) fn check_entries(checks: &Checks) -> Vec<CheckEntry> {
@@ -782,6 +788,7 @@ mod tests {
     fn thread(root: u64, path: &str, lines: (u32, u32), resolved: bool, when: &str) -> ThreadEntry {
         ThreadEntry {
             root_id: rid(root),
+            permalink: None,
             path: path.into(),
             start_line: lines.0,
             line: lines.1,
@@ -891,7 +898,7 @@ mod tests {
             side: Side::Right,
             created_at: at(&format!("2026-09-16T11:{:02}:00Z", id % 60)),
             updated_at: None,
-            html_url: String::new(),
+            html_url: format!("https://github.com/o/r/pull/7#discussion_r{id}"),
             reactions: Default::default(),
             viewer_can_delete: false,
             viewer_can_update: false,
@@ -977,6 +984,10 @@ mod tests {
             ("gh:rc:31", 40, 41)
         );
         assert_eq!(thread.side, "right");
+        assert_eq!(
+            thread.permalink.as_deref(),
+            Some("https://github.com/o/r/pull/7#discussion_r31")
+        );
         assert_eq!(thread.diff_hunk, "@@ -1 +1 @@");
         let said: Vec<(&str, &str)> = thread
             .messages

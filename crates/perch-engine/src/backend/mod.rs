@@ -9212,7 +9212,16 @@ impl Ctx {
             },
         );
         match threads {
-            Some(Ok((threads, snapshots))) => {
+            Some(Ok((mut threads, snapshots))) => {
+                reviews::link_finding_threads(
+                    self,
+                    item_id,
+                    threads
+                        .iter_mut()
+                        .filter_map(|t| t.messages.first_mut())
+                        .filter(|m| m.remote_id.is_none())
+                        .map(|m| (m.id.as_str(), &mut m.body)),
+                );
                 let (test_threads, pending) = self.classify_thread_test_code(
                     &threads,
                     view.as_ref()
@@ -14175,23 +14184,28 @@ async fn submit_open_pull_request_review(
     // What GitHub lists now, with the drafts that rode in the review found
     // in it. Read under the discussion fence so an older read cannot write
     // over it, and ingested so the threads follow.
-    let in_review_ids: Vec<String> = if partial_warning.is_some() && review.is_none() {
+    let unconfirmed: Vec<DraftRow> = if partial_warning.is_some() && review.is_none() {
         Vec::new()
     } else {
         drafts
             .in_review
-            .iter()
+            .into_iter()
             .enumerate()
-            .filter(|(idx, _)| !confirmed_indices.contains(idx))
-            .map(|(_, d)| d.message_id.clone())
+            .filter_map(|(idx, d)| (!confirmed_indices.contains(&idx)).then_some(d))
             .collect()
+    };
+    let in_review_ids = || {
+        unconfirmed
+            .iter()
+            .map(|d| d.message_id.clone())
+            .collect::<Vec<_>>()
     };
     let unmatched = match reader.discussion().await {
         Ok(discussion) => {
             let reconciled = ctx.discussion_requests.fence_with(item_id, || {
                 let reconciled = match &review {
-                    Some(review) if !in_review_ids.is_empty() => ctx.with_cache(|c| {
-                        c.reconcile_review_drafts(item_id, review.id, &discussion, &in_review_ids)
+                    Some(review) if !unconfirmed.is_empty() => ctx.with_cache(|c| {
+                        c.reconcile_review_drafts(item_id, review.id, &discussion, &unconfirmed)
                     }),
                     _ => None,
                 };
@@ -14210,9 +14224,9 @@ async fn submit_open_pull_request_review(
                         item = item_id, %e,
                         "could not match the review's comments to their drafts"
                     );
-                    in_review_ids.clone()
+                    in_review_ids()
                 }
-                None => in_review_ids.clone(),
+                None => in_review_ids(),
             };
             publish_discussion(ctx, item_id, discussion, Some(Timestamp::now()));
             unmatched
@@ -14223,10 +14237,10 @@ async fn submit_open_pull_request_review(
                 "could not read the discussion back after the review"
             );
             show_kept_comments(ctx, item_id);
-            in_review_ids.clone()
+            in_review_ids()
         }
     };
-    posted += in_review_ids.len().saturating_sub(unmatched.len());
+    posted += unconfirmed.len().saturating_sub(unmatched.len());
 
     // A draft under a thread another draft opened replies under the root
     // that draft became, if it did.
@@ -14407,7 +14421,7 @@ async fn drafts_to_post(ctx: &Ctx, item_id: &str) -> Vec<DraftRow> {
             .and_then(Result::ok)
             .unwrap_or_default()
     };
-    with_handles(ctx, item_id, || {
+    let mut drafts = with_handles(ctx, item_id, || {
         let drafts = load();
         if drafts
             .iter()
@@ -14419,7 +14433,15 @@ async fn drafts_to_post(ctx: &Ctx, item_id: &str) -> Vec<DraftRow> {
         }
     })
     .await
-    .unwrap_or_else(|_| load())
+    .unwrap_or_else(|_| load());
+    reviews::link_finding_threads(
+        ctx,
+        item_id,
+        drafts
+            .iter_mut()
+            .map(|d| (d.message_id.as_str(), &mut d.body)),
+    );
+    drafts
 }
 
 /// A draft is on GitHub as `comment`; the cache says so. A cache that
@@ -34479,48 +34501,19 @@ while True:
         assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
     }
 
-    /// Work on a review finding goes in the live worktree with the finding
-    /// quoted, not in the review's snapshot; on a past review's snapshot it
-    /// is refused.
-    #[tokio::test]
-    async fn work_on_a_finding_goes_in_the_live_worktree() {
+    fn store_finding(ctx: &Ctx, item: &Item, body: &str, draft: bool) {
         use perch_core::{
             FindingSeverity, FindingTarget, NewFinding, NewObservation, NewReviewerAttempt,
             ObservationKind, ReconciledObservation, ReviewAdmission, ReviewAnchor, ReviewEvidence,
             ReviewIngestion, ReviewResultKind, ReviewSnapshot, ReviewThreadMessage,
             ReviewVerificationInput, ReviewerPhase, StoredReviewerOutput,
         };
-        let dir = tempfile::tempdir().unwrap();
-        let (mut ctx, received) = ctx(dir.path(), &nowhere(), &[]);
-        let mut config = Config::default();
-        config.agent.binary = recording_claude(dir.path());
-        ctx.config = Arc::new(std::sync::RwLock::new(Arc::new(config)));
-        let worktree = dir.path().join("worktree");
-        std::fs::create_dir_all(worktree.join(".git")).unwrap();
-        let mut branch = Item::new(
-            &"a/b".parse().unwrap(),
-            "2026-09-10T00:00:00Z".parse().unwrap(),
-        );
-        branch.checkout = Some(ItemCheckout {
-            branch: "chris/readme".into(),
-            base_ref: "main".into(),
-            head_sha: "h".into(),
-            path: worktree.clone(),
-            owned: true,
-            on_disk: true,
-            churn: None,
-            last_seen_head: None,
-            divergence: None,
-            source: None,
-        });
-        ctx.with_cache(|c| c.insert_item(&branch)).unwrap().unwrap();
-
         let now = Timestamp::now();
         let admission = ReviewAdmission {
             group_id: "g1".into(),
             snapshot: ReviewSnapshot {
                 id: "s1".into(),
-                item_id: branch.id.clone(),
+                item_id: item.id.clone(),
                 repository: "a/b".into(),
                 branch_label: Some("chris/readme".into()),
                 requested_base_ref: "main".into(),
@@ -34574,9 +34567,13 @@ while True:
                         thread_id: "t1".into(),
                         initial_message: ReviewThreadMessage {
                             id: "m1".into(),
-                            body: "The freeze flag can drift".into(),
+                            body: perch_core::format_finding_message(
+                                FindingSeverity::Medium,
+                                "The freeze flag can drift",
+                                body,
+                            ),
                         },
-                        draft: false,
+                        draft,
                         possible_duplicate_of: None,
                         possible_duplicate_evidence: ReviewEvidence::default(),
                     })),
@@ -34585,7 +34582,7 @@ while True:
                         source_output_id: "source-1".into(),
                         kind: ObservationKind::Reported,
                         title: "The freeze flag can drift".into(),
-                        body: "It always equals result_tx.is_none().".into(),
+                        body: body.into(),
                         severity: FindingSeverity::Medium,
                         anchor: Some(ReviewAnchor {
                             snapshot_id: "s1".into(),
@@ -34606,6 +34603,96 @@ while True:
             })
             .unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn a_finding_links_the_original_thread_on_screen_and_in_the_submitted_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let item = store_pull(&ctx, 7);
+        store_line_commented_discussion(&ctx, &item);
+        store_finding(
+            &ctx,
+            &item,
+            "As requested by rohan in `threads/r31.md`.",
+            true,
+        );
+        let shown = || {
+            ctx.send_threads(&item.id);
+            threads_sent(&received)
+                .pop()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == "t1")
+                .unwrap()
+                .messages[0]
+                .body
+                .clone()
+        };
+        let original = shown();
+        assert!(original.contains("`threads/r31.md`"), "no URL to link yet");
+
+        let url = "https://github.com/a/b/pull/7#discussion_r31";
+        edit_kept_discussion(
+            &ctx,
+            &item.id,
+            "could not add the permalink",
+            |discussion| {
+                discussion.review_comments[0].html_url = url.into();
+                true
+            },
+        )
+        .unwrap();
+        let linked = original.replace(
+            "`threads/r31.md`",
+            &format!("[the original thread](<{url}>)"),
+        );
+        assert_eq!(shown(), linked);
+        assert_eq!(drafts_to_post(&ctx, &item.id).await[0].body, linked);
+        ctx.with_cache(|c| {
+            assert_eq!(c.load_drafts(&item.id).unwrap()[0].body, original);
+            c.update_comment_message_body("m1", "My edit: `threads/r31.md`")
+                .unwrap();
+        });
+        assert_eq!(shown(), "My edit: `threads/r31.md`");
+        assert_eq!(drafts_to_post(&ctx, &item.id).await[0].body, shown());
+    }
+
+    /// Work on a review finding goes in the live worktree with the finding
+    /// quoted, not in the review's snapshot; on a past review's snapshot it
+    /// is refused.
+    #[tokio::test]
+    async fn work_on_a_finding_goes_in_the_live_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let mut config = Config::default();
+        config.agent.binary = recording_claude(dir.path());
+        ctx.config = Arc::new(std::sync::RwLock::new(Arc::new(config)));
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        let mut branch = Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-10T00:00:00Z".parse().unwrap(),
+        );
+        branch.checkout = Some(ItemCheckout {
+            branch: "chris/readme".into(),
+            base_ref: "main".into(),
+            head_sha: "h".into(),
+            path: worktree.clone(),
+            owned: true,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            divergence: None,
+            source: None,
+        });
+        ctx.with_cache(|c| c.insert_item(&branch)).unwrap().unwrap();
+        store_finding(
+            &ctx,
+            &branch,
+            "It always equals result_tx.is_none().",
+            false,
+        );
 
         let ask_it = || {
             ask(

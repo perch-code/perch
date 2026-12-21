@@ -63,6 +63,44 @@ pub fn reviewer_prose(raw: &str) -> &str {
         .map_or(raw, |end| &raw[..end])
 }
 
+/// Earlier reviewers were asked to name a local thread file. Use the
+/// corresponding comment link both on screen and in the submitted review.
+/// Only project an unchanged report, leaving edits and the stored evidence
+/// alone. Most reviews never need to load the discussion here.
+pub(super) fn link_finding_threads<'a>(
+    ctx: &Ctx,
+    item_id: &str,
+    messages: impl Iterator<Item = (&'a str, &'a mut String)>,
+) {
+    use perch_knowledge::discussion::{link_thread_files, thread_file};
+
+    let permalinks = std::cell::LazyCell::new(|| {
+        let item = ctx.item(item_id)?;
+        let pull = item.pull_request()?;
+        let archive = super::discussion_archive(ctx, item_id, Some(pull), None, &pull.head_sha)?;
+        Some(
+            archive
+                .threads
+                .into_iter()
+                .filter_map(|thread| Some((thread_file(&thread.root_id), thread.permalink?)))
+                .collect(),
+        )
+    });
+    for (id, body) in messages {
+        if !body.contains("threads/r") {
+            continue;
+        }
+        let Ok(Some(report)) = cache(ctx, |c| c.report_for_message(id)) else {
+            continue;
+        };
+        if *body == report.formatted_message() {
+            if let Some(links) = permalinks.as_ref() {
+                link_thread_files(body, links);
+            }
+        }
+    }
+}
+
 pub(super) async fn load_dashboard(ctx: &Ctx, item_id: &str) {
     match dashboard(ctx, item_id).await {
         Ok((base_refs, preferences, groups, findings)) => {

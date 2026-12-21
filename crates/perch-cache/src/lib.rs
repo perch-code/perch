@@ -4836,21 +4836,16 @@ impl Cache {
     /// with the same text, and none when no text is the same, since a
     /// guess would put another comment's ids on the draft; and a comment
     /// is claimed once. A draft with no comment to claim stays a draft and
-    /// is reported, never dropped. Only `message_ids` are looked for: the
-    /// drafts the review carried.
+    /// is reported, never dropped. Match the text actually submitted, which
+    /// may have expanded a reviewer's thread reference into a permalink.
     pub fn reconcile_review_drafts(
         &self,
         item_id: &str,
         review_id: u64,
         discussion: &Discussion,
-        message_ids: &[String],
+        submitted: &[DraftRow],
     ) -> Result<Reconciled, CacheError> {
         let tx = self.conn.unchecked_transaction()?;
-        let drafts: Vec<DraftRow> = self
-            .load_drafts(item_id)?
-            .into_iter()
-            .filter(|d| message_ids.contains(&d.message_id))
-            .collect();
         let candidates: Vec<&perch_core::discussion::ReviewComment> = discussion
             .review_comments
             .iter()
@@ -4858,7 +4853,10 @@ impl Cache {
             .collect();
         let mut claimed: HashSet<u64> = HashSet::new();
         let mut reconciled = Reconciled::default();
-        for draft in drafts {
+        for draft in self.load_drafts(item_id)? {
+            let Some(sent) = submitted.iter().find(|d| d.message_id == draft.message_id) else {
+                continue;
+            };
             let Some(anchor) = &draft.anchor else {
                 reconciled.unmatched.push(draft.message_id);
                 continue;
@@ -4883,7 +4881,7 @@ impl Cache {
             let found = if at_anchor.len() > 1 {
                 at_anchor
                     .iter()
-                    .find(|c| c.body.trim() == draft.body.trim())
+                    .find(|c| c.body.trim() == sent.body.trim())
                     .copied()
             } else {
                 at_anchor.first().copied()
@@ -10922,8 +10920,9 @@ mod tests {
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         // Two threads at one anchor, one at another, one nowhere in the review.
-        c.insert_comment_thread(&draft_thread("t1", "2026-09-19T08:00:00Z"))
-            .unwrap();
+        let mut first = draft_thread("t1", "2026-09-19T08:00:00Z");
+        first.messages[0].body = "See `threads/r500.md`".into();
+        c.insert_comment_thread(&first).unwrap();
         let mut twin = draft_thread("t1b", "2026-09-19T08:05:00Z");
         twin.messages[0].body = "and also this".into();
         c.insert_comment_thread(&twin).unwrap();
@@ -10936,11 +10935,12 @@ mod tests {
         lost.anchor.as_mut().unwrap().line = 60;
         c.insert_comment_thread(&lost).unwrap();
 
+        let linked = "See [the original thread](https://github.com/a/b/pull/7#discussion_r500)";
         let mut d = discussion();
         d.review_comments = vec![
             // Same anchor as t1's two drafts: the text tells them apart.
             posted_comment(600, Some(77), "and also this"),
-            posted_comment(601, Some(77), "I will fix it"),
+            posted_comment(601, Some(77), linked),
             // t2's anchor, one line.
             perch_core::discussion::ReviewComment {
                 path: "src/y.rs".into(),
@@ -10955,9 +10955,10 @@ mod tests {
                 ..posted_comment(603, Some(9), "I will fix it")
             },
         ];
-        let ids = ["t1-d1", "t1b-d1", "t2-d1", "t3-d1"].map(String::from);
+        let mut submitted = c.load_drafts("item-pr-7").unwrap();
+        submitted[0].body = linked.into();
         let reconciled = c
-            .reconcile_review_drafts("item-pr-7", 77, &d, &ids)
+            .reconcile_review_drafts("item-pr-7", 77, &d, &submitted)
             .unwrap();
         assert_eq!(
             reconciled.matched,
@@ -11045,11 +11046,11 @@ mod tests {
             outdated: false,
             can_resolve: true,
         }];
-        let ids = ["t1-d1", "t2-d1"].map(String::from);
+        let submitted = c.load_drafts("item-pr-7").unwrap();
         let reconciled = c
-            .reconcile_review_drafts("item-pr-7", 77, &d, &ids)
+            .reconcile_review_drafts("item-pr-7", 77, &d, &submitted)
             .unwrap();
-        assert_eq!(reconciled.matched, ids);
+        assert_eq!(reconciled.matched, ["t1-d1", "t2-d1"]);
 
         let threads = c.load_comment_threads("item-pr-7").unwrap();
         let by_id = |id: &str| threads.iter().find(|t| t.id == id).unwrap().clone();
@@ -12871,8 +12872,9 @@ mod tests {
             ],
             ..Default::default()
         };
+        let submitted = c.load_drafts("item-1").unwrap();
         let rec = c
-            .reconcile_review_drafts("item-1", 9, &discussion, &["m1".into(), "m2".into()])
+            .reconcile_review_drafts("item-1", 9, &discussion, &submitted)
             .unwrap();
         assert_eq!(rec.matched, vec!["m1".to_string(), "m2".to_string()]);
         assert!(rec.unmatched.is_empty());

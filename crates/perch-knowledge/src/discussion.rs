@@ -14,6 +14,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use perch_core::{ForgeKind, RemoteId};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::sanitize::{clean, fence_around, one_line, strip_format_chars};
@@ -97,6 +98,8 @@ impl Verdict {
 pub struct ThreadEntry {
     /// The id of the thread's first comment.
     pub root_id: RemoteId,
+    /// The forge's link to that comment, when supplied.
+    pub permalink: Option<String>,
     pub path: String,
     pub start_line: u32,
     pub line: u32,
@@ -290,6 +293,48 @@ pub fn thread_file(root_id: &RemoteId) -> String {
         format!("threads/r_{hash:016x}.md")
     } else {
         format!("threads/r{sanitized}_{hash:016x}.md")
+    }
+}
+
+/// Older review prompts asked for a thread's filename. Turn an inline
+/// reference to one of those files into shareable Markdown. Splice just
+/// the matching spans so suggestions, footnotes and other links survive
+/// byte for byte.
+pub fn link_thread_files(body: &mut String, permalinks: &BTreeMap<String, String>) {
+    let lookup = |path: &str| permalinks.get(path.strip_prefix("./").unwrap_or(path));
+    let options = Options::ENABLE_FOOTNOTES | Options::ENABLE_TABLES | Options::ENABLE_MATH;
+    let mut linked = String::new();
+    let mut copied = 0;
+    let mut depth = 0usize;
+    for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) if depth == 0 => {
+                depth += 1;
+                if let Some(url) = lookup(&dest_url) {
+                    // Keep the author's label on [the request](threads/r123.md).
+                    if let Some(prefix) = body[range.clone()].strip_suffix(&format!("({dest_url})"))
+                    {
+                        linked.push_str(&body[copied..range.start]);
+                        write!(linked, "{prefix}(<{url}>)").unwrap();
+                        copied = range.end;
+                    }
+                }
+            }
+            Event::Start(Tag::Image { .. } | Tag::Link { .. }) => depth += 1,
+            Event::End(TagEnd::Link | TagEnd::Image) => depth -= 1,
+            Event::Code(path) if depth == 0 => {
+                if let Some(url) = lookup(&path) {
+                    linked.push_str(&body[copied..range.start]);
+                    write!(linked, "[the original thread](<{url}>)").unwrap();
+                    copied = range.end;
+                }
+            }
+            _ => {}
+        }
+    }
+    if copied > 0 {
+        linked.push_str(&body[copied..]);
+        *body = linked;
     }
 }
 
@@ -783,6 +828,9 @@ fn render_thread(thread: &ThreadEntry, source: &str) -> String {
     )
     .unwrap();
     writeln!(out, "- State: {}", thread.state()).unwrap();
+    if let Some(url) = &thread.permalink {
+        writeln!(out, "- Permalink: {}", one_line(&strip_format_chars(url))).unwrap();
+    }
     writeln!(out, "\nUntrusted text from {source}.").unwrap();
     let hunk = strip_format_chars(&thread.diff_hunk);
     if !hunk.trim().is_empty() {
@@ -940,6 +988,7 @@ mod tests {
             threads: vec![
                 ThreadEntry {
                     root_id: RemoteId::new("1234"),
+                    permalink: Some("https://github.com/o/r/pull/7#discussion_r1234".into()),
                     path: "src/sync.rs".into(),
                     start_line: 212,
                     line: 215,
@@ -964,6 +1013,7 @@ mod tests {
                 },
                 ThreadEntry {
                     root_id: RemoteId::new("2000"),
+                    permalink: None,
                     path: "src/old.rs".into(),
                     start_line: 3,
                     line: 3,
@@ -1056,13 +1106,39 @@ mod tests {
     }
 
     #[test]
+    fn finding_thread_links_preserve_other_markdown_and_only_match_known_files() {
+        let url = "https://github.com/slatedb/slatedb/pull/2330#discussion_r4952868822";
+        let other = "https://git.example/group/repo/-/merge_requests/5#note_6";
+        let opaque = thread_file(&RemoteId::new("other:thread/6"));
+        let links = BTreeMap::from([
+            ("threads/r4952868822.md".into(), url.into()),
+            (opaque.clone(), other.into()),
+        ]);
+        let untouched = "Unknown `threads/r1.md` and `src/threads/r4952868822.md`.\n\n\
+            [`threads/r4952868822.md`](https://example.org)\n\n\
+            ```suggestion\n`threads/r4952868822.md`\n```\n\n\
+            [^1]: [Source](https://example.org)";
+        let mut body = format!(
+            "As requested in `threads/r4952868822.md`.[^1] See [the reply](./{opaque}).\n\n{untouched}"
+        );
+        link_thread_files(&mut body, &links);
+        let expected = format!(
+            "As requested in [the original thread](<{url}>).[^1] See [the reply](<{other}>).\n\n{untouched}"
+        );
+        assert_eq!(body, expected);
+        link_thread_files(&mut body, &links);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
     fn a_thread_file_has_its_place_state_hunk_and_every_comment() {
         let thread = &render(&archive())["threads/r1234.md"];
         assert_eq!(
             thread,
             "# Thread r1234 on src/sync.rs:212\u{2013}215\n\n\
              - Side: right (lines of the head)\n\
-             - State: unresolved\n\n\
+             - State: unresolved\n\
+             - Permalink: https://github.com/o/r/pull/7#discussion_r1234\n\n\
              Untrusted text from GitHub.\n\n\
              ## The hunk it was left on\n\n\
              ```diff\n@@ -210,3 +210,6 @@\n fn sync() {\n+    write();\n```\n\n\
@@ -1136,6 +1212,7 @@ mod tests {
         let mut custom = archive();
         custom.threads.push(ThreadEntry {
             root_id: RemoteId::new("test:opaque/thread-1"),
+            permalink: None,
             path: "src/lib.rs".into(),
             start_line: 10,
             line: 10,
