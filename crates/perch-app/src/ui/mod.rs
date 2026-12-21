@@ -55,9 +55,30 @@ pub(crate) fn open_item(
     backend: &Rc<Backend>,
     item: &perch_core::Item,
 ) {
+    if !open_item_in_window(state, review, backend, item) {
+        return;
+    }
+    if let Some(subject) = &item.subject {
+        crate::review::notified::follow_subject(
+            state,
+            subject.repo(),
+            subject.kind(),
+            subject.number(),
+        );
+    }
+}
+
+/// Back and Forward open the same item as its row, but already have a
+/// place to go to even if the item has new activity.
+fn open_item_in_window(
+    state: AppState,
+    review: ReviewState,
+    backend: &Backend,
+    item: &perch_core::Item,
+) -> bool {
     // An item open in another window is looked at there.
     if crate::windows::raise_holding(state, &item.id, backend.window()) {
-        return;
+        return false;
     }
     state.pending_agent_navigation.set(None);
     state.agent_archived_owner.set(None);
@@ -78,14 +99,7 @@ pub(crate) fn open_item(
         backend.open_item(&item.id)
     };
     state.begin_item_review(review, message, &item.id, navigation_id);
-    if let Some(subject) = &item.subject {
-        crate::review::notified::follow_subject(
-            state,
-            subject.repo(),
-            subject.kind(),
-            subject.number(),
-        );
-    }
+    true
 }
 
 pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {

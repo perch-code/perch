@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use floem::prelude::*;
-use floem::reactive::{Effect, Memo, ReactiveId, SignalGet, SignalUpdate, SignalWith};
+use floem::reactive::{Effect, Memo, SignalGet, SignalTrack, SignalUpdate, SignalWith};
 use floem::style::Position;
 use floem::views::scroll::ScrollChanged;
 use floem::views::{
@@ -39,8 +39,7 @@ use crate::theme;
 /// history is not built all at once for a reader who only wants the top.
 const BATCH: usize = 10;
 
-/// What the reader unfolded on the page: how far down the timeline is
-/// built, and the whole of a long description.
+/// How far down the timeline is built.
 #[derive(Clone, Copy)]
 struct Unfolded {
     /// How many of the oldest cards are not built yet. Counted from the
@@ -55,24 +54,6 @@ struct Unfolded {
     /// come in under the agents' threads after them, are not all built at
     /// once.
     newest: RwSignal<usize>,
-    description: RwSignal<bool>,
-}
-
-thread_local! {
-    /// Each window's unfolding, by its review state, with the item it is
-    /// for. The page is built again whenever Conversation comes back from
-    /// Code, and the scroll it is put back to was taken with these cards
-    /// built and open, so they outlast the page; another item starts
-    /// again from the first batch.
-    static UNFOLDED: RefCell<HashMap<ReactiveId, (String, usize, bool)>> =
-        RefCell::new(HashMap::new());
-}
-
-/// Drop a closed window's saved conversation unfolding state.
-pub(crate) fn window_closed(review_id: ReactiveId) {
-    let _ = UNFOLDED.try_with(|kept| {
-        kept.borrow_mut().remove(&review_id);
-    });
 }
 
 impl Unfolded {
@@ -82,53 +63,6 @@ impl Unfolded {
         let (left, newest) = (self.left.get_untracked(), self.newest.get_untracked());
         built(entries, left, newest, held)
     }
-}
-
-/// The page's unfolding, as the last page for this item left it.
-fn unfolded(state: ReviewState) -> Unfolded {
-    let window = state.item.id();
-    let unfolded = Unfolded {
-        left: RwSignal::new(usize::MAX),
-        newest: RwSignal::new(BATCH),
-        description: RwSignal::new(false),
-    };
-    let item = Memo::new(move |_| {
-        state
-            .item
-            .with(|item| item.as_ref().map(|item| item.id.clone()))
-    });
-    Effect::new(move |_| {
-        let item = item.get();
-        let (left, description) = UNFOLDED.with(|kept| match (kept.borrow().get(&window), &item) {
-            (Some((was, left, description)), Some(item)) if was == item => (*left, *description),
-            _ => (usize::MAX, false),
-        });
-        if unfolded.left.get_untracked() != left {
-            unfolded.left.set(left);
-        }
-        if unfolded.newest.get_untracked() != BATCH {
-            unfolded.newest.set(BATCH);
-        }
-        if unfolded.description.get_untracked() != description {
-            unfolded.description.set(description);
-        }
-    });
-    Effect::new(move |_| {
-        let (left, description) = (unfolded.left.get(), unfolded.description.get());
-        let item = item.get_untracked();
-        UNFOLDED.with(|kept| {
-            let mut kept = kept.borrow_mut();
-            match item {
-                Some(item) if left != usize::MAX || description => {
-                    kept.insert(window, (item, left, description));
-                }
-                _ => {
-                    kept.remove(&window);
-                }
-            }
-        });
-    });
-    unfolded
 }
 
 /// The timeline as the page shows it: newest first, and without the
@@ -642,7 +576,10 @@ pub fn view(
     let entries = Memo::new(move |_| {
         all.with(|cards| group_entries_rc(cards, |thread| state.matches_comment_filter(thread)))
     });
-    let unfolded = unfolded(state);
+    let unfolded = Unfolded {
+        left: state.conversation_unbuilt,
+        newest: RwSignal::new(BATCH),
+    };
     let held = Memo::new(move |_| Held::of(state));
     unfold_when_asked(state, entries, held, unfolded);
     let gaps = Memo::new(move |_| entries.with(|entries| gaps(entries)));
@@ -733,7 +670,6 @@ pub fn view(
                 open_file.clone(),
                 entry.entry,
                 gap,
-                unfolded,
             )
         },
     )
@@ -757,7 +693,6 @@ pub fn view(
                     description_file.clone(),
                     (*entry.card).clone(),
                     || 0.0,
-                    unfolded,
                 )
             },
         )
@@ -799,6 +734,21 @@ pub fn view(
     let place = Rc::new(Place::default());
     let seen = place.clone();
     let shift = RwSignal::new(0.0_f64);
+    let saved = state.conversation_scroll.get_untracked();
+    let restoring = RwSignal::new(saved > 0.0);
+    let manual_scroll = move || {
+        if restoring.get_untracked() {
+            restoring.set(false);
+            // Scrolling up on a page still too short to move emits no
+            // ScrollChanged. Keep its actual offset for the next visit.
+            if let Some(page) = state.conversation_page.get_untracked() {
+                state
+                    .conversation_scroll
+                    .set(page.get_child_translation().y);
+            }
+        }
+        crate::review::notified::cancel(state);
+    };
 
     let page = Container::new(column)
         .style(|s| {
@@ -808,15 +758,19 @@ pub fn view(
                 .padding(theme::CONVERSATION_PADDING)
         })
         .scroll()
-        // Where the reader left the page, put back as it is built, since a
-        // file's tab showing in its place takes the page away; and kept as it
-        // scrolls. The request waits for the page to be laid out.
+        // On a cache miss the description and threads can arrive in
+        // separate layouts. Retry a clamped scroll as the cards arrive,
+        // until we get there or the reader picks a different place.
         .scroll_to(move || {
-            if state.pending_focus_card.with_untracked(Option::is_some) {
+            if !restoring.get() {
                 return None;
             }
-            let y = state.conversation_scroll.get_untracked();
-            (y > 0.0).then_some(floem::kurbo::Point::new(0.0, y))
+            if state.pending_focus_card.with(Option::is_some) {
+                restoring.set(false);
+                return None;
+            }
+            all.track();
+            Some(floem::kurbo::Point::new(0.0, saved))
         })
         // Page Up and Page Down: a page, less a line kept in sight so the
         // reader keeps their place. Cmd-Up and Cmd-Down: the top, or the end,
@@ -827,7 +781,7 @@ pub fn view(
                 return floem::kurbo::Vec2::ZERO;
             };
             state.paging.set(None);
-            crate::review::notified::cancel(state);
+            manual_scroll();
             let page = || {
                 let height = state
                     .conversation_page
@@ -851,6 +805,12 @@ pub fn view(
         .on_event_cont(
             ScrollChanged::listener(),
             move |_, event: &ScrollChanged| {
+                // A scrollbar drag away from the clamped end takes over too.
+                if restoring.get_untracked()
+                    && (event.offset.y >= saved || event.offset.y < seen.offset.get())
+                {
+                    restoring.set(false);
+                }
                 state.conversation_scroll.set(event.offset.y);
                 if let Some(page) = state.conversation_page.get_untracked() {
                     let height = page.get_content_rect_local().height();
@@ -865,9 +825,7 @@ pub fn view(
                 }
             },
         )
-        .on_event_cont(el::PointerWheel, move |_, _| {
-            crate::review::notified::cancel(state)
-        })
+        .on_event_cont(el::PointerWheel, move |_, _| manual_scroll())
         .debug_name("conversation")
         // A bare key goes to the focused view and bubbles up from there, and
         // a click on the page would otherwise focus nothing: the column takes
@@ -986,18 +944,11 @@ fn entry_view(
     open_file: OpenFile,
     entry: TimelineEntry,
     gap: impl Fn() -> f64 + 'static,
-    unfolded: Unfolded,
 ) -> floem::AnyView {
     match entry {
-        TimelineEntry::Card(card) => card_view(
-            app,
-            state,
-            backend,
-            open_file,
-            (*card).clone(),
-            gap,
-            unfolded,
-        ),
+        TimelineEntry::Card(card) => {
+            card_view(app, state, backend, open_file, (*card).clone(), gap)
+        }
         TimelineEntry::FileThreads(group) => {
             cards::file_threads_card(app, state, backend, open_file, (*group).clone())
                 .debug_name("card:file")
@@ -1015,7 +966,6 @@ fn card_view(
     open_file: OpenFile,
     card: Card,
     gap: impl Fn() -> f64 + 'static,
-    unfolded: Unfolded,
 ) -> floem::AnyView {
     let pull = state.pull_request.get_untracked();
     let debug = card.kind();
@@ -1035,7 +985,7 @@ fn card_view(
             body,
             target,
             editable,
-            unfolded.description,
+            state.description_expanded,
         )
         .into_any(),
         Card::Comment(comment) => cards::comment_card(app, state, backend, comment).into_any(),
@@ -2607,7 +2557,7 @@ mod tests {
                 Arc::make_mut(item).id = "wt2".into();
             }
         });
-        state.conversation_scroll.set(0.0);
+        state.restore_pane();
         state.show_tab(crate::review::model::ItemTab::Code);
         settle(&mut harness);
         state.show_tab(crate::review::model::ItemTab::Conversation);
@@ -5742,17 +5692,11 @@ mod tests {
         );
     }
 
-    /// Follow a link through the same resolution and early page as a
-    /// click in Markdown while viewing another item. The discussion and
-    /// threads arrive separately.
-    fn follow_link(app: AppState, state: ReviewState, url: &str) {
+    /// Resolve a link clicked in Markdown to a pull request.
+    fn resolve_pull_link(app: AppState, url: &str) -> u64 {
         use crate::backend::{Backend, Command, Event};
 
         let (backend, mut commands) = Backend::recording();
-        let item = state.item.get().unwrap();
-        // Leave the item so its pane is saved and `open_link` goes through
-        // cross-item resolution rather than jumping in place.
-        state.begin("Opening another item");
         assert!(crate::ui::open_box::open_link(app, &backend, url));
         let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
             panic!("no open for {url}");
@@ -5762,14 +5706,154 @@ mod tests {
             kind: perch_core::ItemKind::PullRequest,
             forge: Some(perch_core::ForgeKind::GitHub),
         });
+        navigation_id
+    }
+
+    /// Follow a link through the same resolution and early page as a
+    /// click in Markdown while viewing another item. The discussion and
+    /// threads arrive separately.
+    fn follow_link(app: AppState, state: ReviewState, url: &str) {
+        let item = state.item.get().unwrap();
+        // Leave the item so its pane is saved and `open_link` goes through
+        // cross-item resolution rather than jumping in place.
+        state.begin("Opening another item");
+        let navigation_id = resolve_pull_link(app, url);
         app.apply_with_review(
-            Event::PullRequestReady {
+            crate::backend::Event::PullRequestReady {
                 navigation_id,
                 item,
                 pull_request: Arc::new(pull()),
             },
             state,
         );
+    }
+
+    fn column_top(root: floem::ViewId) -> f64 {
+        find(root, "conversation column")
+            .unwrap()
+            .get_visual_rect_no_clip()
+            .y0
+    }
+
+    #[test]
+    fn back_and_forward_restore_each_conversation_after_following_a_link() {
+        use crate::backend::Event;
+
+        let mut discussion = long_discussion();
+        discussion.body = "A paragraph of the description.\n\n".repeat(40);
+        let (mut harness, app, state) = short_harness(discussion, 700.0);
+        let root = harness.root_id();
+        let top = column_top(root);
+        click_on(&mut harness, find(root, "description-more").unwrap());
+        to_end(&mut harness);
+        let c = find(root, "conversation")
+            .unwrap()
+            .get_visual_rect_no_clip()
+            .center();
+        harness.scroll_up(c.x, c.y, 400.0);
+        settle(&mut harness);
+        let first_top = column_top(root);
+        assert!(first_top < top);
+
+        // A #58 link goes through reference resolution. Both PRs are
+        // ready when we step through history, with no loading page between.
+        let first = (*state.item.get().unwrap()).clone();
+        let mut second = first.clone();
+        second.id = "other".into();
+        let mut pr = pull();
+        pr.number = 58;
+        second.subject = Some(ItemSubject::PullRequest(pr.clone()));
+        app.items.set(vec![first, second.clone()]);
+        let navigation_id = resolve_pull_link(app, "https://github.com/criccomini/perch/issues/58");
+        settle(&mut harness);
+        app.apply_with_review(
+            Event::ReviewReady {
+                navigation_id,
+                scope_gen: 1,
+                item: Arc::new(second),
+                pull_request: Some(Arc::new(pr)),
+                scope: perch_git::Scope::Branch,
+                files: Default::default(),
+                tree: Default::default(),
+                stale_head: None,
+                offline: false,
+                shown_early: false,
+            },
+            state,
+        );
+        app.apply_with_review(
+            Event::DiscussionReady {
+                item_id: "other".into(),
+                discussion: Arc::new(long_discussion()),
+                fetched_at: None,
+            },
+            state,
+        );
+        settle(&mut harness);
+        assert_eq!(column_top(root), top);
+        harness.scroll_down(c.x, c.y, 260.0);
+        settle(&mut harness);
+        let second_top = column_top(root);
+        assert!(first_top < second_top && second_top < top);
+
+        // New activity on #57 while away shouldn't redirect Back.
+        app.notifications
+            .set(vec![notification("2026-09-17T15:00:00Z", true)]);
+        let arrows = find(root, "history arrows").unwrap();
+        click_on(&mut harness, find(arrows, "back").unwrap());
+        settle(&mut harness);
+        assert!(state.is_item("wt"));
+        assert!(state.focus_card.get().is_none());
+        assert_eq!(column_top(root), first_top);
+        assert!(shown(&harness, "Show less"));
+        assert_eq!(timeline_cards(&harness), LONG + 5);
+
+        let arrows = find(root, "history arrows").unwrap();
+        click_on(&mut harness, find(arrows, "forward").unwrap());
+        settle(&mut harness);
+        assert!(state.is_item("other"));
+        assert_eq!(column_top(root), second_top);
+    }
+
+    #[test]
+    fn a_reopened_conversation_restores_its_scroll_when_the_threads_arrive_later() {
+        let mut discussion = discussion();
+        discussion.body = "A paragraph of the description.\n\n".repeat(40);
+        let (mut harness, app, state) = short_harness(discussion.clone(), 500.0);
+        let root = harness.root_id();
+        to_end(&mut harness);
+        let scrolled = column_top(root);
+        assert!(scrolled < 0.0);
+
+        follow_link(app, state, "https://github.com/criccomini/perch/pull/57");
+        settle(&mut harness);
+        deliver(app, state, discussion);
+        settle(&mut harness);
+        state.comment_threads.set(Arc::new(vec![thread()]));
+        settle(&mut harness);
+        assert_eq!(column_top(root), scrolled);
+    }
+
+    #[test]
+    fn scrolling_before_a_discussion_arrives_cancels_restoration() {
+        let (mut harness, app, state) = short_harness(long_discussion(), 500.0);
+        let root = harness.root_id();
+        let top = column_top(root);
+        to_end(&mut harness);
+        assert!(column_top(root) < top);
+
+        follow_link(app, state, "https://github.com/criccomini/perch/pull/57");
+        settle(&mut harness);
+        let c = find(root, "conversation")
+            .unwrap()
+            .get_visual_rect_no_clip()
+            .center();
+        harness.scroll_up(c.x, c.y, 200.0);
+        settle(&mut harness);
+        deliver(app, state, long_discussion());
+        settle(&mut harness);
+        assert_eq!(column_top(root), top);
+        assert_eq!(state.conversation_scroll.get_untracked(), 0.0);
     }
 
     #[test]

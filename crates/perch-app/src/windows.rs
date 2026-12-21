@@ -990,7 +990,6 @@ fn detach(raise: floem::ViewId) {
     let window = windows.remove(index);
     drop(windows);
     window.state.settings.window_closed();
-    crate::review::conversation::window_closed(window.review.item.id());
     window.backend.close_window();
     let env = window.environment;
     if env.host.is_some() && environment_windows(&env).is_empty() {

@@ -86,6 +86,8 @@ pub struct Pane {
     active: Option<String>,
     whole: HashSet<String>,
     conversation_scroll: f64,
+    conversation_unbuilt: usize,
+    description_expanded: bool,
     file_places: HashMap<String, FilePlace>,
     code_seen: bool,
 }
@@ -98,6 +100,8 @@ impl Default for Pane {
             active: None,
             whole: HashSet::new(),
             conversation_scroll: 0.0,
+            conversation_unbuilt: usize::MAX,
+            description_expanded: false,
             file_places: HashMap::new(),
             code_seen: false,
         }
@@ -1348,6 +1352,11 @@ pub struct ReviewState {
     /// on every scroll and read only as the page is built, so nothing
     /// tracks it.
     pub conversation_scroll: RwSignal<f64>,
+    /// Keep the page tall enough to restore its scroll. The number of
+    /// older timeline entries still unbuilt (`usize::MAX` until the first
+    /// scroll), and whether the reader expanded the description.
+    pub(super) conversation_unbuilt: RwSignal<usize>,
+    pub(super) description_expanded: RwSignal<bool>,
     /// Where the reader was in each open file, by path, kept as its editor
     /// scrolls and its caret moves, so a file shows where it was left when
     /// its tab shows again or its editor is built again. The place is the
@@ -2063,6 +2072,8 @@ impl ReviewState {
             tree_wanted: RwSignal::new(false),
             pending_run_reveal: RwSignal::new(None),
             conversation_scroll: RwSignal::new(0.0),
+            conversation_unbuilt: RwSignal::new(usize::MAX),
+            description_expanded: RwSignal::new(false),
             file_places: RwSignal::new(HashMap::new()),
             layout: RwSignal::new(Layout::Stacked),
             wrap: RwSignal::new(false),
@@ -2468,6 +2479,8 @@ impl ReviewState {
                 self.reveals.set(HashMap::new());
             }
             self.conversation_scroll.set(0.0);
+            self.conversation_unbuilt.set(usize::MAX);
+            self.description_expanded.set(false);
             self.file_places.set(HashMap::new());
             self.pending_reveals.set(Vec::new());
             self.references.set(None);
@@ -2688,6 +2701,8 @@ impl ReviewState {
             active: self.active.get_untracked(),
             whole: self.whole.get_untracked(),
             conversation_scroll: self.conversation_scroll.get_untracked(),
+            conversation_unbuilt: self.conversation_unbuilt.get_untracked(),
+            description_expanded: self.description_expanded.get_untracked(),
             file_places: self.file_places.get_untracked(),
             code_seen: self.code_seen.get_untracked(),
         };
@@ -2727,6 +2742,8 @@ impl ReviewState {
                 self.whole.set(pane.whole);
             }
             self.conversation_scroll.set(pane.conversation_scroll);
+            self.conversation_unbuilt.set(pane.conversation_unbuilt);
+            self.description_expanded.set(pane.description_expanded);
             self.file_places.set(pane.file_places);
             self.code_seen.set(pane.code_seen);
             self.tree_wanted.set(false);
@@ -2982,9 +2999,7 @@ impl ReviewState {
             self.opening.set(true);
             self.refreshing.set(true);
             self.ready.set(true);
-            // Written even when it is the phase already: the pane is built
-            // on this write, and the item it was built for is another.
-            self.phase.set(phase);
+            self.set_phase(phase);
         });
     }
 

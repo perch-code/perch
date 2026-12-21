@@ -106,10 +106,11 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
     let body_backend = backend.clone();
     let tabs_backend = backend.clone();
 
-    let phase_kind = floem::reactive::Memo::new(move |_| match state.phase.get() {
-        Phase::Preparing => 0u8,
-        Phase::Failed => 1u8,
-        Phase::Issue | Phase::Ready => 2u8,
+    // A cached item can replace another without a Preparing phase. Give
+    // it its own scroll view, but keep that view through same-item updates.
+    let body = floem::reactive::Memo::new(move |_| {
+        let item = state.item.with(|item| item.as_ref().map(|i| i.id.clone()));
+        (state.phase.get(), item)
     });
 
     Stack::vertical((
@@ -140,9 +141,9 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
         Stack::horizontal((
             Stack::vertical((
                 dyn_container(
-                    move || phase_kind.get(),
-                    move |phase| match phase {
-                        0 => header::preparing_card(
+                    move || body.get(),
+                    move |(phase, _)| match phase {
+                        Phase::Preparing => header::preparing_card(
                             move || match state.preparing.get() {
                                 Preparing::Working { message, .. } => message,
                                 _ => String::new(),
@@ -153,7 +154,7 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
                             },
                         )
                         .into_any(),
-                        1 => centered_message(
+                        Phase::Failed => centered_message(
                             SidebarIcon::Warning,
                             || "Could not open this item".to_string(),
                             move || match state.preparing.get() {
@@ -162,8 +163,10 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
                             },
                         )
                         .into_any(),
-                        _ => item_view(app, state, open_file.clone(), body_backend.clone())
-                            .into_any(),
+                        Phase::Issue | Phase::Ready => {
+                            item_view(app, state, open_file.clone(), body_backend.clone())
+                                .into_any()
+                        }
                     },
                 )
                 .debug_name("pane-body")

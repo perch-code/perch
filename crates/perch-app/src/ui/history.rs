@@ -31,7 +31,9 @@ pub fn travel(state: AppState, review: ReviewState, backend: &Rc<Backend>, back:
         let Some(item) = place.item.as_deref().and_then(|id| state.item(id)) else {
             continue;
         };
-        review.travel_to(place, |_| super::open_item(state, review, backend, &item));
+        review.travel_to(place, |_| {
+            super::open_item_in_window(state, review, backend, &item);
+        });
         return;
     }
 }
