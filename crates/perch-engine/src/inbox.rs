@@ -207,8 +207,8 @@ pub fn filter_rows_for(
     out
 }
 
-/// What the search box holds, lowercased: `author:` words, as GitHub's
-/// search and so Browse spell them, and the rest as text.
+/// Inbox search treats `author:` and `from:` as the same author filter.
+/// All other words are text terms.
 struct Search {
     /// Logins from `author:rohan` and `author:@rohan`, and the reader's
     /// for `author:@me`. A row passes on any one of them.
@@ -222,7 +222,10 @@ impl Search {
         let mut text: Vec<&str> = Vec::new();
         let query = query.to_lowercase();
         for word in query.split_whitespace() {
-            match word.strip_prefix("author:") {
+            match word
+                .strip_prefix("author:")
+                .or_else(|| word.strip_prefix("from:"))
+            {
                 Some("@me") => authors.push("@me".to_owned()),
                 Some(login) => authors.push(login.trim_start_matches('@').to_string()),
                 None => text.push(word),
@@ -698,8 +701,11 @@ mod tests {
         assert_eq!(ids("rohan compaction"), ["5"], "a login and a title");
         assert_eq!(ids("author:rohan"), ["5"]);
         assert_eq!(ids("Author:@ROH"), ["5"], "any case, as it is typed");
+        assert_eq!(ids("from:roh"), ["5"]);
+        assert_eq!(ids("From:@ROH author:ada"), ["5", "4"]);
         assert_eq!(ids("author:rohan author:ada"), ["5", "4"], "either one");
         assert_eq!(ids("author:@me"), ["3"]);
+        assert_eq!(ids("from:@me race"), ["3"]);
         assert_eq!(
             ids("race author:ada author:reader manifest"),
             ["3"],

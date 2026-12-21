@@ -83,6 +83,8 @@ the search box filters only the results loaded so far.
   (review requested, yours, assigned, or mentioned), or by unread status when
   the inbox has read/unread state (GitHub notifications or local activity rows).
   **Yours** includes items you opened. Sort newest or oldest first.
+  Search for `from:ada` or `author:ada` to find items opened by anyone whose
+  login starts with `ada`. Use `from:@me` to find items you opened.
 - **Worktrees** lists your worktrees. **Recent** lists everything you’ve
   opened. Each view remembers its sort order (last activity, last opened, or
   created). Both have an unread filter.
