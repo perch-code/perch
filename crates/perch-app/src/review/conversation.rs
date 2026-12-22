@@ -4831,6 +4831,21 @@ mod tests {
         assert_eq!(state.composer_draft.get(), "> because\n\n");
     }
 
+    #[test]
+    fn a_thread_without_a_file_omits_the_issue_label() {
+        let (harness, _, _) =
+            app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
+                state.pull_request.set(None);
+                state.issue.set(Some(Arc::new(issue())));
+                let mut thread = thread();
+                thread.anchor = None;
+                state.set_comment_threads(Arc::new(vec![thread]));
+            });
+        let header = find(harness.root_id(), "thread-header").unwrap();
+        assert!(find(header, "Label: \"Perch only\"").is_some());
+        assert!(find(header, "Label: \"This issue\"").is_none());
+    }
+
     /// Conversation is the home for local threads that have no inline card:
     /// item-level threads, stale anchors, and anchors in another file.
     #[test]

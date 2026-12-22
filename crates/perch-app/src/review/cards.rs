@@ -3627,11 +3627,9 @@ pub fn thread_card(
     })
 }
 
-/// The header across a thread on Conversation: the chevron that folds
-/// the thread, the file it is on, Outdated, Perch only on one of Perch's
-/// own, then Show resolved or Hide resolved on one that is resolved, or
-/// whose finding is fixed or dismissed, and the thread's `...` menu. A
-/// thread about the item as a whole says so where a file would be.
+/// The Conversation thread header shows a file link only for anchored
+/// threads. The chevron, badges and thread controls also appear on
+/// threads about the whole item.
 fn thread_header(
     app: AppState,
     state: ReviewState,
@@ -3643,13 +3641,7 @@ fn thread_header(
     let origin = thread.origin;
     let location = match thread.anchor.clone() {
         Some(anchor) => path_link(state, open_file, anchor).into_any(),
-        None => Label::derived(move || format!("This {}", threads::subject_word(state)))
-            .style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .color(theme::fg_muted())
-                    .selectable(false)
-            })
-            .into_any(),
+        None => absent(),
     };
     let (chevron_id, toggle_id, open_id) =
         (thread.id.clone(), thread.id.clone(), thread.id.clone());
