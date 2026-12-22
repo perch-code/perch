@@ -6502,6 +6502,71 @@ mod window {
         assert_eq!(state.composer.get().and_then(|c| c.anchor), Some(anchor));
     }
 
+    #[test]
+    fn returning_to_a_restored_code_composer_from_conversation_focuses_it() {
+        let (mut harness, state) = harness();
+        let choice = (
+            perch_agent::Backend::ClaudeCode,
+            "sonnet".to_string(),
+            perch_agent::Effort::Medium,
+        );
+        let anchor = perch_core::Anchor {
+            path: "src/x.rs".into(),
+            start_line: 20,
+            line: 20,
+            side: perch_core::Side::Right,
+            commit_sha: "h".into(),
+        };
+        let file = state.file("src/x.rs").unwrap();
+        let mut item = (*state.item.get().unwrap()).clone();
+        item.id = "a".into();
+        state.item.set(Some(Arc::new(item.clone())));
+
+        state.show_tab(ItemTab::Code);
+        state.open_composer(None, Some(anchor.clone()), "draft".into(), choice.clone());
+        state.show_tab(ItemTab::Conversation);
+        harness.rebuild();
+        harness.paint();
+
+        // Switch away and restore the item on Conversation with the Code draft.
+        let mut other = item.clone();
+        other.id = "b".into();
+        state.begin("Opening");
+        state.item.set(Some(Arc::new(other)));
+        state.restore_pane();
+
+        state.begin("Opening");
+        state.item.set(Some(Arc::new(item)));
+        state.restore_pane();
+        state.finish_load("src/x.rs", file);
+        state.ready.set(true);
+        state.set_phase(Phase::Ready);
+        state.composer_autofocus.set(true);
+        for _ in 0..3 {
+            rebuilt(&mut harness);
+        }
+
+        assert_eq!(state.tab.get(), ItemTab::Conversation);
+        assert!(find(
+            harness.root_id(),
+            "Your comment on src/x.rs:20 is open in Code…"
+        )
+        .is_some());
+        assert!(state.composer.get().unwrap().restored);
+        assert!(!state.composer_focused.get());
+
+        // Clicking Conversation's banner / pressing `a` brings the draft back
+        // on Code and focuses the editor.
+        state.ask_on_page(choice);
+        for _ in 0..3 {
+            rebuilt(&mut harness);
+        }
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        assert!(!state.composer.get().unwrap().restored);
+        assert!(state.composer_focused.get());
+        assert_eq!(state.composer_draft.get(), "draft");
+    }
+
     /// A reply in the code has no fill of its own: its bar and pickers
     /// sit on the thread's card, grey on one only Perch has, and only the
     /// box the words go in is white.

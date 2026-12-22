@@ -885,7 +885,9 @@ pub fn view(
                 more(timeline_id);
             }
             if !asked.replace(true)
-                && state.composer.with_untracked(Option::is_none)
+                && state
+                    .composer
+                    .with_untracked(|c| c.as_ref().is_none_or(|c| c.restored))
                 && !state.find_focused.get_untracked()
                 && crate::ui::focused_descendant(cx, page_id.root()).is_none()
             {
@@ -5918,6 +5920,69 @@ mod tests {
     }
 
     #[test]
+    fn back_from_a_pull_request_link_restores_the_issue_reply_and_its_destination() {
+        use crate::backend::Event;
+
+        let (mut harness, app, state) = app_harness();
+        let pull_item = state.item.get().unwrap();
+        let issue = issue();
+        let mut item = Item::new(&issue.repo, issue.updated_at);
+        item.id = "issue".into();
+        item.subject = Some(ItemSubject::Issue(issue.clone()));
+        app.items.set(vec![item.clone(), (*pull_item).clone()]);
+        app.begin_item_review(state, "Reading the issue", &item.id, 42);
+        app.apply_with_review(
+            Event::IssueReady {
+                navigation_id: 42,
+                scope_gen: 1,
+                item: Arc::new(item),
+                issue: Arc::new(issue),
+                comments: Arc::new(discussion().comments),
+                events: Default::default(),
+                offline: false,
+                fetched_at: None,
+            },
+            state,
+        );
+        settle(&mut harness);
+
+        // The editor has more than the quote it opened with.
+        state.composer_autofocus.set(true);
+        let root = harness.root_id();
+        let comment = find(root, "card:comment").unwrap();
+        crate::review::cards::more::pick(&mut harness, comment, "Quote Reply");
+        harness.dispatch_event(key_a());
+        assert_eq!(state.composer_draft.get(), "> Thanks\n\na");
+
+        let navigation_id = resolve_pull_link(app, "https://github.com/criccomini/perch/issues/57");
+        app.apply_with_review(
+            Event::PullRequestReady {
+                navigation_id,
+                item: pull_item,
+                pull_request: Arc::new(pull()),
+            },
+            state,
+        );
+        settle(&mut harness);
+        assert!(state.is_item("wt"));
+        assert!(state.composer.get().is_none());
+        assert!(state.composer_draft.get().is_empty());
+
+        let arrows = find(root, "history arrows").unwrap();
+        click_on(&mut harness, find(arrows, "back").unwrap());
+        settle(&mut harness);
+        assert!(state.is_item("issue"));
+        assert_eq!(state.composer_draft.get(), "> Thanks\n\na");
+        assert!(state.composer.get().unwrap().destination.is_github());
+        assert!(state.composer.get().unwrap().restored);
+        state.composer_box.get().unwrap().request_focus();
+        settle(&mut harness);
+        assert!(!state.composer.get().unwrap().restored);
+        harness.dispatch_event(key_a());
+        assert_eq!(state.composer_draft.get(), "> Thanks\n\naa");
+    }
+
+    #[test]
     fn back_and_forward_restore_each_conversation_after_following_a_link() {
         use crate::backend::Event;
 
@@ -5927,6 +5992,15 @@ mod tests {
         let root = harness.root_id();
         let top = column_top(root);
         click_on(&mut harness, find(root, "description-more").unwrap());
+        // Back should return to the link even with a draft above the timeline.
+        state.composer_autofocus.set(true);
+        state.open_composer(
+            None,
+            None,
+            "A thought".into(),
+            crate::review::threads::defaults(app),
+        );
+        settle(&mut harness);
         to_end(&mut harness);
         let c = find(root, "conversation")
             .unwrap()
@@ -5987,6 +6061,8 @@ mod tests {
         assert!(state.is_item("wt"));
         assert!(state.focus_card.get().is_none());
         assert_eq!(column_top(root), first_top);
+        assert_eq!(state.composer_draft.get(), "A thought");
+        assert!(!state.composer_focused.get(), "the draft is off screen");
         assert!(shown(&harness, "Show less"));
         assert_eq!(timeline_cards(&harness), LONG + 5);
 

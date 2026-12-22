@@ -2755,7 +2755,7 @@ impl Snippet {
                 id.scroll_to(None);
                 id.request_focus();
             } else if state.composer_in_code() {
-                state.show_tab(ItemTab::Code);
+                state.focus_code_composer();
             }
             return;
         }

@@ -75,10 +75,17 @@ pub enum ReviewPopoverTab {
     Agents,
 }
 
+/// Unsent text or verdict in the Review popover, kept per item while the
+/// reader navigates away and comes back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewDraft {
+    body: String,
+    event: PullReviewEvent,
+}
+
 /// An item's pane as it was left: which of Conversation and Code was
 /// showing, the file tabs, the files shown whole, where the reader was on
-/// each tab. The item opens on it again; the first time, on Conversation
-/// alone.
+/// each tab, and any unsent text in the composer or Review popover.
 #[derive(Debug, Clone)]
 pub struct Pane {
     tab: ItemTab,
@@ -88,6 +95,9 @@ pub struct Pane {
     conversation_scroll: f64,
     conversation_unbuilt: usize,
     description_expanded: bool,
+    composer: Option<(Composer, String)>,
+    composer_close_reason: perch_core::IssueCloseReason,
+    review_draft: Option<ReviewDraft>,
     file_places: HashMap<String, FilePlace>,
     code_seen: bool,
 }
@@ -102,6 +112,9 @@ impl Default for Pane {
             conversation_scroll: 0.0,
             conversation_unbuilt: usize::MAX,
             description_expanded: false,
+            composer: None,
+            composer_close_reason: Default::default(),
+            review_draft: None,
             file_places: HashMap::new(),
             code_seen: false,
         }
@@ -960,8 +973,6 @@ pub struct Composer {
     /// since the picker lists models and config says whose each is, or
     /// GitHub.
     pub destination: Destination,
-    /// A question to start with, when a failed run is retried.
-    pub draft: String,
     /// The draft message this composer replaces, when one is being
     /// edited in place; sending writes its body rather than a new one.
     pub editing: Option<String>,
@@ -970,6 +981,9 @@ pub struct Composer {
     /// thing with a new draft. In the composer rather than beside it so
     /// opening is one write.
     pub opening: u64,
+    /// A draft restored with its pane leaves the scroll and keyboard
+    /// to the page. An explicit open or move brings the editor into view.
+    pub(super) restored: bool,
     /// Ask or Work, where the item allows Work; see `composer_mode`.
     pub mode: perch_core::RunMode,
     /// Where a new thread's lines were picked, when that was a diff GitHub
@@ -1746,8 +1760,8 @@ pub struct ReviewState {
     /// True while the composer's text box has the keyboard, so `a` stands
     /// down.
     pub composer_focused: RwSignal<bool>,
-    /// What is in the composer's box, so Escape can tell an empty one
-    /// from one with a question in it.
+    /// The editor's current text. Kept separately so typing doesn't
+    /// rebuild views that depend on the composer.
     pub composer_draft: RwSignal<String>,
     /// Whether a composer takes the keyboard when it opens. On, except in
     /// the headless tests, which drive the keys through the window and
@@ -2715,6 +2729,42 @@ impl ReviewState {
         else {
             return;
         };
+        // A comment already on its way can post while the reader is away.
+        // Only keep text they can still edit.
+        let composer = self.composer.get_untracked().and_then(|composer| {
+            let draft = self.composer_draft.get_untracked();
+            if draft.trim().is_empty()
+                || floem::reactive::Effect::untrack(|| self.posting_from(composer.opening))
+            {
+                return None;
+            }
+            Some((composer, draft))
+        });
+        let composer_close_reason = if self
+            .posting
+            .with_untracked(|p| p.as_ref().is_some_and(|p| p.closing))
+        {
+            Default::default()
+        } else {
+            self.composer_close_reason.get_untracked()
+        };
+        // A review already on its way can submit while the reader is away.
+        // Only keep an unsent summary or verdict they can still edit.
+        let review_draft = if self.submit_review_pending.with_untracked(Option::is_some)
+            || self.submit_review_summary_posted.get_untracked()
+        {
+            None
+        } else {
+            let body = self.submit_review_draft.get_untracked();
+            let body = if body.trim().is_empty() {
+                String::new()
+            } else {
+                body
+            };
+            let event = self.submit_review_event.get_untracked();
+            (!body.is_empty() || event != PullReviewEvent::Comment)
+                .then_some(ReviewDraft { body, event })
+        };
         let pane = Pane {
             tab: self.tab.get_untracked(),
             tabs: self.tabs.get_untracked(),
@@ -2723,6 +2773,9 @@ impl ReviewState {
             conversation_scroll: self.conversation_scroll.get_untracked(),
             conversation_unbuilt: self.conversation_unbuilt.get_untracked(),
             description_expanded: self.description_expanded.get_untracked(),
+            composer,
+            composer_close_reason,
+            review_draft,
             file_places: self.file_places.get_untracked(),
             code_seen: self.code_seen.get_untracked(),
         };
@@ -2736,12 +2789,13 @@ impl ReviewState {
     /// active one first, which are loading as it returns: the caller asks
     /// the backend for them.
     pub fn restore_pane(&self) -> Vec<String> {
-        let pane = self
+        let id = self
             .item
-            .with_untracked(|i| {
-                i.as_ref()
-                    .and_then(|i| self.panes.with_untracked(|panes| panes.get(&i.id).cloned()))
-            })
+            .with_untracked(|i| i.as_ref().map(|i| i.id.clone()));
+        let pane = id
+            .as_ref()
+            .and_then(|id| self.panes.try_update(|panes| panes.remove(id)))
+            .flatten()
             .unwrap_or_default();
         let mut paths: Vec<String> = pane.tabs.iter().map(|t| t.path.clone()).collect();
         if let Some(at) = pane
@@ -2764,6 +2818,25 @@ impl ReviewState {
             self.conversation_scroll.set(pane.conversation_scroll);
             self.conversation_unbuilt.set(pane.conversation_unbuilt);
             self.description_expanded.set(pane.description_expanded);
+            if let Some((mut composer, draft)) = pane.composer {
+                composer.restored = true;
+                // A snippet editor's fallback to the page composer only runs on
+                // unmount; restoring into Conversation's composer directly keeps
+                // line drafts visible even if the host snippet is folded or gone.
+                composer.snippet = None;
+                let thread_id = composer.thread_id.clone();
+                self.composer_draft.set(draft);
+                self.composer.set(Some(composer));
+                if let Some(thread_id) = thread_id {
+                    self.ensure_composer_thread_visible(&thread_id);
+                }
+            }
+            self.composer_close_reason.set(pane.composer_close_reason);
+            if let Some(review_draft) = pane.review_draft {
+                self.submit_review_draft.set(review_draft.body);
+                self.submit_review_event.set(review_draft.event);
+                self.submit_review_generation.update(|n| *n += 1);
+            }
             self.file_places.set(pane.file_places);
             self.code_seen.set(pane.code_seen);
             self.tree_wanted.set(false);
@@ -2774,9 +2847,6 @@ impl ReviewState {
         });
         // Back or Forward opened the item for a place on it: there, over
         // the pane as it was left.
-        let id = self
-            .item
-            .with_untracked(|i| i.as_ref().map(|i| i.id.clone()));
         if let Some(place) = self.arrival.get_untracked().filter(|p| p.item == id) {
             self.arrival.set(None);
             self.go_to_spot(place.spot);
@@ -5416,6 +5486,7 @@ impl ReviewState {
             if arrived || self.comment_threads.with_untracked(|cur| *cur != threads) {
                 self.comment_threads.set(threads);
             }
+            self.reconcile_composer_for_threads();
         });
     }
 
@@ -5904,7 +5975,7 @@ impl ReviewState {
         editing: Option<String>,
         snippet: Option<SnippetLine>,
     ) {
-        self.composer_draft.set(draft.clone());
+        self.composer_draft.set(draft);
         // A confirm or a refusal was about the composer this replaces.
         self.composer_confirming.set(false);
         self.composer_error.set(None);
@@ -5927,8 +5998,8 @@ impl ReviewState {
                 thread_id,
                 anchor,
                 destination,
-                draft,
                 opening,
+                restored: false,
                 editing,
                 mode,
                 picked,
@@ -5998,6 +6069,99 @@ impl ReviewState {
             self.composer.update(|c| {
                 if let Some(c) = c {
                     c.on_page = on_page;
+                    c.restored = false;
+                }
+            });
+        }
+    }
+
+    /// Unfold a thread on Conversation and expand its card in Code so a
+    /// restored composer inside it stays visible even if the thread was
+    /// resolved, settled, or folded while away.
+    fn ensure_composer_thread_visible(&self, thread_id: &str) {
+        self.expand_card(&CardId::Thread(thread_id.to_string()));
+        if floem::reactive::Effect::untrack(|| self.is_settled(thread_id))
+            && !self
+                .shown_resolved
+                .with_untracked(|s| s.contains(thread_id))
+        {
+            self.shown_resolved.update(|s| {
+                s.insert(thread_id.to_string());
+            });
+        }
+        if self
+            .folded_threads
+            .with_untracked(|f| f.contains(thread_id))
+        {
+            self.folded_threads.update(|f| {
+                f.remove(thread_id);
+            });
+        }
+    }
+
+    /// Reconcile a thread-scoped composer against the live thread list:
+    /// close it if its host thread or edited message disappeared, and
+    /// unfold a restored thread that arrived resolved or outdated.
+    fn reconcile_composer_for_threads(&self) {
+        if self.historical_review.with_untracked(Option::is_some) {
+            return;
+        }
+        let Some((thread_id, editing, restored)) = self.composer.with_untracked(|c| {
+            let c = c.as_ref()?;
+            let thread_id = c.thread_id.clone()?;
+            Some((thread_id, c.editing.clone(), c.restored))
+        }) else {
+            return;
+        };
+        let found = self.comment_threads.with_untracked(|threads| {
+            threads.iter().find(|t| t.id == thread_id).map(|thread| {
+                editing
+                    .as_deref()
+                    .is_none_or(|msg| thread.messages.iter().any(|m| m.id == msg))
+            })
+        });
+        match found {
+            Some(true) if restored => self.ensure_composer_thread_visible(&thread_id),
+            Some(true) => {}
+            Some(false) | None => self.close_composer(),
+        }
+    }
+
+    /// Close an in-place edit composer once the item's comments or
+    /// discussion have arrived if its target no longer exists.
+    pub(crate) fn reconcile_composer_for_comments(&self) {
+        let Some(target) = self.composer.with_untracked(|c| {
+            let c = c.as_ref()?;
+            if c.thread_id.is_some() {
+                return None;
+            }
+            c.editing.clone()
+        }) else {
+            return;
+        };
+        let loaded = self.issue.with_untracked(Option::is_some)
+            || self.discussion.with_untracked(Option::is_some);
+        if loaded && self.github_comment_place(&target).is_none() {
+            self.close_composer();
+        }
+    }
+
+    /// Switch to Code and clear any restored flag so the inline composer
+    /// takes keyboard focus as it does when freshly opened.
+    pub(crate) fn focus_code_composer(&self) {
+        self.clear_composer_restored();
+        self.show_tab(ItemTab::Code);
+    }
+
+    /// Mark a restored composer as active once the reader engages with it.
+    pub(crate) fn clear_composer_restored(&self) {
+        if self
+            .composer
+            .with_untracked(|c| c.as_ref().is_some_and(|c| c.restored))
+        {
+            self.composer.update(|c| {
+                if let Some(c) = c {
+                    c.restored = false;
                 }
             });
         }
@@ -6008,7 +6172,7 @@ impl ReviewState {
     /// its draft away for a new one.
     pub fn ask_on_page(&self, defaults: AgentChoice) {
         if self.composer_in_code_untracked() {
-            self.show_tab(ItemTab::Code);
+            self.focus_code_composer();
             return;
         }
         self.open_composer(None, None, String::new(), defaults);
@@ -6460,6 +6624,15 @@ impl ReviewState {
             .with_untracked(|was| *was != duplicates)
         {
             self.duplicate_findings.set(duplicates);
+        }
+        if let Some(thread_id) = self.composer.with_untracked(|c| {
+            c.as_ref()
+                .filter(|c| c.restored)
+                .and_then(|c| c.thread_id.clone())
+        }) {
+            if floem::reactive::Effect::untrack(|| self.is_settled(&thread_id)) {
+                self.ensure_composer_thread_visible(&thread_id);
+            }
         }
     }
 
@@ -8501,6 +8674,277 @@ mod tests {
         assert_eq!(
             state.file_places.with(|p| p.get("src/y.rs").copied()),
             Some(place(88.0))
+        );
+    }
+
+    #[test]
+    fn each_item_keeps_its_unsent_composer_even_without_a_cached_page() {
+        let state = ReviewState::new();
+        let open = |id: &str| {
+            let mut item = Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
+            item.id = id.into();
+            state.begin("Opening");
+            state.item.set(Some(Arc::new(item)));
+            state.restore_pane();
+        };
+
+        open("a");
+        state.open_composer_with(None, None, "Looks good".into(), Destination::GitHub, None);
+        state.composer_confirming.set(true);
+
+        open("b");
+        state.open_composer(Some("thread".into()), None, String::new(), opus_high());
+        state.set_composer_mode(perch_core::RunMode::Work);
+        state.composer_draft.set("Check this line\n".into());
+
+        open("a");
+        assert_eq!(state.composer_draft.get(), "Looks good");
+        assert!(!state.composer_confirming.get());
+        state.start_posting(1, "Looks good".into());
+
+        open("b");
+        let follow_up = state.composer.get().unwrap();
+        assert_eq!(follow_up.thread_id.as_deref(), Some("thread"));
+        assert_eq!(follow_up.destination, Destination::agent(opus_high()));
+        assert_eq!(follow_up.mode, perch_core::RunMode::Work);
+        assert_eq!(state.composer_draft.get(), "Check this line\n");
+        state.close_composer();
+
+        open("a");
+        assert!(state.composer.get().is_none(), "already posting");
+        open("b");
+        assert!(state.composer.get().is_none(), "discarded");
+    }
+
+    #[test]
+    fn whitespace_only_drafts_are_discarded_and_snippet_drafts_restore_to_page_composer() {
+        use perch_core::Side;
+
+        let state = ReviewState::new();
+        let open = |id: &str| {
+            let mut item = Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
+            item.id = id.into();
+            state.begin("Opening");
+            state.item.set(Some(Arc::new(item)));
+            state.restore_pane();
+        };
+
+        // Whitespace-only text is not kept across item switches.
+        open("a");
+        state.open_composer_with(None, None, "  \n\t ".into(), Destination::GitHub, None);
+        open("b");
+        open("a");
+        assert!(state.composer.get().is_none());
+        assert!(state.composer_draft.get().is_empty());
+
+        // A snippet draft degrades to Conversation's page composer on restore,
+        // still anchored to the same line.
+        let anchor = Anchor {
+            path: "src/x.rs".into(),
+            start_line: 12,
+            line: 12,
+            side: Side::Right,
+            commit_sha: "h".into(),
+        };
+        state.open_snippet_composer(
+            anchor.clone(),
+            SnippetLine {
+                host_thread: "gh-1".into(),
+                row: 4,
+                from_hunk: true,
+            },
+            opus_high(),
+        );
+        state.composer_draft.set("Check bounds".into());
+        assert!(state.composer.get().unwrap().snippet.is_some());
+
+        open("b");
+        open("a");
+        let restored = state.composer.get().unwrap();
+        assert!(restored.snippet.is_none());
+        assert_eq!(restored.anchor, Some(anchor));
+        assert_eq!(state.composer_draft.get(), "Check bounds");
+    }
+
+    #[test]
+    fn restored_thread_and_edit_composers_unfold_or_close_when_targets_change() {
+        use perch_core::Side;
+
+        let state = ReviewState::new();
+        let open = |id: &str| {
+            let mut item = Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
+            item.id = id.into();
+            state.begin("Opening");
+            state.item.set(Some(Arc::new(item)));
+            state.restore_pane();
+        };
+
+        // A follow-up on a thread that got resolved and folded while away
+        // unfolds when the thread list arrives.
+        let mut thread = github_thread(10, 3, Side::Right, "2026-09-18T10:00:00Z", 0);
+        let thread_id = thread.id.clone();
+        open("a");
+        state.set_comment_threads(Arc::new(vec![thread.clone()]));
+        state.open_composer(
+            Some(thread_id.clone()),
+            thread.anchor.clone(),
+            "Still worth checking".into(),
+            opus_high(),
+        );
+        state.toggle_fold(&thread_id);
+        assert!(state.is_folded(&thread_id));
+
+        open("b");
+        open("a");
+        thread.resolved = true;
+        state.set_comment_threads(Arc::new(vec![thread.clone()]));
+        assert!(state.composer.get().is_some());
+        assert_eq!(state.composer_draft.get(), "Still worth checking");
+        assert!(!state.is_folded(&thread_id));
+        assert!(!state.is_collapsed(&CardId::Thread(thread_id.clone())));
+
+        // If the edited message disappears from its thread, close the composer.
+        let msg_id = thread.messages[0].id.clone();
+        state.open_composer_with(
+            Some(thread_id.clone()),
+            thread.anchor.clone(),
+            "Edited".into(),
+            Destination::GitHub,
+            Some(msg_id),
+        );
+        open("b");
+        open("a");
+        let mut replaced = thread.clone();
+        replaced.messages[0].id = "other-msg".into();
+        state.set_comment_threads(Arc::new(vec![replaced]));
+        assert!(state.composer.get().is_none());
+        assert!(state.composer_draft.get().is_empty());
+
+        // If the host thread itself disappears, close the follow-up composer.
+        state.set_comment_threads(Arc::new(vec![thread.clone()]));
+        state.open_composer(
+            Some(thread_id.clone()),
+            thread.anchor.clone(),
+            "Follow up".into(),
+            opus_high(),
+        );
+        open("b");
+        open("a");
+        state.set_comment_threads(Arc::new(vec![]));
+        assert!(state.composer.get().is_none());
+        assert!(state.composer_draft.get().is_empty());
+
+        // An in-place comment edit closes when its comment disappears from
+        // the discussion, and stays open while the comment is present.
+        let comment = perch_core::IssueComment {
+            id: 1,
+            user: "octocat".into(),
+            user_avatar_url: String::new(),
+            body: "Original".into(),
+            created_at: "2026-09-18T10:00:00Z".parse().unwrap(),
+            updated_at: None,
+            html_url: String::new(),
+            remote_id: Some(perch_core::RemoteId::new("gh:ic:1")),
+            handle: None,
+            viewer_can_update: true,
+            viewer_can_delete: false,
+            reactions: Default::default(),
+        };
+        let with_comment = perch_core::Discussion {
+            comments: vec![comment],
+            ..Default::default()
+        };
+        state.discussion.set(Some(Arc::new(with_comment.clone())));
+        state.open_composer_with(
+            None,
+            None,
+            "Revised".into(),
+            Destination::GitHub,
+            Some("gh:ic:1".into()),
+        );
+        open("b");
+        open("a");
+        state.discussion.set(Some(Arc::new(with_comment)));
+        state.reconcile_composer_for_comments();
+        assert_eq!(state.composer_draft.get(), "Revised");
+
+        state
+            .discussion
+            .set(Some(Arc::new(perch_core::Discussion::default())));
+        state.reconcile_composer_for_comments();
+        assert!(state.composer.get().is_none());
+        assert!(state.composer_draft.get().is_empty());
+    }
+
+    #[test]
+    fn each_item_keeps_its_review_draft_and_close_reason_across_navigation() {
+        use perch_core::{IssueCloseReason, PullReviewEvent};
+
+        let state = ReviewState::new();
+        let open = |id: &str| {
+            let mut item = Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
+            item.id = id.into();
+            state.begin("Opening");
+            state.item.set(Some(Arc::new(item)));
+            state.restore_pane();
+        };
+
+        open("a");
+        state.submit_review_draft.set("Needs tests".into());
+        state
+            .submit_review_event
+            .set(PullReviewEvent::RequestChanges);
+        state
+            .composer_close_reason
+            .set(IssueCloseReason::Duplicate(1387));
+
+        open("b");
+        assert!(state.submit_review_draft.get().is_empty());
+        assert_eq!(state.submit_review_event.get(), PullReviewEvent::Comment);
+        assert_eq!(
+            state.composer_close_reason.get(),
+            IssueCloseReason::Completed
+        );
+        // Whitespace-only summary with a non-default verdict keeps the verdict
+        // without the whitespace; an in-flight review is not restored.
+        state.submit_review_draft.set("   ".into());
+        state.submit_review_event.set(PullReviewEvent::Approve);
+
+        open("a");
+        assert_eq!(state.submit_review_draft.get(), "Needs tests");
+        assert_eq!(
+            state.submit_review_event.get(),
+            PullReviewEvent::RequestChanges
+        );
+        assert_eq!(
+            state.composer_close_reason.get(),
+            IssueCloseReason::Duplicate(1387)
+        );
+        state.begin_submit_review(9);
+        state.start_closing(10, String::new());
+
+        open("b");
+        assert!(state.submit_review_draft.get().is_empty());
+        assert_eq!(state.submit_review_event.get(), PullReviewEvent::Approve);
+
+        open("a");
+        assert!(state.submit_review_draft.get().is_empty());
+        assert_eq!(state.submit_review_event.get(), PullReviewEvent::Comment);
+        assert_eq!(
+            state.composer_close_reason.get(),
+            IssueCloseReason::Completed
         );
     }
 

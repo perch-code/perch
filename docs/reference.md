@@ -253,6 +253,11 @@ Choose a model to ask a private question or the repository’s forge to reach
 the author. A line comment becomes a review draft. At the bottom of
 Conversation, a forge comment posts when you confirm.
 
+If you follow a link or switch items, Perch keeps your unsent composer text,
+the destination you chose, and any unsent review summary or verdict. Return to
+the item in the same window to continue writing. Click **×** in the composer to
+discard composer text.
+
 Type `@` to mention a participant, another repository user, or a file, in that
 order. Your own account is excluded. Move with the arrows or `Ctrl-N` and
 `Ctrl-P`, select with Enter or Tab, or dismiss with Escape. People appear as

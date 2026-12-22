@@ -2701,6 +2701,7 @@ impl AppState {
                 if fresh {
                     review.files_reload.set(review.restore_pane());
                 }
+                review.reconcile_composer_for_comments();
                 review.ready.set(true);
                 review.set_phase(Phase::Issue);
             }
@@ -3406,6 +3407,7 @@ impl AppState {
                     );
                     review.issue_comments.set(comments);
                     review.issue_events.set(events);
+                    review.reconcile_composer_for_comments();
                     if let Some(at) = fetched_at {
                         review.fetched_at.set(Some(at));
                     }
@@ -3495,6 +3497,7 @@ impl AppState {
                     review
                         .discussion
                         .set(Some(review.with_submitted_reviews(discussion)));
+                    review.reconcile_composer_for_comments();
                     if let Some(at) = fetched_at {
                         review.fetched_at.set(Some(at));
                     }
