@@ -688,13 +688,25 @@ pub fn zoom() -> f64 {
     display().zoom
 }
 
-/// Where floem puts the red traffic light's top-left corner, in the
-/// window's unscaled points. The lights are native and do not zoom, so
-/// they are placed to sit where the zoomed strip draws its lane: 16px in,
-/// centred on the title strip's height. They are 14pt tall.
-pub fn traffic_lights_offset() -> (f64, f64) {
-    let zoom = zoom();
-    (16.0 * zoom.max(1.0), TITLEBAR_HEIGHT / 2.0 * zoom - 7.0)
+/// Both the native title bar and floem's button constraints use window
+/// points. The strip scales with the UI while the buttons stay 14pt tall.
+pub struct WindowedTitlebar {
+    pub height: f64,
+    leading: f64,
+}
+
+impl WindowedTitlebar {
+    pub fn new(zoom: f64) -> Self {
+        Self {
+            height: TITLEBAR_HEIGHT * zoom,
+            leading: 16.0 * zoom.max(1.0),
+        }
+    }
+
+    /// Top-left corner of the close button, relative to the strip.
+    pub fn traffic_lights_offset(&self) -> (f64, f64) {
+        (self.leading, (self.height - 14.0) / 2.0)
+    }
 }
 
 /// The height macOS gives its standard title bar (`NSTitlebarView`) without a
@@ -1527,6 +1539,21 @@ mod tests {
             code_font_size(),
             perch_core::config::DisplayConfig::default().code_font_size
         );
+    }
+
+    #[test]
+    fn windowed_titlebar_contains_the_traffic_lights_at_every_zoom() {
+        for (zoom, height, left, top) in [
+            (0.75, 42.0, 16.0, 14.0),
+            (1.0, 56.0, 16.0, 21.0),
+            (1.25, 70.0, 20.0, 28.0),
+            (2.0, 112.0, 32.0, 49.0),
+        ] {
+            let bar = WindowedTitlebar::new(zoom);
+            assert_eq!(bar.height, height);
+            assert_eq!(bar.traffic_lights_offset(), (left, top));
+            assert_eq!(bar.height - top - 14.0, top);
+        }
     }
 
     #[test]

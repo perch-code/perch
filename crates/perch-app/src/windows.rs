@@ -947,7 +947,7 @@ fn view(start: WindowStart, frame: Rect, run_launch_hooks: bool) -> impl IntoVie
     let init_watch_timer = Rc::new(Cell::new(Some(floem::action::exec_after(
         Duration::ZERO,
         move |_| {
-            ensure_full_screen_watch(raise_id, full_screen, &init_watch);
+            sync_traffic_lights(raise_id, full_screen, &init_watch);
         },
     ))));
     let focus_watch = full_screen_watch.clone();
@@ -985,7 +985,6 @@ fn view(start: WindowStart, frame: Rect, run_launch_hooks: bool) -> impl IntoVie
                 app.focused.set(Some(raise_id));
                 save_windows();
             }
-            ensure_full_screen_watch(raise_id, full_screen, &focus_watch);
             sync_traffic_lights(raise_id, full_screen, &focus_watch);
         })
         .on_event_cont(floem::event::listener::WindowCloseRequested, {
@@ -1594,10 +1593,11 @@ fn config(saved: Option<&str>) -> (WindowConfig, Rect) {
             // macOS's 14pt width, so the three span 54px. The Codex-shaped
             // navigation leaves 16px at the window edge and centres the
             // lights in its 56px title strip, both zoomed.
+            let bar = crate::theme::WindowedTitlebar::new(crate::theme::zoom());
             mac.full_size_content_view(true)
                 .transparent_title_bar(true)
                 .hide_title(true)
-                .traffic_lights_offset(crate::theme::traffic_lights_offset())
+                .traffic_lights_offset(bar.traffic_lights_offset())
         });
     (config, frame)
 }
@@ -1750,14 +1750,12 @@ fn can_save_frame(_view: floem::ViewId) -> bool {
     true
 }
 
-/// Observes macOS full-screen transitions for one window so its traffic
-/// lights and top-bar lane follow AppKit's chrome.
+/// Keeps one window's traffic lights and top-bar lane in sync with AppKit.
 ///
 /// floem pins the traffic lights with Auto Layout constraints on
 /// `NSTitlebarView` for Perch's 56pt windowed strip. In native full screen,
-/// AppKit moves that same view into a 28pt opaque title bar that slides down
-/// beneath the menu bar; leaving the windowed offset pushed the buttons across
-/// its bottom border, and Perch's top bar no longer holds them.
+/// AppKit moves that view into a shorter, opaque title bar that slides down
+/// beneath the menu bar. Give it back its native height before the move.
 #[cfg(target_os = "macos")]
 struct FullScreenWatch {
     observers: Vec<
@@ -1768,8 +1766,8 @@ struct FullScreenWatch {
 
 #[cfg(target_os = "macos")]
 impl FullScreenWatch {
-    fn in_transition(&self) -> bool {
-        self.transition_started
+    fn in_transition(started: &Cell<Option<std::time::Instant>>) -> bool {
+        started
             .get()
             .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
     }
@@ -1781,7 +1779,8 @@ impl FullScreenWatch {
         use objc2::runtime::AnyObject;
         use objc2_app_kit::{
             NSWindow, NSWindowDidEnterFullScreenNotification,
-            NSWindowDidExitFullScreenNotification, NSWindowWillEnterFullScreenNotification,
+            NSWindowDidExitFullScreenNotification, NSWindowDidResizeNotification,
+            NSWindowStyleMask, NSWindowWillEnterFullScreenNotification,
             NSWindowWillExitFullScreenNotification,
         };
         use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
@@ -1795,7 +1794,7 @@ impl FullScreenWatch {
                 if objc2::MainThreadMarker::new().is_none() {
                     return;
                 }
-                // SAFETY: AppKit posts NSWindow full-screen notifications
+                // SAFETY: AppKit posts window resize and full-screen notifications
                 // synchronously on the main thread with a live notification.
                 let Some(window) = (unsafe { note.as_ref() })
                     .object()
@@ -1819,11 +1818,19 @@ impl FullScreenWatch {
 
         let will_enter = {
             let transition = transition_started.clone();
+            // Capture this before the first windowed layout. Only the height
+            // survives a resize, and AppKit can replace the views themselves.
+            let native_height = traffic_light_container(window)
+                .map(|container| container.frame().size.height)
+                .filter(|height| *height > 0.0)
+                .unwrap_or(crate::theme::NATIVE_TITLEBAR_HEIGHT);
             observe(
                 unsafe { NSWindowWillEnterFullScreenNotification },
-                Box::new(move |_| {
+                Box::new(move |window| {
                     transition.set(Some(std::time::Instant::now()));
                     set_full_screen(full_screen, true);
+                    resize_titlebar(window, native_height);
+                    apply_traffic_lights(window, true);
                 }),
             )
         };
@@ -1842,10 +1849,9 @@ impl FullScreenWatch {
             let transition = transition_started.clone();
             observe(
                 unsafe { NSWindowWillExitFullScreenNotification },
-                Box::new(move |window| {
+                Box::new(move |_| {
                     transition.set(Some(std::time::Instant::now()));
                     set_full_screen(full_screen, false);
-                    apply_traffic_lights(window, false);
                 }),
             )
         };
@@ -1861,8 +1867,23 @@ impl FullScreenWatch {
             )
         };
 
+        let resized = {
+            let transition = transition_started.clone();
+            observe(
+                unsafe { NSWindowDidResizeNotification },
+                Box::new(move |window| {
+                    // AppKit resets the container's frame during live resize.
+                    if !Self::in_transition(&transition)
+                        && !window.styleMask().contains(NSWindowStyleMask::FullScreen)
+                    {
+                        apply_traffic_lights(window, false);
+                    }
+                }),
+            )
+        };
+
         Self {
-            observers: vec![will_enter, did_enter, will_exit, did_exit],
+            observers: vec![will_enter, did_enter, will_exit, did_exit, resized],
             transition_started,
         }
     }
@@ -1896,53 +1917,9 @@ fn set_full_screen(signal: RwSignal<bool>, value: bool) {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn ensure_full_screen_watch(
-    view: floem::ViewId,
-    full_screen: RwSignal<bool>,
-    slot: &RefCell<Option<FullScreenWatch>>,
-) {
-    if slot.borrow().is_some() {
-        return;
-    }
-    let Some(id) = view.window_id() else { return };
-    use floem::window::WindowIdExt;
-    use objc2_app_kit::{NSView, NSWindowStyleMask};
-    use raw_window_handle::RawWindowHandle;
-
-    id.with_window_handle(|handle| {
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        // The borrowed handle keeps its NSView valid for this callback on the UI thread.
-        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let Some(window) = view.window() else { return };
-        let watch = FullScreenWatch::install(&window, full_screen);
-        let is_full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
-        set_full_screen(full_screen, is_full);
-        apply_traffic_lights(&window, is_full);
-        *slot.borrow_mut() = Some(watch);
-    });
-}
-
-#[cfg(not(target_os = "macos"))]
-fn ensure_full_screen_watch(
-    _view: floem::ViewId,
-    _full_screen: RwSignal<bool>,
-    _slot: &RefCell<Option<FullScreenWatch>>,
-) {
-}
-
-/// Keep the traffic lights' layout constraints and hover tracking rectangles
-/// aligned with whether the window is in full screen.
-///
-/// floem moves the lights with layout constraints, which take effect at the
-/// title bar's next layout. The rectangle that shows their glyphs under the
-/// pointer is taken from where the lights are when AppKit last asked, and
-/// moving a button does not make it ask again. A window opened while Perch
-/// is already in front, as a click on the Dock icon opens one, is asked
-/// before that layout, so its glyphs showed up and to the left of the
-/// lights, where macOS would have put them.
+/// A window opened from the Dock can become key before floem's constraints
+/// take effect. Refresh tracking on focus and again on the first event loop
+/// turn, regardless of which one installed the observers.
 #[cfg(target_os = "macos")]
 fn sync_traffic_lights(
     view: floem::ViewId,
@@ -1952,7 +1929,7 @@ fn sync_traffic_lights(
     if watch
         .borrow()
         .as_ref()
-        .is_some_and(FullScreenWatch::in_transition)
+        .is_some_and(|watch| FullScreenWatch::in_transition(&watch.transition_started))
     {
         return;
     }
@@ -1968,6 +1945,9 @@ fn sync_traffic_lights(
         // The borrowed handle keeps its NSView valid for this callback on the UI thread.
         let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
         let Some(window) = view.window() else { return };
+        watch
+            .borrow_mut()
+            .get_or_insert_with(|| FullScreenWatch::install(&window, full_screen));
         let is_full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
         set_full_screen(full_screen, is_full);
         apply_traffic_lights(&window, is_full);
@@ -1975,10 +1955,61 @@ fn sync_traffic_lights(
 }
 
 #[cfg(target_os = "macos")]
+fn traffic_light_container(
+    window: &objc2_app_kit::NSWindow,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
+    let close = window.standardWindowButton(objc2_app_kit::NSWindowButton::CloseButton)?;
+    // SAFETY: the live window owns the button and its ancestors on the UI thread.
+    unsafe { close.superview()?.superview() }
+}
+
+/// The container's frame is in its parent's coordinates. Anchor it to
+/// the current top edge even when AppKit has reset its position on resize.
+#[cfg(any(target_os = "macos", test))]
+fn titlebar_y(parent: std::ops::Range<f64>, flipped: bool, height: f64) -> f64 {
+    if flipped {
+        parent.start
+    } else {
+        parent.end - height
+    }
+}
+
+/// The buttons can draw outside the native title bar, but AppKit still
+/// tracks the pointer in that bar's geometry. Fit it to the whole strip.
+#[cfg(target_os = "macos")]
+fn resize_titlebar(window: &objc2_app_kit::NSWindow, height: f64) {
+    let Some(container) = traffic_light_container(window) else {
+        return;
+    };
+    // SAFETY: the window owns these views on the UI thread. If the container
+    // is missing and we reached the root frame view, leave it alone.
+    let Some(parent) = (unsafe { container.superview() }) else {
+        return;
+    };
+    let bounds = parent.bounds();
+    let y = titlebar_y(
+        bounds.origin.y..bounds.origin.y + bounds.size.height,
+        parent.isFlipped(),
+        height,
+    );
+    let mut frame = container.frame();
+    if frame.size.height != height || frame.origin.y != y {
+        frame.origin.y = y;
+        frame.size.height = height;
+        container.setFrame(frame);
+        container.layoutSubtreeIfNeeded();
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn apply_traffic_lights(window: &objc2_app_kit::NSWindow, full_screen: bool) {
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSLayoutAttribute, NSLayoutConstraint, NSLayoutRelation, NSWindowButton};
 
+    let windowed = crate::theme::WindowedTitlebar::new(crate::theme::zoom());
+    if !full_screen {
+        resize_titlebar(window, windowed.height);
+    }
     let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else {
         return;
     };
@@ -1988,7 +2019,7 @@ fn apply_traffic_lights(window: &objc2_app_kit::NSWindow, full_screen: bool) {
     let (leading, top) = if full_screen {
         crate::theme::full_screen_traffic_lights_offset(bar.bounds().size.height)
     } else {
-        crate::theme::traffic_lights_offset()
+        windowed.traffic_lights_offset()
     };
 
     let close_ptr = std::ptr::from_ref(&*close).cast::<AnyObject>();
@@ -2073,9 +2104,19 @@ fn apply_traffic_lights(window: &objc2_app_kit::NSWindow, full_screen: bool) {
     if changed {
         bar.setNeedsLayout(true);
     }
-    // The title bar, then what holds it, up to the window's frame view:
-    // which of them keeps the rectangle is AppKit's own business.
+    // AppKit may already have registered the hover areas at the old
+    // positions. Refresh the buttons themselves as well as the shared
+    // tracking area once Auto Layout has moved all three.
     bar.layoutSubtreeIfNeeded();
+    close.updateTrackingAreas();
+    for kind in [
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = window.standardWindowButton(kind) {
+            button.updateTrackingAreas();
+        }
+    }
     let mut above = Some(bar);
     while let Some(holder) = above {
         holder.updateTrackingAreas();
@@ -2208,6 +2249,15 @@ mod tests {
     use super::*;
 
     const SCREEN: Rect = Rect::new(0.0, 24.0, 1920.0, 1080.0);
+
+    #[test]
+    fn traffic_lights_stay_at_the_top_on_resize_and_return_to_the_native_bar() {
+        let height = crate::theme::WindowedTitlebar::new(1.0).height;
+        assert_eq!(titlebar_y(0.0..800.0, false, height), 744.0);
+        assert_eq!(titlebar_y(0.0..920.0, false, height), 864.0);
+        assert_eq!(titlebar_y(0.0..920.0, false, 28.0), 892.0);
+        assert_eq!(titlebar_y(10.0..930.0, true, height), 10.0);
+    }
 
     #[test]
     fn switching_one_window_isolates_replies_and_broadcasts() {
