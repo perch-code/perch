@@ -97,7 +97,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// 37: `PullRequestOverview` carries `auto_merge_allowed` and `auto_merge_enabled`.
 /// 38: Open… palette reference search (`Command::SearchOpenReferences` / `Event::OpenReferences`).
 /// 39: change a running Work agent's approvals and report the confirmed level.
-pub const PROTOCOL: u32 = 39;
+/// 40: list repository label choices and change labels on issues and pull requests.
+pub const PROTOCOL: u32 = 40;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

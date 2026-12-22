@@ -151,6 +151,40 @@ fn open_subject_sends_a_host_qualified_repository() {
 }
 
 #[test]
+fn label_commands_preserve_the_subject_and_replies_route_to_the_right_windows() {
+    let repo: perch_core::RepoKey = "ghe.example/a/b".parse().unwrap();
+    let key = perch_core::SubjectKey::new(repo.clone(), ItemKind::Issue, 7);
+    round_trip(&Command::LabelChoices { key: key.clone() });
+    round_trip(&Command::SetLabel {
+        token: 8,
+        item_id: "item".into(),
+        key: key.clone(),
+        name: "help wanted".into(),
+        add: true,
+    });
+    let choices = Event::LabelChoices {
+        repo: repo.clone(),
+        labels: Some(Arc::new(vec![perch_core::LabelChoice {
+            name: "help wanted".into(),
+            color: "008672".into(),
+            description: Some("Extra attention is needed".into()),
+        }])),
+    };
+    assert!(round_trip(&choices).for_one_window());
+    assert!(round_trip(&Event::LabelChangeSettled { token: 8 }).for_one_window());
+    let updated = Event::LabelsUpdated {
+        item_id: "item".into(),
+        item: Arc::new(Item::new(&repo, "2026-10-01T10:00:00Z".parse().unwrap())),
+        key,
+        labels: Arc::new(vec![perch_core::Label {
+            name: "help wanted".into(),
+            color: "008672".into(),
+        }]),
+    };
+    assert!(!round_trip(&updated).for_one_window());
+}
+
+#[test]
 fn commands_cross_the_wire_whole() {
     for command in [
         Command::WorkspaceSymbols {

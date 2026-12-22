@@ -10,6 +10,7 @@ mod description_edit;
 mod discussion;
 mod history;
 mod issues;
+mod labels;
 mod lifecycle;
 mod notifications;
 mod pull_merge;

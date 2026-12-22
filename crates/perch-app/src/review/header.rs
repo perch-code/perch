@@ -115,6 +115,7 @@ pub(crate) fn close_details(state: ReviewState, restore_focus: bool) {
     if !state.details_open.get_untracked() {
         return;
     }
+    crate::ui::menu::close();
     state.details_open.set(false);
     if restore_focus {
         if let Some(id) = state.details_opener.get_untracked() {

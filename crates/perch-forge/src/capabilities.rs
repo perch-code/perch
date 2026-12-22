@@ -16,8 +16,8 @@ use std::marker::PhantomData;
 use crate::error::ForgeError;
 use crate::query::{BrowseQuery, Involvement};
 use crate::traits::{
-    AssigneeForge, CiForge, Forge, HistoryForge, ReactionForge, ReleaseForge, RemoteFileForge,
-    ReviewerForge, StarForge, ThreadResolutionForge,
+    AssigneeForge, CiForge, Forge, HistoryForge, LabelForge, ReactionForge, ReleaseForge,
+    RemoteFileForge, ReviewerForge, StarForge, ThreadResolutionForge,
 };
 
 bitflags! {
@@ -92,6 +92,8 @@ bitflags! {
         const BROWSE_MENTIONS            = 1 << 31;
         /// Filtering browse queries by assignment to the viewer.
         const BROWSE_ASSIGNED            = 1 << 32;
+        /// Adding or removing repository labels on a subject.
+        const LABELS                     = 1 << 33;
     }
 }
 
@@ -122,6 +124,7 @@ impl ForgeCapabilities {
             | Self::REVIEW_REQUEST_CHANGES
             | Self::REQUEST_REVIEWERS
             | Self::ASSIGNEES
+            | Self::LABELS
             | Self::CHANGE_CLOSE
             | Self::CHANGE_REOPEN
             | Self::CROSS_REPO_CHANGE_REQUEST
@@ -256,6 +259,7 @@ pub fn capabilities(forge: &dyn Forge) -> ForgeCapabilities {
         stars: offered(forge.stars()),
         reviewers: offered(forge.reviewers()),
         assignees: offered(forge.assignees()),
+        labels: offered(forge.labels()),
         thread_resolution: offered(forge.thread_resolution()),
         nested_repo_paths: crate::web::dialect(forge.kind()).allows_nested_repo_paths(),
     })
@@ -289,6 +293,7 @@ struct CapabilitySources<'a> {
     stars: Offered<'a, dyn StarForge + 'a>,
     reviewers: Offered<'a, dyn ReviewerForge + 'a>,
     assignees: Offered<'a, dyn AssigneeForge + 'a>,
+    labels: Offered<'a, dyn LabelForge + 'a>,
     thread_resolution: Offered<'a, dyn ThreadResolutionForge + 'a>,
     nested_repo_paths: bool,
 }
@@ -308,6 +313,7 @@ fn derive_capabilities(sources: CapabilitySources<'_>) -> ForgeCapabilities {
         stars,
         reviewers,
         assignees,
+        labels,
         thread_resolution,
         nested_repo_paths,
     } = sources;
@@ -347,6 +353,7 @@ fn derive_capabilities(sources: CapabilitySources<'_>) -> ForgeCapabilities {
         ),
         (ForgeCapabilities::REQUEST_REVIEWERS, reviewers.is_some()),
         (ForgeCapabilities::ASSIGNEES, assignees.is_some()),
+        (ForgeCapabilities::LABELS, labels.is_some()),
         (
             ForgeCapabilities::CHANGE_CLOSE,
             change_state.is_some_and(|c| c.close),
@@ -644,6 +651,7 @@ mod tests {
                 |s| s.assignees = Some(PhantomData),
                 C::ASSIGNEES,
             ),
+            ("labels", |s| s.labels = Some(PhantomData), C::LABELS),
             (
                 "thread_resolution",
                 |s| s.thread_resolution = Some(PhantomData),
@@ -977,8 +985,8 @@ mod tests {
         assert!(!gh.contains(ForgeCapabilities::NESTED_REPO_PATHS));
         assert_eq!(
             gh.bits().count_ones(),
-            32,
-            "GitHub defaults should contain 32 of the 33 capability bits"
+            33,
+            "GitHub defaults should contain 33 of the 34 capability bits"
         );
     }
 }

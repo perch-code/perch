@@ -18,11 +18,11 @@ use perch_forge::{
     AssigneeForge, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, ChangeStateFeatures,
     ChangeStateForge, CheckProbe, CiForge, Conditional, CoreFeatures, CreateChangeRequest,
     CreateIssueRequest, Forge, ForgeError, HistoryForge, InlineCommentDraft, IssueEngagementForge,
-    IssueFeatures, IssueForge, IssueRead, MergeBaseForge, MergeFeatures, MergeForge, MergeOptions,
-    NotificationFeatures, NotificationForge, NotificationPoll, ParsedForgeUrl, ParticipantForge,
-    PostedComment, PostedCommentData, ReactionForge, RemoteFileForge, RepositoryMetaForge,
-    ReviewFeatures, ReviewSubmission, ReviewVerdict, ReviewerForge, StarForge, SubjectRead,
-    SubmittedReview, ThreadResolutionForge, ViewerIdentity, WebUrlTarget,
+    IssueFeatures, IssueForge, IssueRead, LabelForge, MergeBaseForge, MergeFeatures, MergeForge,
+    MergeOptions, NotificationFeatures, NotificationForge, NotificationPoll, ParsedForgeUrl,
+    ParticipantForge, PostedComment, PostedCommentData, ReactionForge, RemoteFileForge,
+    RepositoryMetaForge, ReviewFeatures, ReviewSubmission, ReviewVerdict, ReviewerForge, StarForge,
+    SubjectRead, SubmittedReview, ThreadResolutionForge, ViewerIdentity, WebUrlTarget,
 };
 
 const PR_TEMPLATES: &[&str] = &[
@@ -1371,6 +1371,9 @@ impl Forge for GitHubForge {
     fn assignees(&self) -> Option<&dyn AssigneeForge> {
         Some(self)
     }
+    fn labels(&self) -> Option<&dyn LabelForge> {
+        Some(self)
+    }
     fn change_state(&self) -> Option<&dyn ChangeStateForge> {
         Some(self)
     }
@@ -1674,6 +1677,34 @@ impl ReviewerForge for GitHubForge {
             self.check_kind(key, ItemKind::PullRequest)?;
             self.client
                 .requestable_reviewers(&key.repo, key.number, limit)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+}
+
+impl LabelForge for GitHubForge {
+    fn available_labels<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<Option<Vec<perch_core::LabelChoice>>, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .available_labels(&key.repo)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+
+    fn change_label<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        name: &'a str,
+        add: bool,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::Label>, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .change_label(&key.repo, key.number, name, add)
                 .await
                 .map_err(|e| self.map_err(e))
         })

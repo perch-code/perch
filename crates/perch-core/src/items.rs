@@ -23,6 +23,17 @@ pub struct Label {
     pub color: String,
 }
 
+/// A repository label offered in the picker.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LabelChoice {
+    pub name: String,
+    /// Six hex digits, as GitHub sends it.
+    #[serde(default)]
+    pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// What Perch keeps of an issue.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Issue {
@@ -150,6 +161,10 @@ pub enum Subject {
 }
 
 impl Subject {
+    pub fn key(&self) -> crate::SubjectKey {
+        crate::SubjectKey::new(self.repo().clone(), self.kind(), self.number())
+    }
+
     pub fn number(&self) -> u64 {
         match self {
             Subject::PullRequest(pr) => pr.number,

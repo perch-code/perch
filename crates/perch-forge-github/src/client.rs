@@ -29,7 +29,9 @@ use crate::discussion::{
     ReviewCommentPayload, ReviewPayload, ReviewThreadState, ReviewThreadsData,
     REVIEW_THREADS_MAX_PAGES, REVIEW_THREADS_QUERY,
 };
-use crate::items::{Issue, IssueCloseReason, IssuePayload, IssueRights};
+use crate::items::{
+    Issue, IssueCloseReason, IssuePayload, IssueRights, Label, LabelChoice, LabelRef,
+};
 use crate::model::{SubjectSnapshot, SubjectState, Thread};
 use crate::pulls::{
     check_sighting, rest_check_runs, rest_statuses, BranchRulePayload, CheckSighting,
@@ -2568,6 +2570,143 @@ impl GitHub {
             assignees: payload.assignees.into_iter().map(|u| u.login).collect(),
             updated_at: payload.updated_at,
         })
+    }
+
+    /// Read the repository's labels and the viewer's rights together. An
+    /// archived repository still shows its applied labels but has no picker.
+    pub async fn available_labels(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> Result<Option<Vec<LabelChoice>>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Data {
+            repository: Option<Repository>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Repository {
+            viewer_permission: Option<String>,
+            is_archived: bool,
+            labels: Option<Labels>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Labels {
+            nodes: Vec<Option<LabelRef>>,
+            page_info: PageInfo,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PageInfo {
+            has_next_page: bool,
+            end_cursor: Option<String>,
+        }
+
+        let (owner, name) = self.repo_parts(repo)?;
+        let mut labels = Vec::new();
+        let mut cursor = None::<String>;
+        for _ in 0..LIST_MAX_PAGES {
+            let payload = serde_json::json!({
+                "query": "query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    viewerPermission
+    isArchived
+    labels(first: 100, after: $cursor) {
+      nodes { name color description }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}",
+                "variables": { "owner": owner, "name": name, "cursor": cursor },
+            });
+            let data: Data = self.graphql(&payload, "repository labels").await?;
+            let Some(repository) = data.repository else {
+                return Ok(None);
+            };
+            if repository.is_archived
+                || !crate::pulls::can_triage(repository.viewer_permission.as_deref())
+            {
+                return Ok(None);
+            }
+            let Some(page) = repository.labels else {
+                return Ok(None);
+            };
+            labels.extend(page.nodes.into_iter().flatten().map(LabelChoice::from));
+            if !page.page_info.has_next_page {
+                labels.sort_by_cached_key(|l| l.name.to_lowercase());
+                return Ok(Some(labels));
+            }
+            cursor = Some(
+                page.page_info
+                    .end_cursor
+                    .filter(|end| !end.is_empty() && Some(end) != cursor.as_ref())
+                    .ok_or_else(|| {
+                        Error::Decode("GitHub did not advance the label cursor".into())
+                    })?,
+            );
+        }
+        Err(Error::Decode("Too many pages of repository labels".into()))
+    }
+
+    /// GitHub's single-label operations work on both issues and pull requests.
+    /// Each returns all labels still on the subject, including concurrent edits.
+    pub async fn change_label(
+        &self,
+        repo: &perch_core::RepoKey,
+        number: u64,
+        label: &str,
+        add: bool,
+    ) -> Result<Vec<Label>, Error> {
+        let (owner, name) = self.repo_parts(repo)?;
+        // An empty or dot-segment name cannot be safely addressed on DELETE
+        // (normalized away, it becomes "remove every label"), so reject it
+        // symmetrically on add and remove.
+        if label.trim().is_empty() || matches!(label, "." | "..") {
+            return Err(Error::InvalidRequest("Invalid label name".into()));
+        }
+        let subject = format!("/repos/{owner}/{name}/issues/{number}");
+        let path = format!("{subject}/labels");
+        let _request_guard = self.api_permit().await;
+        self.check_rate_limit()?;
+        let response = if add {
+            let request = serde_json::json!({ "labels": [label] });
+            self.write(Write::Post, &path, Some(&request)).await?
+        } else {
+            let encoded =
+                percent_encoding::utf8_percent_encode(label, percent_encoding::NON_ALPHANUMERIC);
+            self.write(Write::Delete, &format!("{path}/{encoded}"), None::<&()>)
+                .await?
+        };
+        let body = if !add && response.status == StatusCode::NOT_FOUND {
+            // GitHub returns 404 both when the label was already removed
+            // concurrently and when the subject itself is missing. Read the
+            // subject's live labels to distinguish the two and stay in sync.
+            let _ = self.finish_response(
+                response,
+                &[StatusCode::NOT_FOUND],
+                &format!("change label {path}"),
+            )?;
+            self.check_rate_limit()?;
+            let live = self
+                .raw_request(
+                    Method::GET,
+                    &self.rest_url(&format!("{path}?per_page=100")),
+                    HeaderMap::new(),
+                    None,
+                    false,
+                )
+                .await?;
+            self.finish_response(live, &[StatusCode::OK], &format!("read labels {path}"))?
+        } else {
+            self.finish_response(response, &[StatusCode::OK], &format!("change label {path}"))?
+        };
+        // A pull request can be read through either endpoint. Neither
+        // cached response should survive a successful label edit.
+        self.responses.lock().unwrap().remove_any_case(&subject);
+        self.forget_pull_request(repo, number);
+        let labels: Vec<LabelRef> =
+            serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
+        Ok(labels.into_iter().map(Into::into).collect())
     }
 
     /// Who pull request `number` can request a review from: GitHub's

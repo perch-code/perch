@@ -3937,6 +3937,41 @@ impl AppState {
                     review.issue.set(Some(issue));
                 }
             }
+            Event::LabelsUpdated {
+                item_id,
+                item,
+                key,
+                labels,
+            } => {
+                if review.is_item(&item_id) && review.subject_key_untracked().as_ref() == Some(&key)
+                {
+                    let item = if review.files_pending.with_untracked(Option::is_some) {
+                        Arc::new(perch_core::Item {
+                            checkout: None,
+                            ..(*item).clone()
+                        })
+                    } else {
+                        item
+                    };
+                    review.item.set(Some(item));
+                    match key.kind {
+                        perch_core::ItemKind::Issue => {
+                            review.issue.update(|current| {
+                                if let Some(issue) = current.as_mut() {
+                                    Arc::make_mut(issue).labels = (*labels).clone();
+                                }
+                            });
+                        }
+                        perch_core::ItemKind::PullRequest => {
+                            review.pull_request.update(|current| {
+                                if let Some(pr) = current.as_mut() {
+                                    Arc::make_mut(pr).labels = (*labels).clone();
+                                }
+                            });
+                        }
+                    }
+                }
+            }
             Event::IssueClosable {
                 item_id,
                 repo,
@@ -4609,6 +4644,21 @@ impl AppState {
                         if let Some(kind) = kind {
                             all.insert(perch_core::SubjectKey::new(repo, kind, number), users);
                         }
+                    });
+                }
+            }
+            Event::LabelChoices { repo, labels } => {
+                if let Some(review) = self.review.get_untracked() {
+                    review.label_choices.update(|all| {
+                        all.insert(repo, labels);
+                    });
+                }
+            }
+            Event::LabelsUpdated { .. } => {}
+            Event::LabelChangeSettled { token } => {
+                if let Some(review) = self.review.get_untracked() {
+                    review.pending_labels.update(|pending| {
+                        pending.retain(|_, (latest, _)| *latest != token);
                     });
                 }
             }

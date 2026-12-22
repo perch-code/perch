@@ -114,6 +114,31 @@ async fn an_unchanged_read_is_answered_from_the_body_its_tag_came_with() {
 }
 
 #[tokio::test]
+async fn a_label_change_forgets_both_reads_of_a_pull_request() {
+    let issue = r#"{"number":7,"updated_at":"2026-10-01T10:00:00Z","pull_request":{}}"#;
+    let pull =
+        r#"{"number":7,"created_at":"2026-10-01T10:00:00Z","head":{"sha":"h"},"base":{"sha":"b"}}"#;
+    let (base, requests) = spawn(vec![
+        ("200 OK", Some(r#""issue""#), issue),
+        ("200 OK", Some(r#""pull""#), pull),
+        ("200 OK", None, "[]"),
+        ("200 OK", None, issue),
+        ("200 OK", None, pull),
+    ]);
+    let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    let mixed = perch_forge_github::RepoKey::github("A/B").unwrap();
+    github.subject_kind(&repo, 7).await.unwrap();
+    github.fetch_pull_request(&repo, 7).await.unwrap();
+    github.change_label(&mixed, 7, "bug", false).await.unwrap();
+    github.subject_kind(&repo, 7).await.unwrap();
+    github.fetch_pull_request(&repo, 7).await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[3].if_none_match, None);
+    assert_eq!(requests[4].if_none_match, None);
+}
+
+#[tokio::test]
 async fn each_page_of_a_list_asks_with_its_own_tag() {
     let comment = r#"[{"id":5,"body":"hi","created_at":"2026-09-15T23:25:07Z"}]"#;
     let (base, requests) = spawn(vec![

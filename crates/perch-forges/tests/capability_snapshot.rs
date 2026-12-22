@@ -33,8 +33,8 @@ fn capabilities_for(kind: &str, host: &str) -> C {
 #[test]
 fn optional_traits_and_core_editing_match_the_capability_matrix() {
     for (kind, host, expected) in [
-        ("github", "github.com", 15),
-        ("github", "ghe.example.com", 15),
+        ("github", "github.com", 16),
+        ("github", "ghe.example.com", 16),
         ("gitlab", "gitlab.example.com", 13),
         ("bitbucket_cloud", "bitbucket.org", 9),
         ("bitbucket_data_center", "bb.example.com", 9),
@@ -54,6 +54,7 @@ fn optional_traits_and_core_editing_match_the_capability_matrix() {
             forge.merges().is_some(),
             forge.reviewers().is_some(),
             forge.assignees().is_some(),
+            forge.labels().is_some(),
             forge.change_state().is_some(),
             forge.thread_resolution().is_some(),
             forge.repositories().is_some(),
@@ -92,6 +93,7 @@ fn github() -> C {
         | C::REVIEW_REQUEST_CHANGES
         | C::REQUEST_REVIEWERS
         | C::ASSIGNEES
+        | C::LABELS
         | C::CHANGE_CLOSE
         | C::CHANGE_REOPEN
         | C::CROSS_REPO_CHANGE_REQUEST
@@ -110,14 +112,14 @@ fn github() -> C {
 fn github_com_capabilities_are_pinned() {
     let caps = capabilities_for("github", "github.com");
     assert_eq!(caps, github());
-    assert_eq!(caps.bits(), 0x1_bfff_ffff);
+    assert_eq!(caps.bits(), 0x3_bfff_ffff);
 }
 
 #[test]
 fn github_enterprise_capabilities_are_pinned() {
     let caps = capabilities_for("github", "ghe.example.com");
     assert_eq!(caps, github());
-    assert_eq!(caps.bits(), 0x1_bfff_ffff);
+    assert_eq!(caps.bits(), 0x3_bfff_ffff);
 }
 
 #[test]

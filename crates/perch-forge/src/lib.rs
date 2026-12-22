@@ -31,10 +31,10 @@ pub use registry::ForgeRegistry;
 pub use traits::{
     AssigneeForge, BoxFuture, ChangeStateAction, ChangeStateForge, CheckProbe, CiForge,
     CreateChangeRequest, CreateIssueRequest, DiffAnchor, Forge, HistoryForge, InlineCommentDraft,
-    IssueEngagementForge, IssueForge, IssueRead, MergeBaseForge, MergeForge, MergeOptions,
-    NotificationForge, NotificationPoll, NotificationRun, ParsedForgeUrl, ParticipantForge,
-    PostedComment, PostedCommentData, ReactionForge, ReleaseForge, RemoteFileForge,
-    RepositoryMetaForge, ReviewSubmission, ReviewVerdict, ReviewerForge, StarForge,
-    SubjectParticipants, SubjectRead, SubmittedReview, ThreadResolutionForge, UpdatedDescription,
-    ViewerIdentity, WebUrlTarget,
+    IssueEngagementForge, IssueForge, IssueRead, LabelForge, MergeBaseForge, MergeForge,
+    MergeOptions, NotificationForge, NotificationPoll, NotificationRun, ParsedForgeUrl,
+    ParticipantForge, PostedComment, PostedCommentData, ReactionForge, ReleaseForge,
+    RemoteFileForge, RepositoryMetaForge, ReviewSubmission, ReviewVerdict, ReviewerForge,
+    StarForge, SubjectParticipants, SubjectRead, SubmittedReview, ThreadResolutionForge,
+    UpdatedDescription, ViewerIdentity, WebUrlTarget,
 };

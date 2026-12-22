@@ -333,6 +333,18 @@ pub enum Command {
         login: String,
         assign: bool,
     },
+    /// The repository labels the reader may apply to this subject.
+    LabelChoices {
+        key: perch_core::SubjectKey,
+    },
+    /// Change a single label on the subject shown when the menu opened.
+    SetLabel {
+        token: u64,
+        item_id: String,
+        key: perch_core::SubjectKey,
+        name: String,
+        add: bool,
+    },
     /// Whether the reader may request reviewers on open pull request
     /// `number`, and who can be requested, for the summary's Reviewers.
     /// `RequestableReviewers` answers.
@@ -1706,6 +1718,23 @@ pub enum Event {
         number: u64,
         users: Option<Arc<Vec<perch_core::MentionableUser>>>,
     },
+    /// None when the reader cannot edit labels in `repo`.
+    LabelChoices {
+        repo: perch_core::RepoKey,
+        labels: Option<Arc<Vec<perch_core::LabelChoice>>>,
+    },
+    /// Labels on an issue or pull request changed without replacing its head,
+    /// checks, or merge overview.
+    LabelsUpdated {
+        item_id: String,
+        item: Arc<Item>,
+        key: perch_core::SubjectKey,
+        labels: Arc<Vec<perch_core::Label>>,
+    },
+    /// The item's labels now reflect the write, or a notice explains why it failed.
+    LabelChangeSettled {
+        token: u64,
+    },
     /// Who open pull request `number` can request a review from, when the
     /// reader may request reviewers; none when they may not.
     RequestableReviewers {
@@ -2156,6 +2185,8 @@ impl Event {
                 | Event::LspWorkspaceSymbols { .. }
                 | Event::MentionableUsers { .. }
                 | Event::AssignableUsers { .. }
+                | Event::LabelChoices { .. }
+                | Event::LabelChangeSettled { .. }
                 | Event::RequestableReviewers { .. }
                 | Event::IssueReferences { .. }
                 | Event::OpenReferences { .. }
@@ -3728,6 +3759,30 @@ impl Backend {
             login: login.to_string(),
             assign,
         });
+    }
+
+    pub fn label_choices(&self, key: perch_core::SubjectKey) {
+        let _ = self.commands.send(Command::LabelChoices { key });
+    }
+
+    pub fn set_label(
+        &self,
+        item_id: &str,
+        key: &perch_core::SubjectKey,
+        name: &str,
+        add: bool,
+    ) -> Option<u64> {
+        let token = self.next_attempt();
+        self.commands
+            .send(Command::SetLabel {
+                token,
+                item_id: item_id.to_owned(),
+                key: key.clone(),
+                name: name.to_owned(),
+                add,
+            })
+            .ok()?;
+        Some(token)
     }
 
     /// Ask GitHub whether the reader may request reviewers on pull request
@@ -5401,6 +5456,9 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
 
     let base = ctx;
     let mut archive_task: Option<tokio::task::JoinHandle<()>> = None;
+    // A picker can toggle several labels, even the same one twice. Apply
+    // them in command order since each response replaces the whole list.
+    let mut label_task: Option<tokio::task::JoinHandle<()>> = None;
     let history_task = base.cache.is_some().then(|| history::start(base.clone()));
     // Polls run beside the command loop rather than in it, so a slow or hung
     // GitHub request never blocks user commands behind it. At most one poll is
@@ -5499,6 +5557,9 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                         task.abort();
                     }
                     if let Some(task) = archive_task.take() {
+                        task.abort();
+                    }
+                    if let Some(task) = label_task.take() {
                         task.abort();
                     }
                     if let Some(task) = history_task {
@@ -5933,6 +5994,29 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 tokio::spawn(async move {
                     set_assigned(&ctx, &item_id, &login, assign).await;
                 });
+            }
+            Command::LabelChoices { key } => {
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    label_choices(&ctx, key).await;
+                });
+            }
+            Command::SetLabel {
+                token,
+                item_id,
+                key,
+                name,
+                add,
+            } => {
+                let ctx = ctx.clone();
+                let previous = label_task.take();
+                label_task = Some(tokio::spawn(async move {
+                    if let Some(previous) = previous {
+                        let _ = previous.await;
+                    }
+                    set_label(&ctx, &item_id, &key, &name, add).await;
+                    let _ = ctx.events.send(Event::LabelChangeSettled { token });
+                }));
             }
             Command::RequestableReviewers { repo, number } => {
                 let ctx = ctx.clone();
@@ -8477,11 +8561,7 @@ impl Ctx {
 
     fn forget_item_reads(&self, item_id: &str) {
         if let Some(subject) = self.item(item_id).and_then(|item| item.subject) {
-            self.forget_subject_reads(&perch_core::SubjectKey::new(
-                subject.repo().clone(),
-                subject.kind(),
-                subject.number(),
-            ));
+            self.forget_subject_reads(&subject.key());
         }
     }
 
@@ -15469,6 +15549,133 @@ async fn set_assigned(ctx: &Ctx, item_id: &str, login: &str, assign: bool) {
     }
 }
 
+/// A failed lookup leaves any previously known choices intact.
+async fn label_choices(ctx: &Ctx, key: perch_core::SubjectKey) {
+    let Some(reader) = ForgeReader::new(ctx, &key.repo, key.kind, key.number) else {
+        return;
+    };
+    let Some(forge) = reader.forge.labels() else {
+        return;
+    };
+    match reader.stable(|| forge.available_labels(&key)).await {
+        Ok(labels) if reader.current() => {
+            let _ = ctx.events.send(Event::LabelChoices {
+                repo: key.repo,
+                labels: labels.map(Arc::new),
+            });
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::info!(repo = %key.repo, %error, "repository labels not read");
+        }
+    }
+}
+
+/// Write `labels` onto the cached item and every open view of `item_id`
+/// without invalidating checks or merge overview on pull requests.
+fn install_subject_labels(
+    ctx: &Ctx,
+    item_id: &str,
+    key: &perch_core::SubjectKey,
+    labels: Vec<perch_core::Label>,
+) {
+    let Some(mut item) = ctx.item(item_id) else {
+        return;
+    };
+    match item.subject.as_mut() {
+        Some(subject) if subject.key() == *key => match subject {
+            ItemSubject::Issue(issue) => issue.labels = labels.clone(),
+            ItemSubject::PullRequest(pr) => pr.labels = labels.clone(),
+        },
+        _ => return,
+    }
+    if let Some(Err(error)) = ctx.with_cache(|cache| cache.update_item(&item)) {
+        tracing::warn!(item = item_id, %error, "could not store updated labels");
+    }
+    let item = Arc::new(item);
+    let labels = Arc::new(labels);
+    let mut installed_view: Option<Ctx> = None;
+    for view in ctx.views_for(item_id) {
+        let updated =
+            view.slot.lock().ok().is_some_and(|mut slot| {
+                let Some(open) = slot.as_mut().filter(|open| open.item_id == item_id) else {
+                    return false;
+                };
+                match key.kind {
+                    ItemKind::Issue => {
+                        let Some(kept) = open.issue.as_deref().filter(|(issue, _)| {
+                            issue.repo == key.repo && issue.number == key.number
+                        }) else {
+                            return false;
+                        };
+                        let mut issue = kept.0.clone();
+                        issue.labels = (*labels).clone();
+                        open.issue = Some(Arc::new((issue, kept.1.clone())));
+                        true
+                    }
+                    ItemKind::PullRequest => {
+                        let Some(pr) = open
+                            .pull_request
+                            .as_ref()
+                            .filter(|pr| pr.repo == key.repo && pr.number == key.number)
+                        else {
+                            return false;
+                        };
+                        let mut pr = (**pr).clone();
+                        pr.labels = (*labels).clone();
+                        open.pull_request = Some(Arc::new(pr));
+                        true
+                    }
+                }
+            });
+        if updated && installed_view.is_none() {
+            installed_view = Some(view);
+        }
+    }
+    ctx.send_items();
+    if let Some(view) = installed_view {
+        let _ = view.events.send(Event::LabelsUpdated {
+            item_id: item_id.to_string(),
+            item,
+            key: key.clone(),
+            labels,
+        });
+    }
+}
+
+async fn set_label(ctx: &Ctx, item_id: &str, key: &perch_core::SubjectKey, name: &str, add: bool) {
+    let current_subject = || ctx.item(item_id)?.subject.filter(|s| s.key() == *key);
+    if current_subject().is_none() {
+        return;
+    }
+    let Some(reader) = ForgeReader::new(ctx, &key.repo, key.kind, key.number) else {
+        return ctx.notice("The forge is unavailable while Perch is offline");
+    };
+    let provider = reader.forge.kind().display_name();
+    let action = if add { "add" } else { "remove" };
+    let changed = match reader.forge.labels() {
+        Some(forge) => forge.change_label(key, name, add).await,
+        None => Err(not_offered("labels")),
+    };
+    if !reader.current() {
+        return;
+    }
+    let labels = match changed {
+        Ok(labels) => labels,
+        Err(error) => {
+            return ctx.notice(format!(
+                "{provider} could not {action} label “{name}”: {error}"
+            ));
+        }
+    };
+    ctx.forget_subject_reads(key);
+    let wanted = name.to_lowercase();
+    if labels.iter().any(|l| l.name.to_lowercase() == wanted) != add {
+        ctx.notice(format!("{provider} did not {action} label “{name}”"));
+    }
+    install_subject_labels(ctx, item_id, key, labels);
+}
+
 /// Whether the reader may request reviewers on pull request `number`,
 /// and who can be requested: GitHub's suggested reviewers as well as the
 /// repository's assignable users. A failure is quiet: the row stays as it
@@ -20008,7 +20215,7 @@ impl<'a> IssueSource<'a> {
             .issues()
             .ok_or("Provider does not support issues")?;
         let view = reader
-            .stable(|| issues.fetch_issue_view(&reader.key))
+            .fenced(|| issues.fetch_issue_view(&reader.key))
             .await
             .map_err(|e| e.to_string())?;
         if view.issue.repo != reader.key.repo || view.issue.number != reader.key.number {
@@ -40692,6 +40899,122 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
             .clone()
             .unwrap();
         assert_eq!(prompted.1.len(), 2, "the next question sees it");
+    }
+
+    #[tokio::test]
+    async fn label_changes_install_the_forges_list_on_the_right_issue_or_pull_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail_graphql = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let should_fail = Arc::clone(&fail_graphql);
+        let (base, paths) = serve_by_body(move |method, path, _, body| {
+            match (method, path) {
+            ("POST", "/graphql") if body.contains("labels(first:") => {
+                if should_fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    ("500 Internal Server Error", r#"{"message":"boom"}"#.into())
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "data": {"repository": {
+                                "viewerPermission": "WRITE", "isArchived": false,
+                                "labels": {"nodes": [{"name": "bug", "color": "bb1100", "description": "Broken"}],
+                                           "pageInfo": {"hasNextPage": false}}
+                            }}
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            ("POST", "/repos/a/b/issues/8/labels") if body.contains("bug") => (
+                "200 OK",
+                r#"[{"name":"other"},{"name":"bug","color":"bb1100"}]"#.into(),
+            ),
+            ("POST", "/repos/a/b/issues/8/labels") if body.contains("Übung") => (
+                "200 OK",
+                r#"[{"name":"other"},{"name":"bug","color":"bb1100"},{"name":"übung","color":"112233"}]"#.into(),
+            ),
+            ("DELETE", "/repos/a/b/issues/9/labels/bug") => ("200 OK", "[]".into()),
+            _ => ("403 Forbidden", r#"{"message":"denied"}"#.into()),
+        }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let issue = store_editable_issue(&ctx, 8);
+        let key = issue.subject.as_ref().unwrap().key();
+        open_issue_in_slot(&ctx, &issue);
+        label_choices(&ctx, key.clone()).await;
+        assert!(received.try_iter().any(|e| matches!(e,
+            Event::LabelChoices { repo, labels: Some(labels) }
+                if repo == key.repo
+                    && labels[0].name == "bug"
+                    && labels[0].description.as_deref() == Some("Broken")
+        )));
+        // A transient lookup error must not send `LabelChoices { labels: None }`
+        // and wipe out previously cached choices.
+        fail_graphql.store(true, std::sync::atomic::Ordering::SeqCst);
+        label_choices(&ctx, key.clone()).await;
+        assert!(!received
+            .try_iter()
+            .any(|e| matches!(e, Event::LabelChoices { .. })));
+
+        set_label(&ctx, &issue.id, &key, "bug", true).await;
+        let mut expected = issue.issue().unwrap().clone();
+        expected.labels = vec![
+            perch_core::Label {
+                name: "other".into(),
+                color: String::new(),
+            },
+            perch_core::Label {
+                name: "bug".into(),
+                color: "bb1100".into(),
+            },
+        ];
+        assert_eq!(ctx.item(&issue.id).unwrap().issue(), Some(&expected));
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e,
+            Event::LabelsUpdated { item_id, key: k, labels, .. }
+                if item_id == &issue.id && k == &key && *labels.as_ref() == expected.labels
+        )));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::IssueUpdated { .. })));
+        // Unicode case folding avoids false mismatch notices.
+        set_label(&ctx, &issue.id, &key, "Übung", true).await;
+        assert!(notices(&received).is_empty());
+        expected.labels.push(perch_core::Label {
+            name: "übung".into(),
+            color: "112233".into(),
+        });
+        set_label(&ctx, &issue.id, &key, "denied", true).await;
+        assert!(notices(&received)
+            .iter()
+            .any(|message| message.contains("could not add label")));
+        assert_eq!(ctx.item(&issue.id).unwrap().issue(), Some(&expected));
+
+        let mut pr = pull_request(9);
+        pr.labels.push(expected.labels[1].clone());
+        let pull = store_pull_snapshot(&ctx, pr);
+        open_in_slot(&ctx, &pull);
+        // A command for a subject the item no longer owns must never write.
+        let before = paths.lock().unwrap().len();
+        set_label(&ctx, &pull.id, &key, "bug", false).await;
+        assert_eq!(paths.lock().unwrap().len(), before);
+        let key = pull.subject.as_ref().unwrap().key();
+        set_label(&ctx, &pull.id, &key, "bug", false).await;
+        assert!(ctx
+            .item(&pull.id)
+            .unwrap()
+            .pull_request()
+            .unwrap()
+            .labels
+            .is_empty());
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e,
+            Event::LabelsUpdated { item_id, key: k, labels, .. }
+                if item_id == &pull.id && k == &key && labels.is_empty()
+        )));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::PullRequestUpdated { .. })));
     }
 
     /// Assigning puts GitHub's assignees in the item and the open view,

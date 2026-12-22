@@ -13,6 +13,8 @@ pub(super) struct Reads {
     branches: Mutex<VecDeque<BranchValidator>>,
     pulls: Responses<PullRequest>,
     discussions: Responses<Discussion>,
+    // Concurrent issue reads share a ticket until a mutation forgets their subject.
+    issues: Mutex<HashMap<SubjectKey, Weak<()>>>,
 }
 
 struct BranchValidator {
@@ -147,6 +149,10 @@ impl Reads {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .forget(key);
+        self.issues
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
     }
 }
 
@@ -245,6 +251,40 @@ impl<'a> Reader<'a> {
         Err(ForgeError::Conflict(
             "repository connection changed during the read".into(),
         ))
+    }
+
+    /// Run a composite issue read fenced against concurrent mutations on this
+    /// subject: if `forget_subject_reads` runs while the fetch is in flight,
+    /// the stale answer is rejected rather than overwriting the mutation.
+    pub async fn fenced<T, F: Future<Output = Result<T, ForgeError>>>(
+        &self,
+        fetch: impl Fn() -> F,
+    ) -> Result<T, ForgeError> {
+        let ticket = {
+            let mut active = self.reads.issues.lock().unwrap_or_else(|p| p.into_inner());
+            active.retain(|_, ticket| ticket.strong_count() != 0);
+            if let Some(ticket) = active.get(&self.key).and_then(Weak::upgrade) {
+                ticket
+            } else {
+                let ticket = Arc::new(());
+                active.insert(self.key.clone(), Arc::downgrade(&ticket));
+                ticket
+            }
+        };
+        let answer = self.stable(fetch).await?;
+        let current = self
+            .reads
+            .issues
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&self.key)
+            .is_some_and(|w| w.ptr_eq(&Arc::downgrade(&ticket)));
+        if !current {
+            return Err(ForgeError::Conflict(
+                "subject changed during the read".into(),
+            ));
+        }
+        Ok(answer)
     }
 
     async fn read<
@@ -446,6 +486,25 @@ mod tests {
         };
         assert_eq!(reader.read(cache, read).await.unwrap().body, "second");
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn fenced_issue_read_rejects_stale_answer_after_a_concurrent_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
+        let repo: RepoKey = "a/b".parse().unwrap();
+        let reader = Reader::new(&ctx, &repo, ItemKind::Issue, 7).unwrap();
+        assert_eq!(
+            reader.fenced(|| std::future::ready(Ok(42))).await.unwrap(),
+            42
+        );
+        let result = reader
+            .fenced(|| {
+                ctx.forget_subject_reads(&reader.key);
+                std::future::ready(Ok(7))
+            })
+            .await;
+        assert!(matches!(result, Err(ForgeError::Conflict(_))));
     }
 
     #[tokio::test]

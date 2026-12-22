@@ -435,6 +435,7 @@ on an individual change.
 | Browse by text across repositories | Yes | Yes, including subgroups | Repository by repository | Dashboard or repository by repository |
 | Browse by involvement | Yours, review requested, assigned, mentioned | Yours, review requested, assigned, mentioned | Yours, review requested | Yours, review requested |
 | Issues and assignees | Yes, with issue close reasons | Yes | No | No |
+| Add or remove labels on issues and pull requests | Yes | No | No | No |
 | Request reviewers, approve, request changes | Yes | Yes, request changes depends on the server | Yes | Yes |
 | Submit inline drafts | Batched, multiline | Batched when available, multiline | Individually, multiline | Batched when available, single line |
 | Edit descriptions and comments, delete comments, resolve threads | Yes | Yes | Yes | Yes |

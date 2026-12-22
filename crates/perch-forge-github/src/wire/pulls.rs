@@ -185,14 +185,7 @@ impl PullPayload {
                 })
                 .collect(),
             milestone: self.milestone.map(|m| m.title),
-            labels: self
-                .labels
-                .into_iter()
-                .map(|l| crate::wire::items::Label {
-                    name: l.name,
-                    color: l.color.unwrap_or_default(),
-                })
-                .collect(),
+            labels: self.labels.into_iter().map(Into::into).collect(),
             assignees: self.assignees.into_iter().map(|u| u.login).collect(),
         })
     }
@@ -1072,6 +1065,17 @@ pub fn repository_permission(permission: &str) -> RepositoryPermission {
         "READ" => RepositoryPermission::Read,
         _ => RepositoryPermission::Unknown,
     }
+}
+
+/// GitHub lets triagers manage labels, assignees and review requests.
+pub(crate) fn can_triage(permission: Option<&str>) -> bool {
+    matches!(
+        repository_permission(permission.unwrap_or_default()),
+        RepositoryPermission::Admin
+            | RepositoryPermission::Maintain
+            | RepositoryPermission::Write
+            | RepositoryPermission::Triage
+    )
 }
 
 #[derive(Debug, Serialize)]

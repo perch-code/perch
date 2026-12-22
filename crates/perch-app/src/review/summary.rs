@@ -72,7 +72,7 @@ pub fn summary(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
                     || author.with(Option::is_some)))
     });
     // Asked as the item opens, so the details have them when they open.
-    ask(app, state, &backend);
+    ask(app, state, &backend, false);
     Stack::vertical((
         notices(app, state, backend.clone()),
         dyn_container(
@@ -622,6 +622,8 @@ struct Asked {
     grants: Memo<Vec<WorkGrantRecord>>,
     /// Who the item can be assigned to, when the reader may assign.
     assignable: Memo<Option<Arc<Vec<MentionableUser>>>>,
+    /// Repository labels the reader may apply to the item.
+    label_choices: Memo<Option<Arc<Vec<perch_core::LabelChoice>>>>,
     /// Who an open pull request can request a review from, when the
     /// reader may request reviewers.
     requestable_reviewers: Memo<Option<Arc<Vec<MentionableUser>>>>,
@@ -649,7 +651,7 @@ fn request_target(state: ReviewState) -> Option<(perch_core::RepoKey, u64)> {
         })
 }
 
-fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
+fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>, refresh_labels: bool) -> Asked {
     // The repository's grants, on an item that takes Work runs: asked for
     // as the item opens, and kept as the backend sends them.
     let work_repo = Memo::new(move |_| {
@@ -687,16 +689,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         if !state.supports(perch_forge::ForgeCapabilities::ASSIGNEES) {
             return None;
         }
-        state.item.with(|item| {
-            item.as_ref().and_then(|item| {
-                let subject = item.subject.as_ref()?;
-                Some(perch_core::SubjectKey::new(
-                    subject.repo().clone(),
-                    subject.kind(),
-                    subject.number(),
-                ))
-            })
-        })
+        state.subject_key()
     });
     {
         let backend = backend.clone();
@@ -712,6 +705,37 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
                 .assignable
                 .with(|all| all.get(&key).cloned().flatten())
         })
+    });
+    // Repository labels the reader may apply: prefetched once per repository
+    // when an item opens so details open without pop-in, and refreshed when
+    // details open so newly added repository labels appear.
+    let label_target = Memo::new(move |_| {
+        if state.offline.get() || !state.supports(perch_forge::ForgeCapabilities::LABELS) {
+            return None;
+        }
+        state.subject_key()
+    });
+    let label_repo = Memo::new(move |_| label_target.get().map(|key| key.repo));
+    {
+        let backend = backend.clone();
+        floem::reactive::Effect::new(move |_| {
+            if let Some(repo) = label_repo.get() {
+                let cached = state
+                    .label_choices
+                    .with_untracked(|all| all.contains_key(&repo));
+                if refresh_labels || !cached {
+                    if let Some(key) = label_target.get_untracked() {
+                        backend.label_choices(key);
+                    }
+                }
+            }
+        });
+    }
+    let label_choices = Memo::new(move |_| {
+        let repo = label_repo.get()?;
+        state
+            .label_choices
+            .with(|all| all.get(&repo).cloned().flatten())
     });
     // Who an open pull request can request a review from, when the reader
     // may request reviewers: asked as an open pull request opens.
@@ -734,6 +758,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     Asked {
         grants,
         assignable,
+        label_choices,
         requestable_reviewers,
     }
 }
@@ -745,8 +770,9 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
     let Asked {
         grants,
         assignable,
+        label_choices,
         requestable_reviewers,
-    } = ask(app, state, &backend);
+    } = ask(app, state, &backend, true);
     // Asked when details open too, so a branch worked on from Code has its
     // Pull request row ready.
     crate::review::open_pull::watch_readiness(app, state, &backend);
@@ -768,6 +794,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
         data.with(|d| d.has_details())
             || grants.with(|g| !g.is_empty())
             || assignable.with(Option::is_some)
+            || label_choices.with(Option::is_some)
             || requestable_reviewers.with(Option::is_some)
     });
     let has_inbox = Memo::new(move |_| standing.with(Option::is_some));
@@ -893,19 +920,18 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                 })
             },
         ),
+        row(
+            SidebarIcon::Tag,
+            "Labels",
+            move || data.with(|d| !d.labels.is_empty()) || label_choices.with(Option::is_some),
+            labels_row(state, data, label_choices, backend.clone()),
+        ),
         dyn_row(
             SidebarIcon::Check,
             "Work may",
             move || grants.get(),
             |g| !g.is_empty(),
             move |grants| grants_button(app, grants_backend.clone(), grants),
-        ),
-        dyn_row(
-            SidebarIcon::Tag,
-            "Labels",
-            move || data.with(|d| d.labels.clone()),
-            |l| !l.is_empty(),
-            |labels| chips(labels, |l| label_chip(l.name, l.color)),
         ),
         dyn_row(
             SidebarIcon::Milestone,
@@ -1428,7 +1454,11 @@ fn row_with_name(
 ) -> impl IntoView {
     let icon_only = matches!(
         glyph,
-        SidebarIcon::Branch | SidebarIcon::Folder | SidebarIcon::Unread | SidebarIcon::Person
+        SidebarIcon::Branch
+            | SidebarIcon::Folder
+            | SidebarIcon::Unread
+            | SidebarIcon::Person
+            | SidebarIcon::Tag
     );
     let footer = glyph == SidebarIcon::Inbox;
     Stack::horizontal((
@@ -3998,6 +4028,200 @@ fn assign_menu(
     })
 }
 
+/// The tallest the labels picker grows before scrolling: about a dozen
+/// labels plus its filter box, so a repository with many labels never
+/// stretches over the popover that opened it.
+const LABELS_MENU_HEIGHT: f64 = 400.0;
+
+/// Keep the trigger in place as the chips change underneath an open menu.
+fn labels_row(
+    state: ReviewState,
+    data: Memo<GitHubData>,
+    choices: Memo<Option<Arc<Vec<perch_core::LabelChoice>>>>,
+    backend: Rc<Backend>,
+) -> impl IntoView {
+    let editable = Memo::new(move |_| choices.with(Option::is_some));
+    let applied = Memo::new(move |_| data.with(|d| d.labels.clone()));
+    // The chips always show the saved list. The menu reflects a click
+    // immediately and follows the saved list again once the write settles.
+    let checked = Memo::new(move |_| {
+        let mut names = applied.with(|labels| {
+            labels
+                .iter()
+                .map(|l| l.name.to_lowercase())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        state.pending_labels.with(|pending| {
+            for (name, (_, add)) in pending {
+                if *add {
+                    names.insert(name.clone());
+                } else {
+                    names.remove(name);
+                }
+            }
+        });
+        names
+    });
+    // First-line height (20px) + 3px padding + 3px vertical margin = 32px
+    // (`theme::SUMMARY_ROW`), so line 1 stays centered on the leading tag
+    // icon even when chips wrap onto multiple lines.
+    let first_line = 20.0;
+    let contents = Stack::horizontal((
+        Container::new(
+            Label::new("Labels")
+                .debug_name("labels row title")
+                .style(move |s| {
+                    s.font_size(theme::TEXT_META).color(if editable.get() {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                }),
+        )
+        .style(move |s| {
+            s.height(first_line)
+                .items_center()
+                .flex_shrink(0.0_f32)
+                .apply_if(!editable.get(), |s| {
+                    s.width(theme::SUMMARY_NAME_WIDTH - ICON_COLUMN)
+                })
+        }),
+        dyn_container(
+            move || applied.get(),
+            |labels| {
+                chips(labels, |l| label_chip(l.name, l.color))
+                    .style(|s| s.width_full().min_height(20.0))
+            },
+        )
+        .debug_name("labels row chips")
+        .style(|s| s.flex_grow(1.0_f32).flex_basis(0.0).min_width(0.0)),
+        Container::new(
+            sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle).style(|s| s.size(10.0, 10.0)),
+        )
+        .style(move |s| {
+            s.height(first_line)
+                .items_center()
+                .flex_shrink(0.0_f32)
+                .apply_if(!editable.get(), |s| s.hide())
+        }),
+    ))
+    .style(move |s| {
+        s.items_start()
+            .width_full()
+            .gap(if editable.get() { 8.0 } else { 0.0 })
+            .pointer_events_none()
+    });
+    Container::new(contents)
+        .debug_name("labels menu")
+        .dropdown(move || {
+            let Some(available) = choices.get_untracked() else {
+                return Menu::new();
+            };
+            let Some(item) = state.item.get_untracked() else {
+                return Menu::new();
+            };
+            let Some(key) = item.subject.as_ref().map(ItemSubject::key) else {
+                return Menu::new();
+            };
+            let backend = backend.clone();
+            labels_menu(
+                &applied.get_untracked(),
+                &available,
+                checked,
+                move |name, add| {
+                    // The menu has its own scope and can outlive the details.
+                    if editable.try_get_untracked() != Some(true)
+                        || state.subject_key_untracked().as_ref() != Some(&key)
+                    {
+                        return;
+                    }
+                    if let Some(token) = backend.set_label(&item.id, &key, name, add) {
+                        state.pending_labels.update(|pending| {
+                            pending.insert(name.to_lowercase(), (token, add));
+                        });
+                    }
+                },
+            )
+        })
+        .style(move |s| {
+            let edit = editable.get();
+            s.width_full()
+                .min_width(0.0)
+                .min_height(26.0)
+                .margin_vert(3.0)
+                .padding_horiz(if edit { 5.0 } else { 0.0 })
+                .padding_vert(3.0)
+                .items_start()
+                .border_radius(theme::RADIUS)
+                .selectable(false)
+                .apply_if(edit, |s| {
+                    reached_by_tab(s).hover(|s| {
+                        s.background(theme::canvas_hover())
+                            .cursor(CursorStyle::Pointer)
+                    })
+                })
+        })
+}
+
+/// Keep applied labels first, even if the repository list is out of date.
+fn labels_menu(
+    applied: &[perch_core::Label],
+    available: &[perch_core::LabelChoice],
+    checked: Memo<std::collections::HashSet<String>>,
+    set: impl Fn(&str, bool) + 'static,
+) -> Menu {
+    let set = Rc::new(set);
+    let mut seen = std::collections::HashSet::new();
+    let mut menu = Menu::new()
+        .filter("Filter labels")
+        .max_height(LABELS_MENU_HEIGHT);
+    let description_of = |lower: &str| {
+        available
+            .iter()
+            .find(|choice| choice.name.to_lowercase() == lower)
+            .and_then(|choice| choice.description.clone())
+    };
+    let entries = applied
+        .iter()
+        .map(|l| (l.name.as_str(), l.color.as_str(), None::<&str>))
+        .chain(
+            available
+                .iter()
+                .map(|c| (c.name.as_str(), c.color.as_str(), c.description.as_deref())),
+        );
+    for (raw_name, color, description) in entries {
+        let lower = raw_name.to_lowercase();
+        if lower.is_empty() || !seen.insert(lower.clone()) {
+            continue;
+        }
+        let name = raw_name.to_owned();
+        let description = description
+            .map(str::to_owned)
+            .or_else(|| description_of(&lower));
+        let swatch = label_rgb(color);
+        let set = set.clone();
+        menu = menu.item(name.clone(), move |item| {
+            let item = item
+                .checked_when(move || {
+                    checked.try_with(|names| names.is_some_and(|names| names.contains(&lower)))
+                })
+                .toggle(move |add| set(&name, add));
+            let item = match swatch {
+                Some([r, g, b]) => item.swatch(floem::peniko::Color::from_rgb8(r, g, b)),
+                None => item,
+            };
+            match description {
+                Some(description) => item.detail(description),
+                None => item,
+            }
+        });
+    }
+    if menu.is_empty() {
+        return Menu::new().item("No repository labels", |item| item.enabled(false));
+    }
+    menu
+}
+
 fn milestone(name: String) -> impl IntoView {
     Label::new(name).style(|s| {
         s.font_size(theme::TEXT_BADGE)
@@ -4671,6 +4895,231 @@ pub(crate) mod tests {
         assert_eq!(outline.last().unwrap(), "(rohan)");
         menu.choose("u0");
         assert_eq!(menu.outline()[0], "criccomini");
+    }
+
+    #[test]
+    fn the_labels_row_appears_on_an_empty_issue_only_when_the_reader_may_edit() {
+        let (mut harness, app, state) = issue_harness();
+        open_details(&mut harness, state);
+        let key = state.subject_key().unwrap();
+        let choices = Arc::new(vec![perch_core::LabelChoice {
+            name: "bug".into(),
+            color: "d73a4a".into(),
+            description: Some("Something isn't working".into()),
+        }]);
+        let show = |repo, labels| app.apply(crate::backend::Event::LabelChoices { repo, labels });
+        let other_repo: perch_core::RepoKey = "other/repo".parse().unwrap();
+        show(other_repo, Some(choices.clone()));
+        harness.rebuild();
+        assert_eq!(rows_shown(&harness), ["Worktree"]);
+        show(key.repo.clone(), Some(choices));
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(rows_shown(&harness), ["Worktree", "Labels"]);
+        let row = rect(&harness, "summary row Labels");
+        let menu = rect(&harness, "labels menu");
+        assert!(within(menu, row));
+        assert_eq!(menu.x0, row.x0 + ICON_COLUMN);
+        assert_eq!(menu.x1, row.x1);
+        show(key.repo.clone(), Some(Arc::new(Vec::new())));
+        harness.rebuild();
+        press(&mut harness, "labels menu");
+        assert!(named(harness.root_id(), "menu-row:No repository labels").is_some());
+        close_details(state, false);
+        assert!(!crate::ui::menu::is_open());
+        open_details(&mut harness, state);
+        show(key.repo, None);
+        harness.rebuild();
+        assert_eq!(rows_shown(&harness), ["Worktree"]);
+    }
+
+    #[test]
+    fn read_only_and_wrapped_labels_rows_keep_their_alignment() {
+        let mut pull = pull_request(812);
+        pull.milestone = Some("v1.0".into());
+        pull.labels = [
+            "enhancement",
+            "tracing",
+            "needs-review",
+            "compaction",
+            "durability",
+            "performance",
+        ]
+        .into_iter()
+        .map(|name| perch_core::Label {
+            name: name.into(),
+            color: "0e8a16".into(),
+        })
+        .collect();
+        let (mut harness, app, state) = pull_request_harness_with(pull);
+        open_details(&mut harness, state);
+        let row = rect(&harness, "summary row Labels");
+        let milestone_name = rect(&harness, "summary name Milestone");
+        let title = rect(&harness, "labels row title");
+        let chips_box = rect(&harness, "labels row chips");
+        // Read-only labels align with other named metadata rows and keep
+        // their title pinned to the first line when chips wrap.
+        assert!(row.height() > theme::SUMMARY_ROW);
+        assert_eq!(title.x0, milestone_name.x0 + ICON_COLUMN);
+        assert_eq!(chips_box.x0, milestone_name.x1);
+        assert!(title.y1 <= row.y0 + theme::SUMMARY_ROW);
+
+        // Once editable, the wrapped chips still keep the title on line 1.
+        let repo = state.subject_key().unwrap().repo;
+        app.apply(crate::backend::Event::LabelChoices {
+            repo,
+            labels: Some(Arc::new(vec![perch_core::LabelChoice {
+                name: "enhancement".into(),
+                color: "0e8a16".into(),
+                description: None,
+            }])),
+        });
+        harness.rebuild();
+        harness.paint();
+        let row = rect(&harness, "summary row Labels");
+        let title = rect(&harness, "labels row title");
+        assert!(row.height() > theme::SUMMARY_ROW);
+        assert!(title.y1 <= row.y0 + theme::SUMMARY_ROW);
+    }
+
+    #[test]
+    fn the_labels_menu_checks_applied_labels_first_and_toggles_one_at_a_time() {
+        use crate::backend::{Command, Event};
+        let app = AppState::new();
+        let label = |name: &str, color: &str| perch_core::Label {
+            name: name.into(),
+            color: color.into(),
+        };
+        let choice = |name: &str, color: &str, description: Option<&str>| perch_core::LabelChoice {
+            name: name.into(),
+            color: color.into(),
+            description: description.map(str::to_owned),
+        };
+        let mut pr = pull_request(812);
+        pr.labels = vec![label("bug", "d73a4a"), label("needs review", "0075ca")];
+        let (backend, mut commands) = Backend::recording();
+        let (mut harness, state) = pull_request_window(app, pr, backend);
+        let key = state.subject_key().unwrap();
+        // Prefetched once as the item opens so details can render without pop-in.
+        assert!(std::iter::from_fn(|| commands.try_recv().ok())
+            .any(|c| matches!(c, Command::LabelChoices { key: target } if target == key)));
+        open_details(&mut harness, state);
+        assert!(std::iter::from_fn(|| commands.try_recv().ok())
+            .any(|c| matches!(c, Command::LabelChoices { key: target } if target == key)));
+        // The existing labels are visible before the permission check answers.
+        let row = named(harness.root_id(), "summary row Labels").unwrap();
+        assert!(named(row, "Label: \"bug\"").is_some());
+        press(&mut harness, "labels menu");
+        assert!(!crate::ui::menu::is_open());
+        app.apply(Event::LabelChoices {
+            repo: key.repo.clone(),
+            labels: Some(Arc::new(vec![
+                choice("BUG", "d73a4a", Some("Something isn't working")),
+                choice("enhancement", "a2eeef", Some("New feature or request")),
+                choice("good first issue", "7057ff", None),
+                choice("help wanted", "008672", Some("Extra attention is needed")),
+            ])),
+        });
+        harness.rebuild();
+        harness.paint();
+        press(&mut harness, "labels menu");
+        harness.rebuild();
+        harness.paint();
+        let filter = named(harness.root_id(), "menu-filter").unwrap();
+        assert!(harness.is_focused(filter));
+        assert!(named(harness.root_id(), "menu-row:BUG").is_none());
+        let bug_row = named(harness.root_id(), "menu-row:bug").unwrap();
+        assert!(named(bug_row, "Something isn't working").is_some());
+        assert!(!rect(&harness, "menu-check:bug").is_zero_area());
+        assert!(!rect(&harness, "menu-check:needs review").is_zero_area());
+        assert!(
+            rect(&harness, "menu-row:needs review").y1 <= rect(&harness, "menu-row:enhancement").y0
+        );
+        let mut tokens = Vec::new();
+        for (name, add) in [
+            ("help wanted", true),
+            ("bug", false),
+            ("help wanted", false),
+        ] {
+            let row = rect(&harness, &format!("menu-row:{name}"));
+            harness.pointer_move(row.center().x, row.center().y);
+            press(&mut harness, &format!("menu-row:{name}"));
+            let token = std::iter::from_fn(|| commands.try_recv().ok())
+                .find_map(|cmd| match cmd {
+                    Command::SetLabel {
+                        token,
+                        item_id,
+                        key: target,
+                        name: label,
+                        add: on,
+                    } if item_id == "pr" && target == key && label == name && on == add => {
+                        Some(token)
+                    }
+                    _ => None,
+                })
+                .expect("a single-label write for this pull request");
+            tokens.push(token);
+            assert_eq!(
+                !rect(&harness, &format!("menu-check:{name}")).is_zero_area(),
+                add
+            );
+            assert!(harness.is_focused(filter));
+        }
+        // Keep an existing checks/overview snapshot intact across `LabelsUpdated`.
+        let checks = perch_core::Checks {
+            state: CheckState::Passing,
+            url: None,
+            runs: Vec::new(),
+        };
+        let overview = Arc::new(perch_core::PullRequestOverview {
+            head_sha: state.pull_request.get_untracked().unwrap().head_sha.clone(),
+            checks: checks.clone(),
+            review_decision: None,
+            mergeable: perch_core::MergeableState::Mergeable,
+            merge_state: perch_core::MergeState::Clean,
+            viewer_can_merge_as_admin: false,
+            viewer_can_merge: Some(true),
+            viewer_can_update_change: None,
+            viewer_permission: Some(perch_core::RepositoryPermission::Write),
+            allowed_merge_methods: Default::default(),
+            auto_merge_allowed: Some(false),
+            auto_merge_enabled: false,
+            squash_message: Default::default(),
+            merge_message: Default::default(),
+            cross_repository: false,
+            maintainer_can_modify: false,
+        });
+        state.pull_request_overview.set(Some(overview.clone()));
+        state.checks.set(Some(Arc::new(checks)));
+        // The first addition landed, but a later click already took it off.
+        let mut updated_item = (*state.item.get_untracked().unwrap()).clone();
+        let next_labels = vec![
+            label("bug", "d73a4a"),
+            label("needs review", "0075ca"),
+            label("help wanted", "008672"),
+        ];
+        if let Some(ItemSubject::PullRequest(pr)) = updated_item.subject.as_mut() {
+            pr.labels = next_labels.clone();
+        }
+        app.apply(Event::LabelsUpdated {
+            item_id: updated_item.id.clone(),
+            item: Arc::new(updated_item),
+            key: key.clone(),
+            labels: Arc::new(next_labels),
+        });
+        app.apply(Event::LabelChangeSettled { token: tokens[0] });
+        harness.rebuild();
+        assert!(rect(&harness, "menu-check:help wanted").is_zero_area());
+        assert_eq!(state.pull_request_overview.get_untracked(), Some(overview));
+        assert!(state.checks.get_untracked().is_some());
+        // A rejected removal settles without an updated snapshot. Its
+        // check returns without moving the other checks or closing the menu.
+        app.apply(Event::LabelChangeSettled { token: tokens[1] });
+        harness.rebuild();
+        assert!(!rect(&harness, "menu-check:bug").is_zero_area());
+        assert!(rect(&harness, "menu-check:help wanted").is_zero_area());
+        assert!(harness.is_focused(filter));
+        crate::ui::menu::close();
     }
 
     #[test]

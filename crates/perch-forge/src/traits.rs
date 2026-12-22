@@ -734,6 +734,9 @@ pub trait Forge: Send + Sync {
     fn assignees(&self) -> Option<&dyn AssigneeForge> {
         None
     }
+    fn labels(&self) -> Option<&dyn LabelForge> {
+        None
+    }
     fn change_state(&self) -> Option<&dyn ChangeStateForge> {
         None
     }
@@ -953,6 +956,23 @@ pub trait AssigneeForge: Send + Sync {
         login: &'a str,
         assign: bool,
     ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>>;
+}
+
+/// Apply existing repository labels to issues and change requests.
+pub trait LabelForge: Send + Sync {
+    /// Choices for the picker, or None when the viewer cannot edit labels.
+    fn available_labels<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<Option<Vec<perch_core::LabelChoice>>, ForgeError>>;
+
+    /// Add or remove just this label and return the subject's resulting labels.
+    fn change_label<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        name: &'a str,
+        add: bool,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::Label>, ForgeError>>;
 }
 
 /// Optional inbox / notifications / To-Dos capability.

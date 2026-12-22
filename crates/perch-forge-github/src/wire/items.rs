@@ -44,14 +44,39 @@ pub struct IssuePayload {
     pub pull_request: Option<serde::de::IgnoredAny>,
 }
 
-/// A label as GitHub sends it. `color` is nullable there, which `Label`
-/// does not allow.
+/// A label as GitHub sends it. `color` and `description` are nullable there,
+/// which `Label` does not allow.
 #[derive(Debug, Deserialize)]
 pub struct LabelRef {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl From<LabelRef> for Label {
+    fn from(label: LabelRef) -> Self {
+        Self {
+            name: label.name,
+            color: label.color.unwrap_or_default(),
+        }
+    }
+}
+
+impl From<LabelRef> for LabelChoice {
+    fn from(label: LabelRef) -> Self {
+        let description = label
+            .description
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty());
+        Self {
+            name: label.name,
+            color: label.color.unwrap_or_default(),
+            description,
+        }
+    }
 }
 
 impl IssuePayload {
@@ -82,14 +107,7 @@ impl IssuePayload {
             state_reason: self.state_reason,
             author_login,
             author_avatar_url,
-            labels: self
-                .labels
-                .into_iter()
-                .map(|l| Label {
-                    name: l.name,
-                    color: l.color.unwrap_or_default(),
-                })
-                .collect(),
+            labels: self.labels.into_iter().map(Into::into).collect(),
             assignees: self.assignees.into_iter().map(|u| u.login).collect(),
             comments: self.comments,
             created_at: self.created_at,

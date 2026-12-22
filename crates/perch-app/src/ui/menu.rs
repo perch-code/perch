@@ -78,6 +78,22 @@ enum Entry {
     Separator,
 }
 
+/// Most checks belong to the menu. A live check follows an external
+/// value, so it can revert if an asynchronous change fails.
+enum Check {
+    Local(Cell<bool>),
+    Live(Rc<dyn Fn() -> bool>),
+}
+
+impl Check {
+    fn get(&self) -> bool {
+        match self {
+            Self::Local(value) => value.get(),
+            Self::Live(read) => read(),
+        }
+    }
+}
+
 /// One command: its name, what it does, and how it looks.
 pub struct Item {
     label: String,
@@ -86,7 +102,9 @@ pub struct Item {
     icon_turns: bool,
     /// Whether it is checked, for a row of a set; none for a command.
     /// A row that toggles flips it while the menu is up.
-    checked: Option<Cell<bool>>,
+    checked: Option<Check>,
+    /// A color sample in the icon column.
+    swatch: Option<Color>,
     enabled: bool,
     shortcut: Option<Shortcut>,
     /// Words at the row's end in the shortcut's place, such as when a
@@ -141,6 +159,7 @@ impl Menu {
             icon: None,
             icon_turns: false,
             checked: None,
+            swatch: None,
             enabled: true,
             shortcut: None,
             detail: None,
@@ -364,7 +383,10 @@ impl Menu {
     fn live(&self, index: usize) -> bool {
         match &self.entries[index] {
             Entry::Item(i) => {
-                let over = i.checked.is_some() && !i.is_checked() && self.full();
+                let over = self.most_checked.is_some()
+                    && i.checked.is_some()
+                    && !i.is_checked()
+                    && self.full();
                 i.enabled && !i.gone.get() && !over
             }
             Entry::Submenu { menu, .. } => menu.enabled,
@@ -434,7 +456,7 @@ impl Item {
     /// Whether it is checked, for a row of a set or one that toggles;
     /// none for a command.
     pub(crate) fn check_state(&self) -> Option<bool> {
-        self.checked.as_ref().map(Cell::get)
+        self.checked.as_ref().map(Check::get)
     }
 
     /// The keys shown at its end.
@@ -463,14 +485,25 @@ impl Item {
     /// that is on. A menu with any such row keeps room for the check on
     /// every row, so the names line up whichever is checked.
     pub fn checked(mut self, checked: bool) -> Self {
-        self.checked = Some(Cell::new(checked));
+        self.checked = Some(Check::Local(Cell::new(checked)));
+        self
+    }
+
+    pub fn checked_when(mut self, read: impl Fn() -> bool + 'static) -> Self {
+        self.checked = Some(Check::Live(Rc::new(read)));
+        self
+    }
+
+    pub fn swatch(mut self, color: Color) -> Self {
+        self.swatch = Some(color);
         self
     }
 
     /// A check that picking flips, leaving the menu up, for a set any
     /// number of which may be on: `toggled` runs with the new state.
     pub fn toggle(mut self, toggled: impl Fn(bool) + 'static) -> Self {
-        self.checked.get_or_insert_with(|| Cell::new(false));
+        self.checked
+            .get_or_insert_with(|| Check::Local(Cell::new(false)));
         self.toggle = Some(Rc::new(toggled));
         self
     }
@@ -545,7 +578,7 @@ impl Item {
     }
 
     fn is_checked(&self) -> bool {
-        self.checked.as_ref().is_some_and(Cell::get)
+        self.checked.as_ref().is_some_and(Check::get)
     }
 
     /// Flip the check, and say what it is now.
@@ -553,8 +586,11 @@ impl Item {
         let Some(checked) = &self.checked else {
             return false;
         };
-        checked.set(!checked.get());
-        checked.get()
+        let next = !checked.get();
+        if let Check::Local(value) = checked {
+            value.set(next);
+        }
+        next
     }
 }
 
@@ -1685,7 +1721,7 @@ fn panel_rows(host: Rc<Host>, level: Level) -> (floem::AnyView, floem::AnyView) 
         .iter()
         .any(|e| matches!(e, Entry::Item(i) if i.checked.is_some()));
     let icons = menu.entries.iter().any(|e| match e {
-        Entry::Item(i) => i.icon.is_some(),
+        Entry::Item(i) => i.icon.is_some() || i.swatch.is_some(),
         Entry::Submenu { menu, .. } => menu.icon.is_some(),
         Entry::Separator => false,
     });
@@ -1911,15 +1947,32 @@ fn row(
             ..
         })
     );
-    let icon = icons.then(|| match icon {
-        Some(SidebarIcon::Refresh) if icon_turns => crate::review::run_view::turning_arrow(icon_fg)
-            .style(|s| s.size(16.0, 16.0).flex_shrink(0.0_f32))
-            .into_any(),
-        Some(icon) => sidebar_glyph(icon, icon_fg)
+    let swatch = match entry {
+        Entry::Item(i) => i.swatch,
+        _ => None,
+    };
+    let icon = icons.then(|| match (icon, swatch) {
+        (Some(SidebarIcon::Refresh), _) if icon_turns => {
+            crate::review::run_view::turning_arrow(icon_fg)
+                .style(|s| s.size(16.0, 16.0).flex_shrink(0.0_f32))
+                .into_any()
+        }
+        (Some(icon), _) => sidebar_glyph(icon, icon_fg)
             .debug_name(format!("menu-icon:{icon:?}"))
             .style(|s| s.size(16.0, 16.0).flex_shrink(0.0_f32))
             .into_any(),
-        None => Empty::new()
+        (None, Some(color)) => Empty::new()
+            .style(move |s| {
+                s.size(12.0, 12.0)
+                    .margin_horiz(2.0)
+                    .border_radius(6.0)
+                    .background(color)
+                    .border(1.0)
+                    .border_color(theme::fg().with_alpha(0.15))
+                    .flex_shrink(0.0_f32)
+            })
+            .into_any(),
+        (None, None) => Empty::new()
             .style(|s| s.width(16.0).flex_shrink(0.0_f32))
             .into_any(),
     });

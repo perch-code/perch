@@ -1193,6 +1193,7 @@ impl ServerStatuses {
 }
 
 type SubjectUsers<K> = HashMap<K, Option<Arc<Vec<perch_core::MentionableUser>>>>;
+type RepoLabels = HashMap<perch_core::RepoKey, Option<Arc<Vec<perch_core::LabelChoice>>>>;
 
 /// A pending message-level scroll target within a focused thread card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1730,6 +1731,12 @@ pub struct ReviewState {
     /// may not, and absent until GitHub says. Kept per item, not per
     /// repository, since whoever took part in one can be assigned to it.
     pub assignable: RwSignal<SubjectUsers<perch_core::SubjectKey>>,
+    /// Repository labels the viewer may apply, by repository, when editable;
+    /// none when read-only or archived, and absent until the forge answers.
+    pub label_choices: RwSignal<RepoLabels>,
+    /// Latest outstanding request per label. An earlier answer must not
+    /// flip a check the reader has already toggled again.
+    pub pending_labels: RwSignal<HashMap<String, (u64, bool)>>,
     /// Who each open pull request can request a review from, by
     /// repository and number, when the reader may request reviewers; none when
     /// they may not, and absent until GitHub says.
@@ -1982,6 +1989,16 @@ impl ReviewState {
             })
     }
 
+    pub(crate) fn subject_key(self) -> Option<perch_core::SubjectKey> {
+        self.item
+            .with(|i| Some(i.as_ref()?.subject.as_ref()?.key()))
+    }
+
+    pub(crate) fn subject_key_untracked(self) -> Option<perch_core::SubjectKey> {
+        self.item
+            .with_untracked(|i| Some(i.as_ref()?.subject.as_ref()?.key()))
+    }
+
     pub(crate) fn forge_kind(self) -> Option<perch_core::ForgeKind> {
         let repo = self.subject_repo()?;
         match self.forge_routing {
@@ -2221,6 +2238,8 @@ impl ReviewState {
             approvals: RwSignal::new(Vec::new()),
             grants: RwSignal::new(HashMap::new()),
             assignable: RwSignal::new(HashMap::new()),
+            label_choices: RwSignal::new(HashMap::new()),
+            pending_labels: RwSignal::new(HashMap::new()),
             requestable_reviewers: RwSignal::new(HashMap::new()),
             last_destination: [RwSignal::new(None), RwSignal::new(None)],
             agent: RwSignal::new(perch_core::AgentConfig::default()),
@@ -2446,6 +2465,7 @@ impl ReviewState {
             self.details_open.set(false);
             self.details_opener.set(None);
             self.details_anchor.set(None);
+            self.pending_labels.set(HashMap::new());
             self.review_launcher_draft.set(None);
             self.review_launcher_instructions.set(String::new());
             self.review_launcher_uncommitted.set(None);

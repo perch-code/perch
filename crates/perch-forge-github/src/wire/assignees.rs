@@ -1,6 +1,6 @@
 pub use perch_core::assignees::*;
 
-use super::{mentions::MentionableUser, pulls::RepositoryPermission};
+use super::mentions::MentionableUser;
 use serde::Deserialize;
 
 /// The reader's permission on the repository, its assignable users, and
@@ -75,17 +75,7 @@ impl AssignableData {
     /// repository's assignable users, each once.
     pub fn into_assignable(self) -> Option<Vec<MentionableUser>> {
         let repository = self.repository?;
-        let permission = crate::wire::pulls::repository_permission(
-            repository.viewer_permission.as_deref().unwrap_or_default(),
-        );
-        let may_assign = matches!(
-            permission,
-            RepositoryPermission::Admin
-                | RepositoryPermission::Maintain
-                | RepositoryPermission::Write
-                | RepositoryPermission::Triage
-        );
-        if !may_assign {
+        if !super::pulls::can_triage(repository.viewer_permission.as_deref()) {
             return None;
         }
         let suggested = repository.item.and_then(|item| item.suggested_actors);

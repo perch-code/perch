@@ -1,9 +1,6 @@
 pub use perch_core::reviewers::*;
 
-use super::{
-    mentions::MentionableUser,
-    pulls::{RepositoryPermission, Reviewer},
-};
+use super::{mentions::MentionableUser, pulls::Reviewer};
 use serde::Deserialize;
 
 /// The reader's login and permission on the repository, the pull
@@ -101,16 +98,7 @@ impl RequestableData {
             .viewer
             .map(|v| v.login)
             .filter(|login| !login.is_empty());
-        let permission = crate::wire::pulls::repository_permission(
-            repository.viewer_permission.as_deref().unwrap_or_default(),
-        );
-        let has_triage = matches!(
-            permission,
-            RepositoryPermission::Admin
-                | RepositoryPermission::Maintain
-                | RepositoryPermission::Write
-                | RepositoryPermission::Triage
-        );
+        let has_triage = super::pulls::can_triage(repository.viewer_permission.as_deref());
         let is_author = match (&viewer, &author) {
             (Some(v), Some(a)) => v.eq_ignore_ascii_case(a),
             _ => false,

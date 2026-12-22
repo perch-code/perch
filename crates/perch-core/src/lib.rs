@@ -65,7 +65,7 @@ pub use id::{
 };
 pub use items::{
     Checkout as ItemCheckout, Diverged, Divergence, Issue, IssueCloseReason, IssueRights, Item,
-    Label, Subject as ItemSubject, SubjectKind as ItemKind,
+    Label, LabelChoice, Subject as ItemSubject, SubjectKind as ItemKind,
 };
 pub use mentions::MentionableUser;
 pub use model::{
