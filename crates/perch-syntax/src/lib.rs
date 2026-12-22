@@ -541,7 +541,9 @@ pub fn highlight(language: Language, source: &str) -> Vec<Span> {
 /// The block grammar injects an inline grammar for emphasis, code spans and
 /// links, but tree-sitter-highlight emits nothing from that layer here, so
 /// the inline grammar is run over the text directly and its spans dropped
-/// inside fenced code. For a question in a text box, that is the whole job.
+/// inside literal blocks (fenced or indented code blocks and link titles).
+/// Spans may overlap when inline styles appear inside headings or nested
+/// emphasis; they are ordered outermost-first so callers can layer them.
 pub fn highlight_markdown(source: &str) -> Vec<Span> {
     let mut spans = with_highlighter(source.len(), |highlighter| {
         let Some(config) = Language::Markdown.config() else {
@@ -594,14 +596,37 @@ pub fn highlight_markdown(source: &str) -> Vec<Span> {
     let Some(inline) = markdown_inline() else {
         return spans;
     };
-    let fences = fenced_ranges(source);
+    // Skip inline parsing inside fenced code (including unclosed fences while
+    // typing) and any block-level literal/fence delimiter span (indented code
+    // blocks, tilde fences, fences inside blockquotes/lists, link titles).
+    let mut skip = fenced_ranges(source);
+    for span in &spans {
+        if matches!(
+            capture_name(span.capture_usize()),
+            "text.literal" | "punctuation.delimiter"
+        ) {
+            skip.push(span.range());
+        }
+    }
+    skip.sort_by_key(|r| (r.start, r.end));
+    let mut merged_skip: Vec<std::ops::Range<usize>> = Vec::with_capacity(skip.len());
+    for range in skip {
+        if let Some(last) = merged_skip.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged_skip.push(range);
+    }
+
     with_highlighter(source.len(), |highlighter| {
         let events = match highlighter.highlight(inline, source.as_bytes(), None, None, |_| None) {
             Ok(events) => events,
             Err(_) => return,
         };
         let mut stack: Vec<u16> = Vec::with_capacity(8);
-        let mut fence_idx = 0usize;
+        let mut skip_idx = 0usize;
         for event in events.flatten() {
             match event {
                 HighlightEvent::HighlightStart(Highlight(index)) => stack.push(index as u16),
@@ -609,20 +634,38 @@ pub fn highlight_markdown(source: &str) -> Vec<Span> {
                     stack.pop();
                 }
                 HighlightEvent::Source { start, end } => {
-                    if let Some(&capture) = stack.last() {
-                        while fence_idx < fences.len() && fences[fence_idx].end <= start {
-                            fence_idx += 1;
-                        }
-                        let in_fence =
-                            fence_idx < fences.len() && fences[fence_idx].contains(&start);
-                        if start < end && !in_fence {
-                            if let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end))
-                            {
+                    let Some(&last) = stack.last() else {
+                        continue;
+                    };
+                    while skip_idx < merged_skip.len() && merged_skip[skip_idx].end <= start {
+                        skip_idx += 1;
+                    }
+                    let in_skip =
+                        skip_idx < merged_skip.len() && merged_skip[skip_idx].contains(&start);
+                    if start < end && !in_skip {
+                        if let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) {
+                            if matches!(
+                                capture_name(last as usize),
+                                "punctuation.delimiter" | "punctuation.special"
+                            ) {
                                 spans.push(Span {
                                     start,
                                     end,
-                                    capture,
+                                    capture: last,
                                 });
+                            } else {
+                                // Emit the full active stack (outermost first)
+                                // so nested inline styles like `**bold *em***`
+                                // or `[**bold link**](url)` keep every layer.
+                                for (i, &capture) in stack.iter().enumerate() {
+                                    if !stack[..i].contains(&capture) {
+                                        spans.push(Span {
+                                            start,
+                                            end,
+                                            capture,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -630,7 +673,10 @@ pub fn highlight_markdown(source: &str) -> Vec<Span> {
             }
         }
     });
-    spans.sort_by_key(|s| (s.start, s.end));
+    // Outermost spans first: earlier start first, longer span first on equal
+    // start, and stable sort preserves block-before-inline and stack order on
+    // equal ranges.
+    spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
     spans
 }
 
@@ -871,6 +917,64 @@ mod tests {
             names.contains(&("text.literal", "**not bold**\n")),
             "{names:?}"
         );
+        assert!(
+            !names
+                .iter()
+                .any(|(n, t)| *n == "text.strong" && t.contains("not bold")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_highlighting_orders_nested_spans_outermost_first_and_skips_code_blocks() {
+        let src = concat!(
+            "### `RetentionIterator` fix alone is not enough\n",
+            "plain **bold *em* and `code` bold** and ***both***\n",
+            "[**bold link**](https://example.com)\n",
+            "\n",
+            "    **indented not bold**\n",
+            "\n",
+            "~~~\n",
+            "**tilde not bold**\n",
+            "~~~\n",
+        );
+        let spans = highlight_markdown(src);
+        let names: Vec<(&str, &str)> = spans
+            .iter()
+            .map(|s| (super::capture_name(s.capture_usize()), &src[s.range()]))
+            .collect();
+
+        // Heading text starts at the exact same byte as the opening backtick;
+        // `text.title` must precede the narrower inline spans.
+        let title_pos = names
+            .iter()
+            .position(|&(n, t)| {
+                n == "text.title" && t == "`RetentionIterator` fix alone is not enough"
+            })
+            .unwrap_or_else(|| panic!("missing text.title in {names:?}"));
+        let tick_pos = names
+            .iter()
+            .position(|&(n, t)| n == "punctuation.delimiter" && t == "`")
+            .unwrap_or_else(|| panic!("missing backtick delimiter in {names:?}"));
+        assert!(
+            title_pos < tick_pos,
+            "outer text.title must precede inner delimiter: {names:?}"
+        );
+
+        // Nested inline styles keep every enclosing capture.
+        assert!(names.contains(&("text.strong", "em")), "{names:?}");
+        assert!(names.contains(&("text.emphasis", "em")), "{names:?}");
+        assert!(names.contains(&("text.strong", "code")), "{names:?}");
+        assert!(names.contains(&("text.literal", "code")), "{names:?}");
+        assert!(names.contains(&("text.emphasis", "both")), "{names:?}");
+        assert!(names.contains(&("text.strong", "both")), "{names:?}");
+        assert!(
+            names.contains(&("text.reference", "bold link")),
+            "{names:?}"
+        );
+        assert!(names.contains(&("text.strong", "bold link")), "{names:?}");
+
+        // Indented code blocks and tilde fences do not get inline emphasis.
         assert!(
             !names
                 .iter()
