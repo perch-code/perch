@@ -128,6 +128,55 @@ impl Thread {
     }
 }
 
+/// Merge per-account notification lists into one newest-first inbox while
+/// preserving each account's own order.
+///
+/// GitHub orders its inbox by when it last notified the reader rather than by
+/// `updated_at`, which also moves for things that notify no one (the reader's
+/// own comment or review, an edited comment, a label). A single account is
+/// returned in its exact order; multiple accounts are interleaved by each
+/// list's monotonically non-increasing effective time (the running minimum of
+/// `updated_at` from top to bottom).
+pub fn merge_account_threads(groups: Vec<Vec<Thread>>) -> Vec<Thread> {
+    let mut non_empty: Vec<Vec<Thread>> = groups
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    if non_empty.len() == 1 {
+        return non_empty.pop().unwrap();
+    }
+    let total: usize = non_empty.iter().map(Vec::len).sum();
+    let mut iters: Vec<_> = non_empty
+        .into_iter()
+        .map(|group| {
+            let mut bound = Timestamp::MAX;
+            let stamped: Vec<(Timestamp, Thread)> = group
+                .into_iter()
+                .map(|thread| {
+                    bound = bound.min(thread.updated_at);
+                    (bound, thread)
+                })
+                .collect();
+            stamped.into_iter().peekable()
+        })
+        .collect();
+    let mut out = Vec::with_capacity(total);
+    while let Some((best_idx, _)) = iters
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, iter)| iter.peek().map(|(at, _)| (i, *at)))
+        .max_by(|(i_a, at_a), (i_b, at_b)| at_a.cmp(at_b).then_with(|| i_b.cmp(i_a)))
+    {
+        if let Some((_, thread)) = iters[best_idx].next() {
+            out.push(thread);
+        }
+    }
+    out
+}
+
 /// What one look at a notification's pull request or issue found: who
 /// opened it, the state it was in, and on a pull request its churn and
 /// whether a review is still wanted.
@@ -753,5 +802,43 @@ mod tests {
         assert!(owned_json.contains("\"forge\":\"github\""));
         let parsed_owned: Thread = serde_json::from_str(&owned_json).unwrap();
         assert_eq!(parsed_owned.forge, Some(ForgeId::new("github").unwrap()));
+    }
+
+    #[test]
+    fn merge_account_threads_preserves_single_account_order_and_clamps_multi_account_order() {
+        let at = |id: &str, ts: &str| {
+            let mut t = thread_with_url(None);
+            t.id = id.into();
+            t.updated_at = ts.parse().unwrap();
+            t
+        };
+        // A single account keeps GitHub's exact order even when a lower row's
+        // updated_at moved ahead of the top row (e.g. the reader's own comment).
+        let single = vec![
+            at("top", "2026-09-17T12:00:00Z"),
+            at("middle", "2026-09-17T11:00:00Z"),
+            at("commented", "2026-09-17T12:05:00Z"),
+        ];
+        assert_eq!(
+            merge_account_threads(vec![single.clone()])
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["top", "middle", "commented"]
+        );
+
+        // Across multiple accounts, the lower GitHub row stays clamped to the
+        // row above it and cannot leapfrog a newer row from another account.
+        let other = vec![
+            at("other-new", "2026-09-17T11:30:00Z"),
+            at("other-old", "2026-09-17T10:00:00Z"),
+        ];
+        assert_eq!(
+            merge_account_threads(vec![single, other])
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["top", "other-new", "middle", "commented", "other-old"]
+        );
     }
 }

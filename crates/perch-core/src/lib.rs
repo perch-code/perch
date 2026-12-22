@@ -69,8 +69,8 @@ pub use items::{
 };
 pub use mentions::MentionableUser;
 pub use model::{
-    Participant, Reason, Repository, RunSnapshot, Subject, SubjectKind, SubjectSnapshot,
-    SubjectState, Thread,
+    merge_account_threads, Participant, Reason, Repository, RunSnapshot, Subject, SubjectKind,
+    SubjectSnapshot, SubjectState, Thread,
 };
 pub use pulls::{
     CheckStatus, CommitMessage, MergeMethod, MergeMethods, MergeResult, MergeState, MergeableState,

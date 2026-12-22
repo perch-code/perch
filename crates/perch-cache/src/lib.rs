@@ -3863,20 +3863,38 @@ impl Cache {
     }
 
     fn threads_for_owner(&self, owner: Option<&str>) -> Result<Vec<Thread>, CacheError> {
-        let mut stmt = self.conn.prepare("SELECT json FROM threads WHERE ?1 IS NULL OR forge_id=?1 ORDER BY position,forge_id,id")?;
-        let rows = stmt.query_map([owner], |row| row.get::<_, String>(0))?;
-        let mut threads: Vec<Thread> = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT forge_id, json FROM threads WHERE ?1 IS NULL OR forge_id=?1 ORDER BY position, forge_id, id",
+        )?;
+        let rows = stmt.query_map([owner], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut group_index: HashMap<String, usize> = HashMap::new();
+        let mut groups: Vec<Vec<Thread>> = Vec::new();
         for row in rows {
-            threads.push(serde_json::from_str(&row?)?);
+            let (forge_id, json) = row?;
+            let idx = match group_index.get(&forge_id) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = groups.len();
+                    group_index.insert(forge_id, idx);
+                    groups.push(Vec::new());
+                    idx
+                }
+            };
+            groups[idx].push(serde_json::from_str(&json)?);
         }
         let marks = notification_marks(&self.conn, owner)?;
         let now = Timestamp::now();
-        threads.retain(|thread| {
-            let (account, native) = notification_ids::thread_owner_native(thread);
-            marks
-                .get(&(account.to_owned(), native.to_owned()))
-                .is_none_or(|mark| !mark.hides(thread, now))
-        });
+        for group in &mut groups {
+            group.retain(|thread| {
+                let (account, native) = notification_ids::thread_owner_native(thread);
+                marks
+                    .get(&(account.to_owned(), native.to_owned()))
+                    .is_none_or(|mark| !mark.hides(thread, now))
+            });
+        }
+        let mut threads = perch_core::merge_account_threads(groups);
         self.apply_notification_pins(&mut threads)?;
         Ok(threads)
     }
@@ -12541,6 +12559,50 @@ mod tests {
                 "2026-09-17T11:00:00Z",
             )
         }
+    }
+
+    #[test]
+    fn load_threads_preserves_single_account_position_and_merges_multiple_accounts_by_listed_at() {
+        let c = Cache::open_in_memory().unwrap();
+        let gh = perch_core::ForgeId::new("github").unwrap();
+        let lab = perch_core::ForgeId::new("lab").unwrap();
+        // Single account with a lower row whose updated_at is newer than the top row.
+        let top = notification_thread("1", "2026-09-17T12:00:00Z");
+        let mid = notification_thread("2", "2026-09-17T11:00:00Z");
+        let commented = notification_thread("3", "2026-09-17T12:05:00Z");
+        c.replace_threads_for_forge(&gh, &[top, mid, commented], Some("v1"), || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c.load_threads()
+                .unwrap()
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["forge:github:1", "forge:github:2", "forge:github:3"]
+        );
+
+        // Adding a second account interleaves by clamped listed_at without
+        // letting the lower GitHub row jump ahead of the newer GitLab row.
+        let lab_new = notification_thread("gl:todo:1", "2026-09-17T11:30:00Z");
+        let lab_old = notification_thread("gl:todo:2", "2026-09-17T10:00:00Z");
+        c.replace_threads_for_forge(&lab, &[lab_new, lab_old], Some("v2"), || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c.load_threads()
+                .unwrap()
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "forge:github:1",
+                "forge:lab:gl:todo:1",
+                "forge:github:2",
+                "forge:github:3",
+                "forge:lab:gl:todo:2",
+            ]
+        );
     }
 
     #[test]

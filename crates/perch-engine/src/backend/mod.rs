@@ -61,6 +61,7 @@ mod review_consolidation;
 pub mod reviews;
 pub(crate) mod runs;
 mod search;
+mod self_activity;
 mod settings;
 mod star;
 mod test_code;
@@ -5288,6 +5289,8 @@ async fn run(
         assignments: Arc::default(),
         reviewer_requests: Arc::default(),
         seen_notifications: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        self_posted_comments: Default::default(),
+        auto_read_notifications: Default::default(),
         refreshing: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         reading_notifications: Default::default(),
         homes_refreshed: Default::default(),
@@ -6805,7 +6808,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             }
             Command::RefreshOpenItem { item_id } => {
                 let ctx = ctx.clone();
-                tokio::spawn(async move { refresh_open_item(&ctx, &item_id).await });
+                tokio::spawn(async move { refresh_open_item_by_reader(&ctx, &item_id).await });
             }
             Command::RefreshIssueHome { item_id } => {
                 let repo = ctx.slot.lock().ok().and_then(|guard| {
@@ -7985,6 +7988,14 @@ struct Ctx {
     /// Notifications already acted on, by id and time, so one GitHub keeps
     /// returning does not refresh an open item again on every poll.
     seen_notifications: Arc<std::sync::Mutex<std::collections::HashSet<(String, Timestamp)>>>,
+    /// Comments and reviews the reader posted in this session, by subject, so
+    /// a poll echoing the reader's own activity back does not mark the thread
+    /// unread, move it to the top of the inbox, or offer to refresh the open
+    /// item for a comment they just wrote.
+    self_posted_comments: Arc<std::sync::Mutex<self_activity::SelfPostedStore>>,
+    /// Self-comment notification revisions we have already requested a quiet
+    /// forge mark-read for, so stale poll snapshots do not repeat PATCH calls.
+    auto_read_notifications: Arc<std::sync::Mutex<std::collections::HashSet<(String, Timestamp)>>>,
     /// Items whose GitHub side is being fetched again right now.
     refreshing: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Notifications GitHub is being asked to mark read right now, so an
@@ -9757,6 +9768,131 @@ impl Ctx {
         self.send_marked_notifications();
     }
 
+    fn record_self_activity(
+        &self,
+        subject: &perch_core::SubjectKey,
+        target: Option<self_activity::SelfActivityTarget>,
+        at: Timestamp,
+        is_review: bool,
+    ) {
+        if let Ok(mut posted) = self.self_posted_comments.lock() {
+            posted.record(subject, target, at, is_review);
+        }
+    }
+
+    fn record_posted_comment_activity(
+        &self,
+        subject: &perch_core::SubjectKey,
+        posted: &perch_forge::PostedComment,
+        is_review: bool,
+    ) {
+        let (target, at) = self_activity::target_from_posted(posted);
+        self.record_self_activity(subject, target, at, is_review);
+    }
+
+    fn matches_self_comment_thread(
+        &self,
+        thread: &Thread,
+        prev_meta: Option<&(perch_core::Reason, Option<String>)>,
+        viewer: Option<&perch_core::AccountIdentity>,
+        allow_cache_lookup: bool,
+    ) -> bool {
+        let Some((kind, number)) = thread.subject_identity() else {
+            return false;
+        };
+        let subject = perch_core::SubjectKey::new(thread.repository.key.clone(), kind, number);
+        let entries: Option<Vec<self_activity::SelfPostedEntry>> = self
+            .self_posted_comments
+            .lock()
+            .ok()
+            .and_then(|store| store.entries(&subject).map(|slice| slice.to_vec()));
+        self_activity::matches_self_activity(
+            thread,
+            prev_meta,
+            entries.as_deref(),
+            viewer.filter(|_| allow_cache_lookup),
+            || {
+                self.with_cache(|c| {
+                    let item = c
+                        .find_item_by_subject(&subject.repo, subject.kind, subject.number)
+                        .ok()
+                        .flatten()?;
+                    c.load_discussion(&item.id)
+                        .ok()
+                        .flatten()
+                        .map(|(_, discussion)| discussion)
+                })
+                .flatten()
+            },
+        )
+    }
+
+    fn is_self_comment_for_open_item(&self, thread: &Thread, item_id: &str) -> bool {
+        let Some((kind, number)) = thread.subject_identity() else {
+            return false;
+        };
+        let registry = self.forges();
+        let routes = NotificationRoutes::new(&self.config(), self.drivers.as_ref());
+        let viewer = routes
+            .origin(thread)
+            .and_then(|(owner, _)| {
+                registry
+                    .by_id(owner)
+                    .filter(|forge| {
+                        forge
+                            .notifications()
+                            .is_some_and(|inbox| inbox.features().unread)
+                    })
+                    .and_then(|forge| registry.verified_account(forge.as_ref()))
+                    .or_else(|| {
+                        registry
+                            .verified_login(owner)
+                            .map(|login| perch_core::AccountIdentity::Login(login.to_owned()))
+                    })
+            })
+            .or_else(|| {
+                registry
+                    .for_repo(&thread.repository.key)
+                    .filter(|forge| {
+                        forge
+                            .notifications()
+                            .is_some_and(|inbox| inbox.features().unread)
+                    })
+                    .and_then(|forge| registry.verified_account(forge.as_ref()))
+            });
+        // Skip forges whose inbox has no read state (e.g. GitLab To-Dos).
+        if routes.origin(thread).is_some_and(|(owner, _)| {
+            registry.by_id(owner).is_some_and(|forge| {
+                forge
+                    .notifications()
+                    .is_some_and(|inbox| !inbox.features().unread)
+            })
+        }) {
+            return false;
+        }
+        let subject = perch_core::SubjectKey::new(thread.repository.key.clone(), kind, number);
+        let entries: Option<Vec<self_activity::SelfPostedEntry>> = self
+            .self_posted_comments
+            .lock()
+            .ok()
+            .and_then(|store| store.entries(&subject).map(|slice| slice.to_vec()));
+        self_activity::matches_self_activity(
+            thread,
+            None,
+            entries.as_deref(),
+            viewer.as_ref(),
+            || {
+                self.with_cache(|c| {
+                    c.load_discussion(item_id)
+                        .ok()
+                        .flatten()
+                        .map(|(_, discussion)| discussion)
+                })
+                .flatten()
+            },
+        )
+    }
+
     fn replace_notification_rows(
         &self,
         mut threads: Vec<Thread>,
@@ -9775,6 +9911,18 @@ impl Ctx {
                 }) == Some(true)
             })
         };
+        let local_registry = poll.is_none().then(|| self.forges());
+        let registry = poll.as_ref().map_or_else(
+            || local_registry.as_ref().unwrap(),
+            |p| &p.connections.registry,
+        );
+        let local_routes = poll
+            .is_none()
+            .then(|| NotificationRoutes::new(&self.config(), self.drivers.as_ref()));
+        let routes = poll.as_ref().map_or_else(
+            || local_routes.as_ref().expect("routes initialized"),
+            |p| p.routes,
+        );
         // A list a panic left behind is still the list.
         let mut current = self
             .notifications
@@ -9787,15 +9935,6 @@ impl Ctx {
                     .is_some_and(|(id, _)| p.changed.contains_key(id))
             })
         };
-        if let Some(p) = &poll {
-            threads.extend(
-                current
-                    .iter()
-                    .filter(|t| p.routes.origin(t).is_some() && !refreshed(t))
-                    .cloned(),
-            );
-            threads.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
-        }
         // A local mark-unread reminder belongs to the thread, and is
         // carried for as long as GitHub reports the thread read, whatever
         // revision that is. A newer revision that is read is nearly always
@@ -9837,14 +9976,29 @@ impl Ctx {
             .with_cache(|c| c.load_snoozed_threads())
             .and_then(Result::ok)
             .unwrap_or_default();
-        let (local_unread, local_read, restored, snapshots, runs) = {
+        let (local_unread, prev_github_unread, prev_meta, local_read, restored, snapshots, runs) = {
             let carried = || current.iter().chain(&done).chain(&snoozed);
+            let mut prev_meta = std::collections::HashMap::new();
+            for thread in carried() {
+                prev_meta.entry(thread.id.clone()).or_insert_with(|| {
+                    (
+                        thread.reason.clone(),
+                        thread.subject.latest_comment_url.clone(),
+                    )
+                });
+            }
             (
                 current
                     .iter()
                     .filter(|thread| thread.local_unread)
                     .map(|thread| thread.id.clone())
                     .collect::<std::collections::HashSet<_>>(),
+                current
+                    .iter()
+                    .filter(|thread| thread.unread && !thread.local_unread)
+                    .map(|thread| thread.id.clone())
+                    .collect::<std::collections::HashSet<_>>(),
+                prev_meta,
                 carried()
                     .filter(|thread| thread.local_read)
                     .map(|thread| ((thread.id.clone(), thread.updated_at), thread.last_read_at))
@@ -9870,67 +10024,231 @@ impl Ctx {
                     .collect::<std::collections::HashMap<_, _>>(),
             )
         };
-        let local_routes = poll
-            .is_none()
-            .then(|| NotificationRoutes::new(&self.config(), self.drivers.as_ref()));
-        let routes = poll.as_ref().map_or_else(
-            || local_routes.as_ref().expect("routes initialized"),
-            |p| p.routes,
-        );
-        for thread in &mut threads {
-            if !thread.unread && local_unread.contains(&thread.id) {
-                thread.unread = true;
-                thread.local_unread = true;
-            }
-            if let Some(read_at) = local_read.get(&(thread.id.clone(), thread.updated_at)) {
-                thread.unread = false;
-                thread.local_read = true;
-                thread.last_read_at = thread.last_read_at.or(*read_at);
-            }
-            if thread.restored_at.is_none() {
-                thread.restored_at = restored.get(&thread.id).copied();
-            }
-            if thread.subject_snapshot.is_none() {
-                thread.subject_snapshot = snapshots.get(&thread.id).cloned();
-            }
-            if thread.run_snapshot.is_none() {
-                thread.run_snapshot = runs.get(&thread.id).cloned();
-            }
-            routes.populate_verdict(thread);
-        }
-        let kept = self.with_cache(|c| {
-            // A write that fails changes no mark, and the marks still say
-            // what is hidden: GitHub's list has the Done threads in it.
-            let saved = if let Some(poll) = &poll {
-                let untouched: Vec<_> = threads.iter().filter(|t| !refreshed(t)).cloned().collect();
-                let mut visible = c.visible_threads(&untouched)?;
-                for (id, revision) in poll.changed {
-                    let rows: Vec<_> = threads
-                        .iter()
-                        .filter(|row| poll.routes.origin(row).is_some_and(|(owner, _)| owner == id))
-                        .cloned()
-                        .collect();
-                    match c.replace_threads_with_aliases(
-                        id, &rows, revision.cursor.as_deref(), &revision.legacy_ids, generation_current,
+
+        let mut suppress_attend_keys: Vec<(String, Timestamp)> = Vec::new();
+        let mut mark_read_on_forge: Vec<Thread> = Vec::new();
+
+        let viewer_for = |thread: &Thread| -> Option<perch_core::AccountIdentity> {
+            routes
+                .origin(thread)
+                .and_then(|(owner, _)| {
+                    registry
+                        .by_id(owner)
+                        .and_then(|forge| registry.verified_account(forge.as_ref()))
+                        .or_else(|| {
+                            registry
+                                .verified_login(owner)
+                                .map(|login| perch_core::AccountIdentity::Login(login.to_owned()))
+                        })
+                })
+                .or_else(|| {
+                    registry
+                        .for_repo(&thread.repository.key)
+                        .and_then(|forge| registry.verified_account(forge.as_ref()))
+                })
+        };
+        let supports_unread = |thread: &Thread| -> bool {
+            routes.origin(thread).is_none_or(|(owner, _)| {
+                registry.by_id(owner).is_none_or(|forge| {
+                    forge
+                        .notifications()
+                        .is_none_or(|inbox| inbox.features().unread)
+                })
+            })
+        };
+
+        let apply_carry = |rows: &mut Vec<Thread>,
+                           prev_order: &[String],
+                           is_refreshed: bool,
+                           suppress_attend_keys: &mut Vec<(String, Timestamp)>,
+                           mark_read_on_forge: &mut Vec<Thread>| {
+            let prev_pos: std::collections::HashMap<&str, usize> = prev_order
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| (id.as_str(), idx))
+                .collect();
+            let mut hold_prior_position = std::collections::HashSet::new();
+            let row_ids: Vec<String> = rows.iter().map(|t| t.id.clone()).collect();
+            for (idx, thread) in rows.iter_mut().enumerate() {
+                if is_refreshed && supports_unread(thread) {
+                    let moved_earlier = prev_pos.get(thread.id.as_str()).is_some_and(|&old_idx| {
+                        row_ids[idx + 1..].iter().any(|later| {
+                            prev_pos
+                                .get(later.as_str())
+                                .is_some_and(|&later_old| later_old < old_idx)
+                        })
+                    });
+                    let viewer = viewer_for(thread);
+                    if self.matches_self_comment_thread(
+                        thread,
+                        prev_meta.get(&thread.id),
+                        viewer.as_ref(),
+                        thread.unread || moved_earlier,
                     ) {
-                        Ok(Some(account_rows)) => visible.extend(account_rows),
-                        Ok(None) => return Ok(None),
-                        Err(error) => {
-                            tracing::warn!(%id, %error, "could not cache this account's notifications");
-                            visible.extend(c.visible_threads(&rows)?);
+                        suppress_attend_keys.push((thread.id.clone(), thread.updated_at));
+                        hold_prior_position.insert(thread.id.clone());
+                        if !prev_github_unread.contains(&thread.id) && thread.unread {
+                            if !local_read.contains_key(&(thread.id.clone(), thread.updated_at)) {
+                                mark_read_on_forge.push(thread.clone());
+                            }
+                            thread.unread = false;
+                            thread.last_read_at =
+                                thread.last_read_at.or_else(|| Some(Timestamp::now()));
+                            if !local_unread.contains(&thread.id) {
+                                thread.local_read = true;
+                            }
                         }
                     }
                 }
-                visible.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
-                Ok(Some(visible))
-            } else {
-                c.store_notification_poll(&threads, last_modified, refreshed, generation_current)
-            };
-            saved.or_else(|e| {
-                tracing::warn!(error = %e, "could not cache notifications");
-                c.visible_threads(&threads).map(Some)
+                if !thread.unread && local_unread.contains(&thread.id) {
+                    thread.unread = true;
+                    thread.local_unread = true;
+                    thread.local_read = false;
+                }
+                if let Some(read_at) = local_read.get(&(thread.id.clone(), thread.updated_at)) {
+                    thread.unread = false;
+                    thread.local_read = true;
+                    thread.last_read_at = thread.last_read_at.or(*read_at);
+                }
+                if thread.restored_at.is_none() {
+                    thread.restored_at = restored.get(&thread.id).copied();
+                }
+                if thread.subject_snapshot.is_none() {
+                    thread.subject_snapshot = snapshots.get(&thread.id).cloned();
+                }
+                if thread.run_snapshot.is_none() {
+                    thread.run_snapshot = runs.get(&thread.id).cloned();
+                }
+                routes.populate_verdict(thread);
+            }
+            if is_refreshed {
+                self_activity::preserve_self_comment_positions(
+                    rows,
+                    prev_order,
+                    &hold_prior_position,
+                );
+            }
+        };
+
+        let kept = if let Some(p) = &poll {
+            let mut prev_order_by_account: std::collections::BTreeMap<
+                perch_core::ForgeId,
+                Vec<String>,
+            > = std::collections::BTreeMap::new();
+            let mut untouched_by_account: std::collections::BTreeMap<
+                perch_core::ForgeId,
+                Vec<Thread>,
+            > = std::collections::BTreeMap::new();
+            for row in current.iter() {
+                if let Some((owner, _)) = p.routes.origin(row) {
+                    prev_order_by_account
+                        .entry(owner.clone())
+                        .or_default()
+                        .push(row.id.clone());
+                    if !p.changed.contains_key(owner) {
+                        untouched_by_account
+                            .entry(owner.clone())
+                            .or_default()
+                            .push(row.clone());
+                    }
+                }
+            }
+            for rows in untouched_by_account.values_mut() {
+                apply_carry(
+                    rows,
+                    &[],
+                    false,
+                    &mut suppress_attend_keys,
+                    &mut mark_read_on_forge,
+                );
+            }
+            let mut refreshed_by_account: std::collections::BTreeMap<
+                perch_core::ForgeId,
+                Vec<Thread>,
+            > = std::collections::BTreeMap::new();
+            for id in p.changed.keys() {
+                let mut rows: Vec<_> = threads
+                    .iter()
+                    .filter(|row| p.routes.origin(row).is_some_and(|(owner, _)| owner == id))
+                    .cloned()
+                    .collect();
+                let prev_order = prev_order_by_account
+                    .get(id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                apply_carry(
+                    &mut rows,
+                    prev_order,
+                    true,
+                    &mut suppress_attend_keys,
+                    &mut mark_read_on_forge,
+                );
+                refreshed_by_account.insert(id.clone(), rows);
+            }
+            // Fallback list if the SQLite cache is unavailable.
+            let mut fallback_groups: std::collections::BTreeMap<perch_core::ForgeId, Vec<Thread>> =
+                untouched_by_account.clone();
+            for (id, rows) in &refreshed_by_account {
+                fallback_groups.insert(id.clone(), rows.clone());
+            }
+            threads = perch_core::merge_account_threads(fallback_groups.into_values().collect());
+
+            self.with_cache(|c| {
+                // A write that fails changes no mark, and the marks still say
+                // what is hidden: GitHub's list has the Done threads in it.
+                let saved: Result<Option<Vec<Thread>>, CacheError> = (|| {
+                    let mut visible_groups: std::collections::BTreeMap<
+                        perch_core::ForgeId,
+                        Vec<Thread>,
+                    > = std::collections::BTreeMap::new();
+                    for (id, rows) in &untouched_by_account {
+                        visible_groups.insert(id.clone(), c.visible_threads(rows)?);
+                    }
+                    for (id, revision) in p.changed {
+                        let rows = refreshed_by_account.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                        match c.replace_threads_with_aliases(
+                            id,
+                            rows,
+                            revision.cursor.as_deref(),
+                            &revision.legacy_ids,
+                            generation_current,
+                        ) {
+                            Ok(Some(account_rows)) => {
+                                visible_groups.insert(id.clone(), account_rows);
+                            }
+                            Ok(None) => return Ok(None),
+                            Err(error) => {
+                                tracing::warn!(%id, %error, "could not cache this account's notifications");
+                                visible_groups.insert(id.clone(), c.visible_threads(rows)?);
+                            }
+                        }
+                    }
+                    Ok(Some(perch_core::merge_account_threads(
+                        visible_groups.into_values().collect(),
+                    )))
+                })();
+                saved.or_else(|e| {
+                    tracing::warn!(error = %e, "could not cache notifications");
+                    c.visible_threads(&threads).map(Some)
+                })
             })
-        });
+        } else {
+            let prev_order: Vec<String> = current.iter().map(|t| t.id.clone()).collect();
+            apply_carry(
+                &mut threads,
+                &prev_order,
+                true,
+                &mut suppress_attend_keys,
+                &mut mark_read_on_forge,
+            );
+            self.with_cache(|c| {
+                c.store_notification_poll(&threads, last_modified, refreshed, generation_current)
+                    .or_else(|e| {
+                        tracing::warn!(error = %e, "could not cache notifications");
+                        c.visible_threads(&threads).map(Some)
+                    })
+            })
+        };
         match kept {
             Some(Ok(Some(visible))) => threads = visible,
             Some(Ok(None)) => return None,
@@ -9964,6 +10282,14 @@ impl Ctx {
             .collect();
         if let Ok(mut seen) = self.seen_notifications.lock() {
             seen.retain(|key| current_keys.contains(key));
+            for key in suppress_attend_keys {
+                if current_keys.contains(&key) {
+                    seen.insert(key);
+                }
+            }
+        }
+        if let Ok(mut auto_read) = self.auto_read_notifications.lock() {
+            auto_read.retain(|key| current_keys.contains(key));
         }
         if let Ok(mut asked) = self.asked_subjects.lock() {
             asked.retain(|key| current_keys.contains(key));
@@ -9976,6 +10302,38 @@ impl Ctx {
         }
         if let Ok(mut refused) = self.closed_done_refused.lock() {
             refused.retain(|key| current_keys.contains(key));
+        }
+        if !mark_read_on_forge.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                for thread in mark_read_on_forge {
+                    let key = (thread.id.clone(), thread.updated_at);
+                    let first = self
+                        .auto_read_notifications
+                        .lock()
+                        .map(|mut sent| sent.insert(key.clone()))
+                        .unwrap_or(false);
+                    if !first || !self.claim_notification_read(&thread.id) {
+                        continue;
+                    }
+                    let ctx = self.clone();
+                    handle.spawn(async move {
+                        let result = send_notification_read(&ctx, &thread).await;
+                        if let Ok(mut reading) = ctx.reading_notifications.lock() {
+                            reading.remove(&thread.id);
+                        }
+                        if let Err(error) = result {
+                            tracing::info!(
+                                thread = %thread.id,
+                                %error,
+                                "could not mark self-comment notification read"
+                            );
+                            if let Ok(mut sent) = ctx.auto_read_notifications.lock() {
+                                sent.remove(&key);
+                            }
+                        }
+                    });
+                }
+            }
         }
         Some(threads)
     }
@@ -14148,6 +14506,17 @@ async fn submit_open_pull_request_review(
         ctx.forget_item_reads(item_id);
         summary_posted = submitted.summary.is_some() || submitted.review.is_some();
         review = submitted.review;
+        if let Some(review) = &review {
+            ctx.record_self_activity(
+                subject,
+                Some(self_activity::SelfActivityTarget::Review(review.id)),
+                review.submitted_at.unwrap_or_else(Timestamp::now),
+                true,
+            );
+        }
+        if let Some(summary) = &submitted.summary {
+            ctx.record_posted_comment_activity(subject, summary, true);
+        }
         for (idx, (draft, slot)) in drafts.in_review.iter().zip(&submitted.comments).enumerate() {
             if let Some(comment) = slot {
                 record_posted(ctx, item_id, &draft.message_id, comment, true);
@@ -14260,6 +14629,20 @@ async fn submit_open_pull_request_review(
     };
     let unmatched = match reader.discussion().await {
         Ok(discussion) => {
+            if let Some(review) = &review {
+                for comment in discussion
+                    .review_comments
+                    .iter()
+                    .filter(|c| c.pull_request_review_id == Some(review.id))
+                {
+                    ctx.record_self_activity(
+                        subject,
+                        Some(self_activity::SelfActivityTarget::Inline(comment.id)),
+                        comment.created_at,
+                        true,
+                    );
+                }
+            }
             let reconciled = ctx.discussion_requests.fence_with(item_id, || {
                 let reconciled = match &review {
                     Some(review) if !unconfirmed.is_empty() => ctx.with_cache(|c| {
@@ -14512,6 +14895,7 @@ fn record_posted(
     comment: &perch_forge::PostedComment,
     opens_thread: bool,
 ) {
+    ctx.record_posted_comment_activity(&comment.target.subject, comment, true);
     ctx.forget_item_reads(item_id);
     let detail = match &comment.data {
         Some(perch_forge::PostedCommentData::Inline(detail)) => Some(detail),
@@ -16087,6 +16471,7 @@ async fn post_conversation(
                 )
             }
         })?;
+    ctx.record_posted_comment_activity(&reader.key, &posted, false);
     let target = posted.target;
     let mut comment = match posted.data {
         Some(perch_forge::PostedCommentData::Conversation(comment)) => comment,
@@ -16107,6 +16492,12 @@ async fn post_conversation(
             })?
         }
     };
+    ctx.record_self_activity(
+        &reader.key,
+        Some(self_activity::SelfActivityTarget::Conversation(comment.id)),
+        comment.created_at,
+        false,
+    );
     if comment.user.is_empty() {
         if let Some(login) = ctx.forges().verified_login(reader.forge.id()) {
             comment.user = login.to_owned();
@@ -16181,6 +16572,7 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
             )))
         }
     };
+    ctx.record_posted_comment_activity(&subject, &posted, false);
     ctx.forget_item_reads(item_id);
     let detail = match &posted.data {
         Some(perch_forge::PostedCommentData::Inline(c)) => Some(c),
@@ -19043,6 +19435,12 @@ async fn attend(ctx: &Ctx, threads: &[Thread]) {
         // notification, as with CI.
         if ctx.view_for(&item.id).is_open(&item.id) {
             let key = (thread.id.clone(), thread.updated_at);
+            if ctx.is_self_comment_for_open_item(thread, &item.id) {
+                if let Ok(mut s) = ctx.seen_notifications.lock() {
+                    s.insert(key);
+                }
+                continue;
+            }
             let fresh = ctx
                 .seen_notifications
                 .lock()
@@ -19299,10 +19697,34 @@ async fn look_for_runs(ctx: &Ctx) {
     });
 }
 
+struct RefreshOutcome {
+    answered: bool,
+    discussion_fetched: bool,
+}
+
+/// Reader-initiated refresh of the open item (Refresh pill, Refresh button,
+/// Cmd-R). Once the latest discussion has been fetched, mark the item's
+/// notifications read just as opening it does, so a subsequent comment by the
+/// reader does not update an unread thread and re-trigger the Refresh pill.
+async fn refresh_open_item_by_reader(ctx: &Ctx, item_id: &str) {
+    let outcome = refresh_open_item_outcome(ctx, item_id).await;
+    if !outcome.discussion_fetched {
+        return;
+    }
+    ctx.read_activity(item_id);
+    if let Some(subject) = ctx.item(item_id).and_then(|item| item.subject) {
+        read_subject_notifications(ctx, subject.repo(), subject.kind(), subject.number()).await;
+    }
+}
+
 /// Fetch again what the open item shows from GitHub: the pull request and
 /// its discussion and checks, or the issue with its comments. False when
 /// GitHub could not be reached about an issue.
 async fn refresh_open_item(ctx: &Ctx, item_id: &str) -> bool {
+    refresh_open_item_outcome(ctx, item_id).await.answered
+}
+
+async fn refresh_open_item_outcome(ctx: &Ctx, item_id: &str) -> RefreshOutcome {
     let view = ctx.view_for(item_id);
     let ctx = &view;
     // One at a time per item: two notifications in one poll would fetch
@@ -19313,9 +19735,12 @@ async fn refresh_open_item(ctx: &Ctx, item_id: &str) -> bool {
         .map(|mut s| s.insert(item_id.to_string()))
         .unwrap_or(false);
     if !taken {
-        return true;
+        return RefreshOutcome {
+            answered: true,
+            discussion_fetched: false,
+        };
     }
-    let answered = refresh_open_item_inner(ctx, item_id).await;
+    let outcome = refresh_open_item_inner_outcome(ctx, item_id).await;
     if let Ok(mut s) = ctx.refreshing.lock() {
         s.remove(item_id);
     };
@@ -19324,29 +19749,42 @@ async fn refresh_open_item(ctx: &Ctx, item_id: &str) -> bool {
             item_id: item_id.to_string(),
         });
     }
-    answered
+    outcome
 }
 
 async fn refresh_open_item_inner(ctx: &Ctx, item_id: &str) -> bool {
+    refresh_open_item_inner_outcome(ctx, item_id).await.answered
+}
+
+async fn refresh_open_item_inner_outcome(ctx: &Ctx, item_id: &str) -> RefreshOutcome {
     let open = ctx.slot.lock().ok().and_then(|g| {
         g.as_ref()
             .filter(|c| c.item_id == item_id)
             .map(|c| (c.pull_request.clone(), c.issue.clone()))
     });
     let Some((pull_request, issue)) = open else {
-        return true;
+        return RefreshOutcome {
+            answered: true,
+            discussion_fetched: false,
+        };
     };
     if let Some(pr) = pull_request {
         // Read the snapshot first so checks are requested for its current head.
         let Some(source) = ForgeReader::new(ctx, &pr.repo, ItemKind::PullRequest, pr.number) else {
-            return false;
+            return RefreshOutcome {
+                answered: false,
+                discussion_fetched: false,
+            };
         };
         let pr = match source.pull().await {
             Ok(fresh) => {
                 let Some((_, pull_request)) =
                     install_pull_request_snapshot(ctx, item_id, fresh, None)
                 else {
-                    return true;
+                    return RefreshOutcome {
+                        answered: true,
+                        discussion_fetched: false,
+                    };
                 };
                 pull_request
             }
@@ -19355,15 +19793,26 @@ async fn refresh_open_item_inner(ctx: &Ctx, item_id: &str) -> bool {
                 pr
             }
         };
-        refresh_open_pull_details(ctx, item_id, &pr, None, &[]).await;
+        let discussion_fetched = refresh_open_pull_details(ctx, item_id, &pr, None, &[]).await;
+        return RefreshOutcome {
+            answered: true,
+            discussion_fetched,
+        };
     } else if let Some(issue) = issue {
         let (issue, _) = &*issue;
         let discussion_generation = ctx.discussion_requests.begin(item_id);
-        return refresh_open_issue(ctx, item_id, issue, discussion_generation)
+        let answered = refresh_open_issue(ctx, item_id, issue, discussion_generation)
             .await
             .is_some();
+        return RefreshOutcome {
+            answered,
+            discussion_fetched: answered,
+        };
     }
-    true
+    RefreshOutcome {
+        answered: true,
+        discussion_fetched: false,
+    }
 }
 
 /// Refresh an open pull request's discussion and checks when a window still
@@ -19375,7 +19824,7 @@ async fn refresh_open_pull_details(
     pr: &PullRequest,
     replaced_head: Option<&str>,
     overview_delays: &[Duration],
-) {
+) -> bool {
     let view = ctx.view_for(item_id);
     let ctx = &view;
     let still_current = ctx.slot.lock().ok().is_some_and(|slot| {
@@ -19389,7 +19838,7 @@ async fn refresh_open_pull_details(
             })
     });
     if !still_current {
-        return;
+        return false;
     }
     let status_generation = begin_pull_request_status(ctx, item_id, pr);
     // Begun once nothing can turn back, so a read under way is not
@@ -19397,7 +19846,7 @@ async fn refresh_open_pull_details(
     // before a change is not taken as current by the discussion: the
     // change forgets it, sent or not.
     let discussion_generation = ctx.discussion_requests.begin(item_id);
-    tokio::join!(
+    let (fetched, _) = tokio::join!(
         fetch_discussion(ctx, item_id, pr, discussion_generation),
         fetch_checks_after_with_delays(
             ctx,
@@ -19408,6 +19857,7 @@ async fn refresh_open_pull_details(
             overview_delays,
         ),
     );
+    fetched
 }
 
 /// Fetch an open issue again, with its conversation and timeline, keep
@@ -20580,6 +21030,7 @@ async fn ignore_notification(ctx: &Ctx, thread_id: &str) -> Result<(), perch_for
 }
 
 async fn dismiss_at_forge(
+    ctx: &Ctx,
     forge: &dyn perch_forge::Forge,
     id: &perch_core::RemoteId,
     was: &Thread,
@@ -20589,7 +21040,14 @@ async fn dismiss_at_forge(
         .ok_or(perch_forge::ForgeError::Unsupported("notifications"))?;
     if let Some(now) = notifications.fetch_notification(id).await? {
         if unseen_since(&now, was.updated_at) {
-            return Ok(Some(revised(now, was)));
+            let viewer = ctx.forges().verified_account(forge);
+            let prev_meta = (was.reason.clone(), was.subject.latest_comment_url.clone());
+            let own_comment = notifications.features().unread
+                && (!was.unread || was.local_unread)
+                && ctx.matches_self_comment_thread(&now, Some(&prev_meta), viewer.as_ref(), true);
+            if !own_comment {
+                return Ok(Some(revised(now, was)));
+            }
         }
     }
     notifications.mark_done(id).await?;
@@ -20611,7 +21069,7 @@ async fn done_notifications(ctx: &Ctx, held: Vec<Thread>, left: usize) {
                 continue;
             }
             Ok((forge, id)) => {
-                let result = dismiss_at_forge(forge.as_ref(), &id, &thread).await;
+                let result = dismiss_at_forge(ctx, forge.as_ref(), &id, &thread).await;
                 if matches!(
                     result,
                     Err(perch_forge::ForgeError::RateLimited { .. }
@@ -20759,6 +21217,11 @@ async fn done_closed_notifications(ctx: &Ctx, now: Timestamp) {
         if kept_since_closing(&thread, pinned_at) {
             continue;
         }
+        let prev_meta = (
+            thread.reason.clone(),
+            thread.subject.latest_comment_url.clone(),
+        );
+        let was_github_unread = thread.unread && !thread.local_unread;
         let thread_id = thread.id;
         let updated_at = thread.updated_at;
         if ctx.with_current_forges(&connections, || ()).is_none() {
@@ -20786,8 +21249,19 @@ async fn done_closed_notifications(ctx: &Ctx, now: Timestamp) {
             stopped.insert(account);
             continue;
         }
+        let viewer_identity = connections.registry.verified_account(forge.as_ref());
         let result = match inbox.fetch_notification(&native_id).await {
-            Ok(Some(now)) if unseen_since(&now, updated_at) => {
+            Ok(Some(now))
+                if unseen_since(&now, updated_at)
+                    && !(inbox.features().unread
+                        && !was_github_unread
+                        && ctx.matches_self_comment_thread(
+                            &now,
+                            Some(&prev_meta),
+                            viewer_identity.as_ref(),
+                            true,
+                        )) =>
+            {
                 tracing::info!(thread = %thread_id, "a closed subject's notification has newer unread activity; left for the next poll");
                 continue;
             }
@@ -28525,6 +28999,8 @@ mod tests {
             assignments: Arc::default(),
             reviewer_requests: Arc::default(),
             seen_notifications: Default::default(),
+            self_posted_comments: Default::default(),
+            auto_read_notifications: Default::default(),
             refreshing: Default::default(),
             reading_notifications: Default::default(),
             homes_refreshed: Default::default(),
@@ -43256,6 +43732,327 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
         assert!(!received
             .try_iter()
             .any(|event| matches!(event, Event::OpenItemChanged { .. })));
+    }
+
+    /// Leaving a comment on an item in the inbox must not make the next poll
+    /// mark the thread unread, jump it to the top of the inbox, or offer to
+    /// refresh the open pane for the reader's own comment — while someone
+    /// else's subsequent comment still arrives unread and alerts the pane.
+    #[tokio::test]
+    async fn a_self_comment_poll_stays_read_keeps_order_and_marks_read_on_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let poll_body: Arc<Mutex<String>> = Arc::new(Mutex::new("[]".to_string()));
+        let poll_body_srv = poll_body.clone();
+        let patch_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let patch_paths_srv = patch_paths.clone();
+        let (base, _) = serve_by_method(move |method, path, _| {
+            let clean = path.split('?').next().unwrap_or(path);
+            match (method, clean) {
+                ("GET", "/notifications") => ("200 OK", poll_body_srv.lock().unwrap().clone()),
+                ("POST", "/repos/a/b/issues/7/comments") => {
+                    ("201 Created", issue_comment_json(910, "Looks good"))
+                }
+                ("PATCH", "/notifications/threads/7") => {
+                    patch_paths_srv.lock().unwrap().push(clean.to_string());
+                    ("205 Reset Content", String::new())
+                }
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        store_commented_discussion(&ctx, &item);
+        open_in_slot(&ctx, &item);
+
+        // Initial inbox: thread 6 on top, thread 7 below it, both read.
+        let mut six = thread("6", "six");
+        six.unread = false;
+        six.updated_at = "2026-09-21T17:00:00Z".parse().unwrap();
+        let mut seven = thread("7", "seven");
+        seven.unread = false;
+        seven.updated_at = "2026-09-21T16:00:00Z".parse().unwrap();
+        *poll_body.lock().unwrap() = notification_list(&[six.clone(), seven.clone()]);
+        assert!(
+            refresh(&ctx, NotificationPollMode::Reconcile)
+                .await
+                .completed
+        );
+        received.try_iter().for_each(drop);
+
+        // Reader posts comment #910 (created_at 2026-09-21T18:00:00Z) on PR #7.
+        post_issue_comment(&ctx, &item.id, 5, "Looks good").await;
+        received.try_iter().for_each(drop);
+
+        // Next poll echoes thread 7 unread at the top of the list with
+        // latest_comment_url pointing at the reader's own comment #910.
+        let mut own = seven.clone();
+        own.unread = true;
+        own.updated_at = "2026-09-21T18:00:20Z".parse().unwrap();
+        own.subject.latest_comment_url =
+            Some("https://api.github.com/repos/a/b/issues/comments/910".into());
+        *poll_body.lock().unwrap() = notification_list(&[own.clone(), six.clone()]);
+        ctx.forges
+            .write()
+            .unwrap()
+            .inbox_schedule
+            .values_mut()
+            .for_each(|s| s.elapse(Duration::from_secs(3600)));
+        assert!(
+            refresh(&ctx, NotificationPollMode::Reconcile)
+                .await
+                .completed
+        );
+        // Let the quiet background PATCH finish.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while patch_paths.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("self-comment thread marked read on GitHub");
+
+        let listed = ctx.notifications.lock().unwrap().clone();
+        assert_eq!(
+            listed.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["forge:github:6", "forge:github:7"],
+            "self-comment must not jump thread 7 above thread 6"
+        );
+        assert!(
+            !listed[1].unread && listed[1].local_read,
+            "self-comment stays read locally"
+        );
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::OpenItemChanged { .. })),
+            "open pane must not offer Refresh for the reader's own comment: {events:?}"
+        );
+
+        // Someone else's comment #911 arrives seconds later: it MUST mark
+        // thread 7 unread, move it to the top, and notify the open pane.
+        let mut theirs = own;
+        theirs.unread = true;
+        theirs.updated_at = "2026-09-21T18:00:35Z".parse().unwrap();
+        theirs.subject.latest_comment_url =
+            Some("https://api.github.com/repos/a/b/issues/comments/911".into());
+        *poll_body.lock().unwrap() = notification_list(&[theirs, six]);
+        ctx.forges
+            .write()
+            .unwrap()
+            .inbox_schedule
+            .values_mut()
+            .for_each(|s| s.elapse(Duration::from_secs(3600)));
+        assert!(
+            refresh(&ctx, NotificationPollMode::Reconcile)
+                .await
+                .completed
+        );
+
+        let listed = ctx.notifications.lock().unwrap().clone();
+        assert_eq!(
+            listed.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["forge:github:7", "forge:github:6"]
+        );
+        assert!(listed[0].unread && !listed[0].local_read);
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::OpenItemChanged { item_id } if item_id == item.id)));
+    }
+
+    /// GitHub orders its inbox by last notification time, not `updated_at`.
+    /// When a lower thread's `updated_at` moves ahead of the top row (e.g.
+    /// after the reader's own comment or an edit), polling must preserve
+    /// GitHub's order rather than sorting by `updated_at` and triggering the
+    /// inbox Refresh pill.
+    #[tokio::test]
+    async fn poll_preserves_github_order_when_lower_thread_updated_at_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let poll_body: Arc<Mutex<String>> = Arc::new(Mutex::new("[]".to_string()));
+        let poll_body_srv = poll_body.clone();
+        let (base, _) = serve_by_method(move |method, path, _| {
+            let clean = path.split('?').next().unwrap_or(path);
+            match (method, clean) {
+                ("GET", "/notifications") => ("200 OK", poll_body_srv.lock().unwrap().clone()),
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, _) = ctx(dir.path(), &base, &[]);
+
+        let mut top = thread("6", "six");
+        top.unread = false;
+        top.updated_at = "2026-09-21T17:00:00Z".parse().unwrap();
+        let mut lower = thread("7", "seven");
+        lower.unread = false;
+        lower.updated_at = "2026-09-21T18:05:00Z".parse().unwrap();
+        *poll_body.lock().unwrap() = notification_list(&[top, lower]);
+
+        assert!(
+            refresh(&ctx, NotificationPollMode::Reconcile)
+                .await
+                .completed
+        );
+
+        let listed = ctx.notifications.lock().unwrap().clone();
+        assert_eq!(
+            listed.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["forge:github:6", "forge:github:7"]
+        );
+        let cached = ctx.with_cache(|c| c.load_threads().unwrap()).unwrap();
+        assert_eq!(
+            cached.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["forge:github:6", "forge:github:7"]
+        );
+    }
+
+    /// Refreshing an open item on the reader's request marks its unread
+    /// notification read once the discussion loads, so replying afterwards
+    /// does not update an unread thread and re-trigger the Refresh pill.
+    /// A failed discussion refresh leaves the notification unread.
+    #[tokio::test]
+    async fn refresh_open_item_by_reader_marks_unread_notification_read_only_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let comments_status = Arc::new(Mutex::new("502 Bad Gateway"));
+        let comments_status_srv = comments_status.clone();
+        let patched: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let patched_srv = patched.clone();
+        let (base, _) = serve_by_method(move |method, path, _| {
+            let clean = path.split('?').next().unwrap_or(path);
+            match (method, clean) {
+                ("GET", "/repos/a/b/pulls/7") => ("200 OK", opened_pull(7, "h7", "open")),
+                ("GET", "/repos/a/b/issues/7/comments") => {
+                    (*comments_status_srv.lock().unwrap(), "[]".to_string())
+                }
+                ("GET", "/repos/a/b/pulls/7/reviews")
+                | ("GET", "/repos/a/b/pulls/7/comments")
+                | ("GET", "/repos/a/b/issues/7/timeline") => ("200 OK", "[]".to_string()),
+                ("POST", "/graphql") => ("200 OK", r#"{"data":{"repository":null}}"#.to_string()),
+                ("PATCH", "/notifications/threads/7") => {
+                    patched_srv.lock().unwrap().push(clean.to_string());
+                    ("205 Reset Content", String::new())
+                }
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, _) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        open_in_slot(&ctx, &item);
+        ctx.replace_notifications(vec![thread("7", "seven")], Some("first"));
+        assert!(ctx.notifications.lock().unwrap()[0].unread);
+
+        // When fetching the discussion fails, keep the notification unread.
+        refresh_open_item_by_reader(&ctx, &item.id).await;
+        assert!(patched.lock().unwrap().is_empty());
+        assert!(ctx.notifications.lock().unwrap()[0].unread);
+
+        // Once the discussion refreshes cleanly, mark the notification read.
+        *comments_status.lock().unwrap() = "200 OK";
+        refresh_open_item_by_reader(&ctx, &item.id).await;
+        assert_eq!(
+            patched.lock().unwrap().as_slice(),
+            ["/notifications/threads/7"]
+        );
+        let row = &ctx.notifications.lock().unwrap()[0];
+        assert!(!row.unread && row.local_read);
+    }
+
+    /// A self-comment preserves an explicit Mark Unread reminder, keeps a Done
+    /// thread hidden, and never swallows an already-unread notification from
+    /// someone else (while still avoiding a fresh OpenItemChanged for the
+    /// reader's own comment).
+    #[tokio::test]
+    async fn self_comment_respects_reminders_done_and_prior_unread_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let item = store_pull(&ctx, 7);
+        open_in_slot(&ctx, &item);
+        let subject = perch_core::SubjectKey::new("a/b".parse().unwrap(), ItemKind::PullRequest, 7);
+        ctx.record_self_activity(
+            &subject,
+            Some(self_activity::SelfActivityTarget::Conversation(910)),
+            "2026-09-21T18:00:00Z".parse().unwrap(),
+            false,
+        );
+        let own_thread = || {
+            let mut t = thread("7", "seven");
+            t.unread = true;
+            t.updated_at = "2026-09-21T18:00:20Z".parse().unwrap();
+            t.subject.latest_comment_url =
+                Some("https://api.github.com/repos/a/b/issues/comments/910".into());
+            t
+        };
+
+        // 1. Mark Unread reminder survives even when GitHub echoes unread: true.
+        let mut read = thread("7", "seven");
+        read.unread = false;
+        ctx.replace_notifications(vec![read], Some("first"));
+        ctx.mark_notification_unread("7");
+        let visible = ctx.replace_notifications(vec![own_thread()], Some("second"));
+        assert!(visible[0].unread && visible[0].local_unread);
+        attend(&ctx, &visible).await;
+        assert!(!received
+            .try_iter()
+            .any(|e| matches!(e, Event::OpenItemChanged { .. })));
+
+        // 2. Done stays hidden when the reader's own comment arrives unread.
+        ctx.dismiss_notification("7");
+        let visible = ctx.replace_notifications(vec![own_thread()], Some("third"));
+        assert!(visible.is_empty());
+
+        // 3. Previously GitHub-unread activity is NOT marked read by our own
+        // comment, yet attend() does not emit a fresh OpenItemChanged for it.
+        ctx.restore_notification("7");
+        let mut prior_unread = thread("7", "seven");
+        prior_unread.unread = true;
+        prior_unread.updated_at = "2026-09-21T17:00:00Z".parse().unwrap();
+        ctx.replace_notifications(vec![prior_unread], Some("fourth"));
+        received.try_iter().for_each(drop);
+        let visible = ctx.replace_notifications(vec![own_thread()], Some("fifth"));
+        assert!(visible[0].unread && !visible[0].local_unread);
+        attend(&ctx, &visible).await;
+        assert!(!received
+            .try_iter()
+            .any(|e| matches!(e, Event::OpenItemChanged { .. })));
+    }
+
+    /// Clicking Done right after leaving a comment succeeds even when GitHub's
+    /// single-thread pre-check returns the reader's own comment unread.
+    #[tokio::test]
+    async fn done_goes_through_when_github_echoes_readers_own_comment_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut own = thread("7", "seven");
+        own.unread = true;
+        own.updated_at = "2026-09-21T18:00:20Z".parse().unwrap();
+        own.subject.latest_comment_url =
+            Some("https://api.github.com/repos/a/b/issues/comments/910".into());
+        let github_has = own.clone();
+        let (base, asked) = serve_threads(move |_| answering(&github_has));
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let mut read = thread("7", "seven");
+        read.unread = false;
+        read.updated_at = "2026-09-21T17:00:00Z".parse().unwrap();
+        ctx.replace_notifications(vec![read.clone()], Some("first"));
+        let subject = perch_core::SubjectKey::new("a/b".parse().unwrap(), ItemKind::PullRequest, 7);
+        ctx.record_self_activity(
+            &subject,
+            Some(self_activity::SelfActivityTarget::Conversation(910)),
+            "2026-09-21T18:00:00Z".parse().unwrap(),
+            false,
+        );
+        received.try_iter().for_each(drop);
+
+        let (held, left) = ctx.dismiss_shown(&[("7".to_string(), read.updated_at)]);
+        done_notifications(&ctx, held, left).await;
+
+        assert_eq!(
+            asked(),
+            [
+                "GET /notifications/threads/7",
+                "DELETE /notifications/threads/7"
+            ]
+        );
+        assert!(ctx.notifications.lock().unwrap().is_empty());
+        assert!(!received.try_iter().any(|e| matches!(e, Event::Notice(_))));
     }
 
     const FAILING_RUN: &str = r#"{
