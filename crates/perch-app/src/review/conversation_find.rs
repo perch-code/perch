@@ -841,7 +841,7 @@ mod tests {
         harness.paint();
         assert!(named(harness.root_id(), "find-bar").is_some(), "still up");
         assert_eq!(state.conversation_find_hits.with(|h| h.len()), 4);
-        assert_eq!(count(&harness), "? of 4");
+        assert_eq!(count(&harness), "4 matches");
     }
 
     #[test]

@@ -1208,15 +1208,14 @@ pub fn symbol_highlight_bg() -> Color {
 pub fn selection_bg() -> Color {
     pick(rgba(0x007aff, 0x4d), rgba(0x267dff, 0x59))
 }
-/// The tint behind every match of the find bar's query, and the darker
-/// one behind the match the bar is on: VS Code's, orange at a third and
-/// an olive grey. The editor paints a range's tint over the selection,
-/// so the current match's has to read on its own, without the blue.
+/// Amber marks the matched text in the editor, conversation and file
+/// results. The current hit is opaque so the selection blue beneath it
+/// doesn't change its colour.
 pub fn find_match_bg() -> Color {
-    rgba(0xea5c00, 0x55)
+    pick(rgba(0xffcb45, 0x60), rgba(0xffc045, 0x38))
 }
 pub fn find_current_bg() -> Color {
-    pick(rgb(0xa8ac94), rgb(0x515c6a))
+    pick(rgb(0xffcd61), rgb(0x6e4816))
 }
 /// The ticks along the right edge marking every match of the find bar's
 /// query, and the bolder one marking the match the bar is on: warm orange
@@ -1228,12 +1227,10 @@ pub fn find_tick() -> Color {
 pub fn find_current_tick() -> Color {
     pick(rgb(0xb84a00), rgb(0xffb366))
 }
-/// The find bar: how tall it is, how wide its box is, and how far in
-/// from the code's right edge it hangs, as VS Code's, which hangs it
-/// two of its 14px scrollbars in.
-pub const FIND_BAR_HEIGHT: f64 = 33.0;
-pub const FIND_BOX_WIDTH: f64 = 221.0;
-pub const FIND_BAR_INSET: f64 = 28.0;
+/// The floating find bar leaves the scrollbar and match ticks clear.
+pub const FIND_FIELD_HEIGHT: f64 = 38.0;
+pub const FIND_BAR_WIDTH: f64 = 446.0;
+pub const FIND_BAR_INSET: f64 = 16.0;
 /// The strip along the right edge that carries the find ticks: floem's
 /// scrollbar width, so ticks sit centered inside the scrollbar lane
 /// without changing the scrollbar itself.
@@ -1253,9 +1250,8 @@ pub fn palette_selection() -> Color {
     pick(rgba(0x0969da, 0x19), rgba(0x4493f8, 0x2b))
 }
 
-/// Compact suggestion menus and search fields elsewhere in the app.
+/// Compact suggestion menus elsewhere in the app.
 pub const GO_TO_PADDING: f64 = crate::ui::menu::GUTTER;
-pub const GO_TO_BOX_HEIGHT: f64 = 30.0;
 pub const GO_TO_ROW_HEIGHT: f64 = 26.0;
 /// The list an `@` puts up under a composer's caret: as wide as a path
 /// and a name want, and ten rows before it scrolls.

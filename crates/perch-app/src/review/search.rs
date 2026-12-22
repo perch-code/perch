@@ -8,26 +8,25 @@ use std::time::Duration;
 
 use floem::event::EventPropagation;
 use floem::kurbo::Rect;
-use floem::peniko::Brush;
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::text::{Attrs, AttrsList, TextLayout, TextOverflowChanged};
-use floem::views::editor::SelectionColor;
 use floem::views::scroll::ScrollChanged;
 use floem::views::{
-    dyn_container, virtual_stack, Container, Decorators, Empty, Label, PlaceholderTextClass,
-    ScrollExt, Stack, TextInput, VirtualVector,
+    dyn_container, virtual_stack, Container, Decorators, Empty, Label, ScrollExt, Stack, TextInput,
+    VirtualVector,
 };
 use perch_git::search::{SearchHit, SearchOptions, SearchResults};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
+use crate::review::cards::tip_on_overflow;
 use crate::review::find;
 use crate::review::model::{ItemTab, Phase, Preparing, ReviewState};
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::drawer::{self, DrawerView};
-use crate::ui::widgets::{clickable, sidebar_glyph};
+use crate::ui::widgets::{clickable, dynamic_sidebar_glyph};
 
 #[derive(Clone, Copy)]
 pub struct Search {
@@ -333,67 +332,69 @@ pub fn drawer_view(app: AppState, review: ReviewState, backend: Rc<Backend>) -> 
     let status = Memo::new(move |_| status(app, review));
     wire(app, review, backend.clone());
     let input = TextInput::new(search.query)
-        .placeholder("Search text")
-        .debug_name("search-files-box")
-        .on_event_cont(el::FocusGained, move |_, _| search.focused.set(true))
-        .on_event_cont(el::FocusLost, move |_, _| search.focused.set(false))
-        .style(|s| {
-            s.flex_grow(1.0_f32)
-                .min_width(0.0)
-                .height(theme::GO_TO_BOX_HEIGHT)
-                .font_size(theme::TEXT_BODY)
-                .padding_horiz(6.0)
-                .background(theme::canvas())
-                .hover(|s| s.background(theme::canvas()))
-                .border(1.0)
-                .border_color(theme::border())
-                .border_radius(3.0)
-                .focus(|s| s.border_color(theme::accent()))
-                .cursor_color(theme::fg())
-                .set(SelectionColor, Brush::Solid(theme::selection_bg()))
-                .class(PlaceholderTextClass, |s| s.color(theme::fg_subtle()))
-        });
+        .placeholder("Search in files")
+        .debug_name("search-files-box");
     let id = input.view_id();
     search.text_box.set(Some(id));
     let cleanup_backend = backend.clone();
-    let input = input
-        .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-            if search.wants_focus.get_untracked() {
-                search.wants_focus.set(false);
-                find::take_keyboard(id);
-            }
-        })
-        .on_cleanup(move || {
-            if search.text_box.get_untracked() == Some(id) {
-                search.release_keyboard();
-                search.text_box.set(None);
-                invalidate(search, &cleanup_backend);
-            }
+    let input = input.on_cleanup(move || {
+        if search.text_box.get_untracked() == Some(id) {
+            search.release_keyboard();
+            search.text_box.set(None);
+            invalidate(search, &cleanup_backend);
+        }
+    });
+    let field = find::field(
+        input,
+        search.focused,
+        search.wants_focus,
+        search.options,
+        Empty::new(),
+    )
+    .style(|s| {
+        find::field_frame(s)
+            .height(theme::FIND_FIELD_HEIGHT)
+            .padding_right(5.0)
+    });
+    let message = move || status.with(|s| s.0.clone());
+    let summary = Label::derived(message)
+        .debug_name("search-files-status")
+        .style(move |s| {
+            let error = status.with(|s| s.1);
+            s.font_size(theme::TEXT_BADGE)
+                .color(if error {
+                    theme::closed()
+                } else {
+                    theme::fg_muted()
+                })
+                .selectable(false)
+                .min_width(0.0)
+                .text_ellipsis()
         });
     Stack::vertical((
         drawer::header_bar(
-            Empty::new(),
+            Empty::new().style(|s| s.hide()),
             || "Find in Files".into(),
             Empty::new(),
             drawer::close_button(app, backend.clone(), "search-files-close Close search"),
-        ),
-        Stack::horizontal((input, find::option_tiles(search.options, search.text_box)))
-            .style(|s| s.items_center().width_full().padding(8.0).gap(4.0)),
-        Label::derived(move || status.with(|s| s.0.clone()))
-            .debug_name("search-files-status")
-            .style(move |s| {
-                let (empty, error) = status.with(|(text, error)| (text.is_empty(), *error));
-                s.padding_horiz(10.0)
-                    .padding_bottom(4.0)
-                    .font_size(theme::TEXT_BADGE)
-                    .color(if error {
-                        theme::closed()
-                    } else {
-                        theme::fg_muted()
-                    })
-                    .selectable(false)
-                    .apply_if(empty, |s| s.hide())
+        )
+        .style(|s| s.border_bottom(0.0).padding_left(16.0).height(44.0)),
+        Stack::vertical((
+            field,
+            tip_on_overflow(summary, message).style(move |s| {
+                s.margin_top(10.0)
+                    .margin_horiz(4.0)
+                    .apply_if(status.with(|s| s.0.is_empty()), |s| s.hide())
             }),
+        ))
+        .style(|s| {
+            s.width_full()
+                .padding_horiz(12.0)
+                .padding_bottom(10.0)
+                .flex_shrink(0.0_f32)
+                .border_bottom(theme::DIVIDER_WIDTH)
+                .border_color(theme::border_muted())
+        }),
         list(review, visible),
     ))
     .on_event_with_config(
@@ -437,7 +438,7 @@ pub fn drawer_view(app: AppState, review: ReviewState, backend: Rc<Backend>) -> 
         s.size_full()
             .flex_col()
             .min_height(0.0)
-            .background(theme::rail_bg())
+            .background(theme::canvas())
     })
 }
 
@@ -480,8 +481,8 @@ impl VirtualVector<Row> for Rows {
     }
 }
 
-const FILE_HEIGHT: f64 = theme::REFERENCES_GROUP_HEIGHT;
-const LINE_HEIGHT: f64 = theme::REFERENCES_ROW_HEIGHT;
+const FILE_HEIGHT: f64 = 32.0;
+const LINE_HEIGHT: f64 = 26.0;
 const GROUP_GAP: f64 = 6.0;
 const NUMBER_SIZE: f32 = 11.0;
 
@@ -577,6 +578,10 @@ fn list(review: ReviewState, visible: Memo<Rc<Vec<Row>>>) -> impl IntoView {
         move |pinned| match pinned {
             Some((index, row)) => result_row(review, visible, gutter, index, row)
                 .debug_name(format!("search-files-pinned:{index}"))
+                .style(|s| {
+                    s.border_bottom(theme::DIVIDER_WIDTH)
+                        .border_color(theme::border_muted())
+                })
                 .into_any(),
             None => Empty::new().into_any(),
         },
@@ -648,86 +653,104 @@ fn result_row(
             match_row(hits, gutter, active, pick.clone()).into_any()
         }
     };
+    let contents = contents.style(move |s| {
+        let s = s.size_full().padding_horiz(6.0).border_radius(8.0);
+        if search.selected.get().row == index {
+            s.background(theme::match_fg().with_alpha(0.1))
+        } else {
+            s.hover(|s| s.background(theme::canvas_subtle()))
+        }
+    });
     Container::new(contents)
         .on_event_stop(el::Click, move |_, _| {
             let at = search.selected.get_untracked();
             pick(if at.row == index { at.hit } else { 0 });
         })
         .style(move |s| {
-            let selected = search.selected.get().row == index;
-            let s = clickable(s)
+            clickable(s)
                 .height(height)
                 .width_full()
-                .padding_horiz(10.0)
-                .items_center()
-                .apply_if(file, |s| s.background(theme::diff_filler_bg()));
-            if selected {
-                s.background(theme::github_bg())
-                    .border_left(2.0)
-                    .border_color(theme::match_fg())
-                    .padding_left(8.0)
-            } else {
-                s.hover(|s| s.background(theme::canvas_hover()))
-            }
+                .padding_horiz(6.0)
+                // The pinned header must obscure the rows scrolling behind it,
+                // including the corners of the rounded selection.
+                .apply_if(file, |s| s.background(theme::canvas()))
         })
 }
 
 fn file_row(search: Search, path: &Rc<str>, count: usize) -> impl IntoView {
     let folded = path.clone();
-    let (directory, name) = match path.rsplit_once('/') {
-        Some((dir, name)) => (dir.to_string(), name.to_string()),
-        None => (String::new(), path.to_string()),
-    };
-    let has_dir = !directory.is_empty();
-    Stack::horizontal((
-        dyn_container(
-            move || search.collapsed.with(|c| c.contains(&folded)),
-            |closed| {
-                let icon = if closed {
-                    SidebarIcon::ChevronRight
-                } else {
-                    SidebarIcon::ChevronDown
-                };
-                sidebar_glyph(icon, theme::fg_subtle).style(|s| s.size(10.0, 10.0))
-            },
-        )
-        .style(|s| s.flex_shrink(0.0_f32)),
-        Label::new(name).style(move |s| {
-            let s = s
-                .min_width(0.0)
-                .font_size(theme::TEXT_META)
-                .font_weight(theme::weight_strong())
-                .color(theme::fg())
-                .text_ellipsis()
-                .selectable(false);
-            if has_dir {
-                s.flex_shrink(0.0_f32).max_width_pct(75.0)
+    let chevron = dynamic_sidebar_glyph(
+        move || {
+            if search.collapsed.with(|c| c.contains(&folded)) {
+                SidebarIcon::ChevronRight
             } else {
-                s.flex_grow(1.0_f32)
+                SidebarIcon::ChevronDown
             }
-        }),
-        if has_dir {
-            Label::new(directory)
-                .style(|s| {
-                    s.flex_grow(1.0_f32)
-                        .min_width(0.0)
-                        .font_size(theme::TEXT_BADGE)
-                        .color(theme::fg_muted())
-                        .text_ellipsis()
-                        .selectable(false)
-                })
-                .into_any()
-        } else {
-            Empty::new().style(|s| s.hide()).into_any()
         },
-        Label::new(count.to_string()).style(|s| {
+        theme::fg_muted,
+    )
+    .style(|s| s.size(12.0, 12.0).flex_shrink(0.0_f32));
+    let color = theme::language_color(perch_syntax::Language::from_path(path));
+    let dot = Empty::new().style(move |s| {
+        s.size(7.0, 7.0)
+            .border_radius(4.0)
+            .background(color)
+            .flex_shrink(0.0_f32)
+    });
+
+    // Give the path what remains after the count. Preserve the filename
+    // first and reveal the full path on hover when either part is cut.
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let has_dir = !directory.is_empty();
+    let full_path = path.clone();
+    let title = move || full_path.to_string();
+    let name = Label::new(name.to_string()).style(|s| {
+        s.min_width(0.0)
+            .font_size(theme::TEXT_META)
+            .font_weight(theme::weight_strong())
+            .color(theme::fg())
+            .text_ellipsis()
+            .selectable(false)
+    });
+    let directory = Label::new(directory.to_string()).style(|s| {
+        s.min_width(0.0)
+            .font_size(theme::TEXT_BADGE)
+            .color(theme::fg_muted())
+            .text_ellipsis()
+            .selectable(false)
+    });
+    let path = Stack::horizontal((
+        tip_on_overflow(name, title.clone()).style(move |s| {
             s.flex_shrink(0.0_f32)
-                .font_size(theme::TEXT_BADGE)
-                .color(theme::fg_muted())
-                .selectable(false)
+                .apply_if(has_dir, |s| s.max_width_pct(82.0))
         }),
+        tip_on_overflow(directory, title).style(move |s| s.apply_if(!has_dir, |s| s.hide())),
     ))
-    .style(|s| s.items_center().gap(6.0).width_full().min_width(0.0))
+    .style(|s| {
+        s.items_center()
+            .gap(6.0)
+            .min_width(0.0)
+            .flex_grow(1.0_f32)
+            .flex_basis(0.0)
+    });
+    let count = Container::new(Label::new(count.to_string()).style(|s| {
+        s.font_size(NUMBER_SIZE)
+            .font_weight(theme::weight_emphasis())
+            .color(theme::fg_muted())
+            .selectable(false)
+    }))
+    .style(|s| {
+        s.height(18.0)
+            .min_width(20.0)
+            .padding_horiz(6.0)
+            .items_center()
+            .justify_center()
+            .flex_shrink(0.0_f32)
+            .border_radius(9.0)
+            .background(theme::badge_bg())
+    });
+    Stack::horizontal((chevron, dot, path, count))
+        .style(|s| s.items_center().gap(8.0).min_width(0.0))
 }
 
 fn single_line_excerpt(text: &str) -> String {
@@ -797,13 +820,17 @@ fn snippet(
                     .on_event_stop(el::Click, move |_, _| pick(i))
                     .debug_name(format!("search-files-match:{i}"))
                     .style(move |s| {
-                        let alpha = if active.get() == Some(i) { 0.28 } else { 0.14 };
+                        let color = if active.get() == Some(i) {
+                            theme::find_current_bg()
+                        } else {
+                            theme::find_match_bg()
+                        };
                         s.absolute()
                             .inset_left(x0)
                             .width(x1 - x0)
-                            .height(16.0)
-                            .background(theme::match_fg().with_alpha(alpha))
-                            .border_radius(2.0)
+                            .height(17.0)
+                            .background(color)
+                            .border_radius(3.0)
                     }),
             );
         });
@@ -860,10 +887,18 @@ fn match_row(
                 jump((anchor.get_untracked() + 1) % count)
             })
             .debug_name("search-files-next")
-            .style(|s| {
+            .style(move |s| {
                 s.flex_shrink(0.0_f32)
-                    .color(theme::fg_muted())
-                    .hover(|s| s.color(theme::match_fg()))
+                    .height(18.0)
+                    .items_center()
+                    .padding_horiz(4.0)
+                    .border_radius(5.0)
+                    .color(if active.get().is_some() {
+                        theme::match_fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| s.background(theme::match_fg().with_alpha(0.12)))
             })
             .into_any()
     } else {
@@ -873,7 +908,11 @@ fn match_row(
         Label::new((hits[0].line + 1).to_string()).style(move |s| {
             s.font_size(NUMBER_SIZE)
                 .font_weight(theme::weight_read())
-                .color(theme::gutter_fg())
+                .color(if active.get().is_some() {
+                    theme::match_fg()
+                } else {
+                    theme::gutter_fg()
+                })
                 .width(gutter.get())
                 .flex_shrink(0.0_f32)
                 .text_align(floem::text::Alignment::Right)
@@ -954,6 +993,32 @@ mod tests {
         search.apply(search.token.get_untracked(), Ok(results));
         harness.rebuild();
         (harness, review)
+    }
+
+    #[test]
+    fn long_queries_leave_the_options_clickable_in_the_narrowest_drawer() {
+        let query = "needle".repeat(40);
+        let (mut h, review) = show(
+            &query,
+            SearchResults::default(),
+            theme::DRAWER_MIN_WIDTH,
+            400.0,
+        );
+        let root = h.root_id();
+        let input = named(root, "search-files-box").unwrap();
+        let mut edge = input.get_visual_rect_no_clip().x1;
+        for option in ["find-match-case", "find-whole-word", "find-regex"] {
+            let rect = named(root, option).unwrap().get_visual_rect_no_clip();
+            assert!(rect.x0 >= edge && rect.x1 <= theme::DRAWER_MIN_WIDTH);
+            edge = rect.x1;
+            let at = rect.center();
+            h.click(at.x, at.y);
+            h.rebuild();
+            assert!(h.is_focused(input));
+        }
+        let options = review.search.options.get();
+        assert!(options.match_case && options.whole_word && options.regex);
+        assert_eq!(review.search.query.get(), query);
     }
 
     #[test]

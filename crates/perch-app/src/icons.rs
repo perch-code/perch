@@ -315,6 +315,24 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
             r#"<circle cx="7" cy="7" r="4.4" fill="none" stroke="{c}" stroke-width="1.2"/>
                <path d="M10.4 10.4 L14 14" stroke="{c}" stroke-width="1.2" stroke-linecap="round"/>"#
         ),
+        SidebarIcon::MatchCase => format!(
+            r#"<path d="M1 12.5 L4.5 3.5 L8 12.5 M2.2 9.5 H6.8
+                     M10 7.5 C10.8 5.6 14.5 5.7 14.5 8.1 V12.5
+                     M14.5 8.9 C12.9 8.9 9.7 8.8 9.7 10.9 C9.7 13.1 13 13.2 14.5 11"
+                     fill="none" stroke="{c}" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#
+        ),
+        SidebarIcon::WholeWord => format!(
+            r#"<path d="M2.8 5.6 C3.6 3.8 7 3.9 7 6.3 V10.4
+                     M7 7 C5.4 7 2.5 6.9 2.5 8.9 C2.5 11 5.6 11.1 7 9
+                     M9.5 2 V10.4 M9.5 6 C10.9 3.2 14 4.2 14 7.4 C14 10.6 10.9 11.6 9.5 8.9
+                     M1.5 12.6 V14 H14.5 V12.6" fill="none" stroke="{c}"
+                     stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
+        ),
+        SidebarIcon::Regex => format!(
+            r#"<circle cx="3.5" cy="12" r="1.5" fill="{c}"/>
+               <path d="M10 2 V10 M6.5 4 L13.5 8 M6.5 8 L13.5 4"
+                     stroke="{c}" stroke-width="1.4" stroke-linecap="round"/>"#
+        ),
         SidebarIcon::Upload => format!(
             r#"<path d="M8 10 V2 M4.5 5.5 L8 2 L11.5 5.5 M2 9.5 V12.5 Q2 14 3.5 14 H12.5 Q14 14 14 12.5 V9.5"
                      fill="none" stroke="{c}" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
@@ -910,6 +928,9 @@ pub enum SidebarIcon {
     ChevronUp,
     Close,
     Search,
+    MatchCase,
+    WholeWord,
+    Regex,
     Upload,
     Download,
     Refresh,
@@ -1095,7 +1116,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 99] = [
+    pub const ALL: [SidebarIcon; 102] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -1191,6 +1212,9 @@ impl SidebarIcon {
         SidebarIcon::ChevronUp,
         SidebarIcon::Close,
         SidebarIcon::Search,
+        SidebarIcon::MatchCase,
+        SidebarIcon::WholeWord,
+        SidebarIcon::Regex,
         SidebarIcon::Upload,
         SidebarIcon::Download,
         SidebarIcon::Refresh,

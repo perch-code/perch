@@ -1,6 +1,6 @@
 //! Cmd-F: finding text in the open file.
 //!
-//! The bar over the top right of the code, as VS Code's: a box for the
+//! A floating bar at the top right of the code holds a box for the
 //! query, three toggles for how it is read, how many matches there are
 //! and which this is, the arrows that walk them, and Close. Enter walks
 //! forward, Shift-Enter back, and Escape puts the bar away and gives the
@@ -33,10 +33,10 @@ use std::sync::Arc;
 use floem::context::PaintCx;
 use floem::event::{Event, EventPropagation, RouteKind};
 use floem::kurbo::Rect;
-use floem::peniko::Brush;
+use floem::peniko::{Brush, Color};
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalTrack, SignalUpdate, SignalWith};
-use floem::style::{CursorStyle, Position};
+use floem::style::Style;
 use floem::views::editor::core::cursor::CursorAffinity;
 use floem::views::editor::core::selection::Selection;
 use floem::views::editor::SelectionColor;
@@ -46,7 +46,7 @@ use floem::views::{
 use floem::{Renderer, ViewId};
 
 use crate::icons::SidebarIcon;
-use crate::review::cards::{tip, tip_with};
+use crate::review::cards::{tip, tip_on_overflow, tip_with};
 use crate::review::conversation_find;
 use crate::review::doc::Doc;
 use crate::review::editor::Side;
@@ -54,7 +54,7 @@ use crate::review::model::{Layout, LiveDoc, LiveFile, LiveLayout, LoadedFile, Re
 use crate::review::references;
 use crate::theme;
 use crate::ui::widgets::{clickable, sidebar_glyph};
-use crate::ui::OS_MOD;
+use crate::ui::{menu, OS_MOD};
 
 /// One match: the display line it is on, and its byte columns in that
 /// line, the end exclusive.
@@ -637,12 +637,8 @@ fn go_to(state: ReviewState, m: Match) {
 // The bar
 // ---------------------------------------------------------------------
 
-/// The bar while it is up and there is a file under it that reads as
-/// text, hung from the top right of the code, clear of the scrollbar,
-/// and nothing while there is not: it waits out a picture and no file at
-/// all, and is back over the next editor. The one view stays through a
-/// change of file, with its text and its keyboard. Over Conversation's
-/// page, it is there while it is up.
+/// A single bar stays open across file changes, keeping its text and
+/// keyboard focus. It hides while there is no file or a picture is up.
 pub fn bar(state: ReviewState, pane: Pane) -> impl IntoView {
     let shown = Memo::new(move |_| match pane {
         Pane::Code => state.find_open.get() && state.active.with(Option::is_some) && !state.drawn(),
@@ -659,111 +655,162 @@ pub fn bar(state: ReviewState, pane: Pane) -> impl IntoView {
         },
     )
     .style(|s| {
-        s.position(Position::Absolute)
-            .inset_top(0.0)
+        s.absolute()
+            .inset_top(8.0)
             .inset_right(theme::FIND_BAR_INSET)
+            .width(theme::FIND_BAR_WIDTH)
+            .max_width_pct(94.0)
             .z_index(100)
     })
 }
 
 fn body(state: ReviewState, pane: Pane) -> impl IntoView {
-    Stack::horizontal((
-        query_box(state),
-        count(state, pane),
-        arrow(state, pane, false),
-        arrow(state, pane, true),
-        close_button(state, pane),
-    ))
-    // The keys of the bar, caught on the way down to the box: the box
-    // keeps every key once it has the keyboard, and would take Enter for
-    // its own and drop the keyboard on Escape.
-    .on_event_with_config(
-        el::KeyDown,
-        floem::context::EventCallbackConfig {
-            phases: floem::context::Phases::CAPTURE,
-        },
-        move |_, key: &KeyboardEvent| {
-            let plain = key.modifiers.is_empty();
-            match key.code {
-                Code::Enter if plain || key.modifiers == Modifiers::SHIFT => {
-                    walk(state, pane, plain);
-                    EventPropagation::Stop
-                }
-                Code::Escape if plain => {
-                    close(state, pane);
-                    EventPropagation::Stop
-                }
-                _ => EventPropagation::Continue,
-            }
-        },
-    )
-    .debug_name("find-bar")
-    .style(|s| {
-        s.height(theme::FIND_BAR_HEIGHT)
-            .items_center()
-            .padding_horiz(6.0)
-            .gap(3.0)
-            .background(theme::canvas_subtle())
-            .border(1.0)
-            .border_top(0.0)
-            .border_color(theme::border())
-            .border_bottom_left_radius(4.0)
-            .border_bottom_right_radius(4.0)
-            .box_shadow_blur(8.0)
-            .box_shadow_v_offset(2.0)
-            .box_shadow_color(theme::shadow())
-    })
-}
-
-/// The box, with the three toggles laid over its right end.
-fn query_box(state: ReviewState) -> impl IntoView {
     let input = TextInput::new(state.find_query)
-        .placeholder("Find")
-        .debug_name("find-box")
-        .on_event_cont(el::FocusGained, move |_, _| state.find_focused.set(true))
-        .on_event_cont(el::FocusLost, move |_, _| state.find_focused.set(false))
-        .style(|s| {
-            s.width(theme::FIND_BOX_WIDTH)
-                .height(25.0)
-                .font_size(theme::TEXT_META)
-                .padding_left(6.0)
-                // Room for the toggles.
-                .padding_right(70.0)
-                .background(theme::canvas())
-                .hover(|s| s.background(theme::canvas()))
-                .border(1.0)
-                .border_color(theme::border())
-                .border_radius(3.0)
-                .focus(|s| s.border_color(theme::accent()))
-                .cursor_color(theme::fg())
-                .set(SelectionColor, Brush::Solid(theme::selection_bg()))
-                .class(PlaceholderTextClass, |s| s.color(theme::fg_subtle()))
-        });
+        .placeholder(match pane {
+            Pane::Code => "Find in file",
+            Pane::Conversation => "Find in conversation",
+        })
+        .debug_name("find-box");
     let id = input.view_id();
     state.find_box.set(Some(id));
-    // Cmd-F asked for the keyboard before this box existed; it is taken
-    // once the box is in the tree, where a request can find it. A box
-    // built again for the same bar, back on Code from Conversation, was
-    // not asked, and leaves the keyboard where the reader has it.
+    let input = input.on_cleanup(move || {
+        // A view taken down is told nothing of the keyboard it had.
+        if state.find_box.get_untracked() == Some(id) {
+            state.find_focused.set(false);
+            state.find_box.set(None);
+        }
+    });
+    let query = field(
+        input,
+        state.find_focused,
+        state.find_focus,
+        state.find_options,
+        count(state, pane),
+    );
+    let controls = Stack::horizontal((
+        query.style(|s| s.flex_grow(1.0_f32).flex_basis(0.0).height_full()),
+        Empty::new().style(|s| {
+            s.size(1.0, 18.0)
+                .margin_horiz(6.0)
+                .background(theme::border())
+        }),
+        arrow(state, pane, false),
+        arrow(state, pane, true),
+        tip(
+            bar_button(SidebarIcon::Close, "find-close", move || close(state, pane)),
+            "Close (Escape)".into(),
+        ),
+    ))
+    .style(|s| {
+        s.height(theme::FIND_FIELD_HEIGHT)
+            .width_full()
+            .items_center()
+            .padding_right(6.0)
+    });
+    // Keep the query and its caret in place as the pattern becomes
+    // invalid and valid again. The explanation gets its own line.
+    let error = dyn_container(
+        move || pane.error(state),
+        |message| {
+            crate::ui::widgets::error_line(message, "find-error")
+                .style(|s| s.padding_horiz(12.0).padding_bottom(10.0))
+        },
+    )
+    .style(|s| s.width_full());
+    Stack::vertical((controls, error))
+        // The keys of the bar, caught on the way down to the box: the box
+        // keeps every key once it has the keyboard, and would take Enter for
+        // its own and drop the keyboard on Escape.
+        .on_event_with_config(
+            el::KeyDown,
+            floem::context::EventCallbackConfig {
+                phases: floem::context::Phases::CAPTURE,
+            },
+            move |_, key: &KeyboardEvent| {
+                let plain = key.modifiers.is_empty();
+                match key.code {
+                    Code::Enter if plain || key.modifiers == Modifiers::SHIFT => {
+                        walk(state, pane, plain);
+                        EventPropagation::Stop
+                    }
+                    Code::Escape if plain => {
+                        close(state, pane);
+                        EventPropagation::Stop
+                    }
+                    _ => EventPropagation::Continue,
+                }
+            },
+        )
+        .debug_name("find-bar")
+        .style(|s| field_frame(menu::surface(s)).width_full())
+}
+
+/// The frame surrounds the entire control, including the buttons.
+pub(super) fn field_frame(s: Style) -> Style {
+    s.items_center()
+        .background(theme::menu_bg())
+        .border(1.0)
+        .border_color(theme::border())
+        .border_radius(menu::ROW_RADIUS)
+        .focus_within(|s| {
+            s.border_color(theme::match_fg().with_alpha(0.55))
+                .outline(2.0)
+                .outline_color(theme::match_fg().with_alpha(0.1))
+        })
+}
+
+/// Both find surfaces give the input the space left by the count and
+/// options. Only the magnifier sits over the input, in its left padding.
+pub(super) fn field(
+    input: TextInput,
+    focused: RwSignal<bool>,
+    wants_focus: RwSignal<bool>,
+    options: RwSignal<Options>,
+    count: impl IntoView + 'static,
+) -> impl IntoView {
+    let id = input.view_id();
     let input = input
+        .on_event_cont(el::FocusGained, move |_, _| focused.set(true))
+        .on_event_cont(el::FocusLost, move |_, _| focused.set(false))
+        // A shortcut can request the keyboard before the input exists.
+        // Wait until it is mounted so the focus request can find it.
         .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-            if state.find_focus.get_untracked() {
-                state.find_focus.set(false);
+            if wants_focus.get_untracked() {
+                wants_focus.set(false);
                 take_keyboard(id);
             }
         })
-        .on_cleanup(move || {
-            // A view taken down is told nothing of the keyboard it had;
-            // a box built in its place asks for it again if it wants it.
-            state.find_focused.set(false);
-            if state.find_box.get_untracked() == Some(id) {
-                state.find_box.set(None);
-            }
+        .style(|s| {
+            s.flex_grow(1.0_f32)
+                .flex_basis(0.0)
+                .min_width(0.0)
+                .height_full()
+                .padding(0.0)
+                .padding_left(34.0)
+                .padding_right(6.0)
+                .font_size(theme::TEXT_BODY)
+                .color(theme::fg())
+                .background(Color::TRANSPARENT)
+                .hover(|s| s.background(Color::TRANSPARENT))
+                .border(0.0)
+                .focus_visible(|s| s.outline(0.0))
+                .cursor_color(theme::match_fg())
+                .set(SelectionColor, Brush::Solid(theme::selection_bg()))
+                .class(PlaceholderTextClass, |s| s.color(theme::fg_subtle()))
         });
-
-    let toggles = option_tiles(state.find_options, state.find_box)
-        .style(|s| s.position(Position::Absolute).inset_right(3.0));
-    Stack::horizontal((input, toggles)).style(|s| s.items_center().position(Position::Relative))
+    let glyph = sidebar_glyph(SidebarIcon::Search, move || {
+        if focused.get() {
+            theme::match_fg()
+        } else {
+            theme::fg_muted()
+        }
+    })
+    .style(|s| s.absolute().inset_left(10.0).pointer_events_none());
+    Stack::horizontal((input, glyph, count, option_tiles(options)))
+        // Clicking a toggle or the space reserved for the count leaves
+        // the keyboard in this field, even when both finds are open.
+        .on_event_stop(el::Click, move |_, _| id.request_focus())
+        .style(|s| s.items_center().min_width(0.0))
 }
 
 /// Both find boxes use the same options and shortcuts.
@@ -791,198 +838,146 @@ pub(crate) fn toggle_option(
     false
 }
 
-pub(super) fn option_tiles(
-    options: floem::reactive::RwSignal<Options>,
-    text_box: floem::reactive::RwSignal<Option<floem::ViewId>>,
-) -> impl IntoView {
+fn option_tiles(options: RwSignal<Options>) -> impl IntoView {
+    use crate::keymap::Action;
     Stack::horizontal((
         toggle_tile(
-            (options, text_box),
-            "Aa",
-            Face::Text,
+            options,
+            SidebarIcon::MatchCase,
             "Match case",
-            crate::keymap::Action::FindMatchCase,
+            Action::FindMatchCase,
             "find-match-case",
             |o| &mut o.match_case,
         ),
         toggle_tile(
-            (options, text_box),
-            "ab",
-            Face::Underlined,
+            options,
+            SidebarIcon::WholeWord,
             "Match whole word",
-            crate::keymap::Action::FindWholeWord,
+            Action::FindWholeWord,
             "find-whole-word",
             |o| &mut o.whole_word,
         ),
         toggle_tile(
-            (options, text_box),
-            ".*",
-            Face::Code,
+            options,
+            SidebarIcon::Regex,
             "Use regular expression",
-            crate::keymap::Action::FindRegex,
+            Action::FindRegex,
             "find-regex",
             |o| &mut o.regex,
         ),
     ))
-    .style(|s| s.items_center().gap(2.0).flex_shrink(0.0_f32))
+    .style(|s| s.items_center().gap(1.0).flex_shrink(0.0_f32))
 }
 
-/// How a toggle's letters are set: the UI font, the UI font with a rule
-/// under it for the whole word, or the code font for the pattern.
-#[derive(Clone, Copy)]
-enum Face {
-    Text,
-    Underlined,
-    Code,
-}
-
-/// One of the toggles: its letters in a tile, lit while `flag` is on,
-/// which a click flips.
 fn toggle_tile(
-    (options, text_box): (
-        floem::reactive::RwSignal<Options>,
-        floem::reactive::RwSignal<Option<floem::ViewId>>,
-    ),
-    letters: &'static str,
-    face: Face,
+    options: RwSignal<Options>,
+    glyph: SidebarIcon,
     tip_text: &'static str,
     action: crate::keymap::Action,
     name: &'static str,
     flag: fn(&mut Options) -> &mut bool,
 ) -> impl IntoView {
-    let on = move || {
-        let mut options = options.get();
-        *flag(&mut options)
-    };
-    let color = move || if on() { theme::fg() } else { theme::fg_muted() };
-    let label = Label::derived(move || letters.to_string()).style(move |s| {
-        let s = s
-            .font_size(theme::TEXT_BADGE)
-            .color(color())
-            .selectable(false);
-        match face {
-            Face::Text => s,
-            Face::Underlined => s.border_bottom(1.0).border_color(color()),
-            Face::Code => s.font_family(theme::CODE_FONT_STACK.to_string()),
+    let on = move || *flag(&mut options.get());
+    let ink = move || {
+        if on() {
+            theme::match_fg()
+        } else {
+            theme::fg_muted()
         }
-    });
-    let tile = Container::new(label)
-        .on_event_stop(el::Click, move |_, _| {
+    };
+    let tile = Container::new(sidebar_glyph(glyph, ink))
+        .on_event_cont(el::Click, move |_, _| {
             options.update(|o| {
                 let flag = flag(o);
                 *flag = !*flag;
             });
-            if let Some(id) = text_box.get_untracked() {
-                id.request_focus();
-            }
         })
         .debug_name(name)
         .style(move |s| {
-            let base = clickable(s)
-                .size(20.0, 20.0)
+            let s = clickable(s)
+                .size(26.0, 26.0)
                 .items_center()
                 .justify_center()
-                .border_radius(3.0);
+                .border_radius(7.0);
             if on() {
-                base.background(theme::badge_bg())
+                s.background(theme::match_fg().with_alpha(0.12))
+                    .hover(|s| s.background(theme::match_fg().with_alpha(0.2)))
             } else {
-                base.hover(|s| s.background(theme::canvas_hover()))
+                s.hover(|s| s.background(theme::canvas_hover()))
             }
         });
     tip_with(tile, move || crate::keymap::tip(tip_text, action))
 }
 
-/// "3 of 8", "? of 8" before the bar has walked to one, "No results",
-/// red when there was something to look for, or why a pattern did not
-/// parse.
+/// Leave room for "No results" so typing doesn't shift the input or
+/// buttons as the number of matches changes.
 fn count(state: ReviewState, pane: Pane) -> impl IntoView {
-    let text = move || count_text(state, pane).0;
-    let red = move || count_text(state, pane).1;
-    let label = Label::derived(text)
-        .debug_name("find-count")
-        .style(move |s| {
-            s.font_size(theme::TEXT_BADGE)
-                .color(if red() {
-                    theme::closed()
-                } else {
-                    theme::fg_muted()
-                })
-                .selectable(false)
-                .max_width(220.0)
-                .text_ellipsis()
-        });
-    // Room for "12 of 345" before the arrows move, as VS Code's count has.
-    Container::new(label).style(|s| {
-        s.min_width(69.0)
-            .items_center()
-            .justify_center()
-            .padding_horiz(3.0)
+    let text = move || count_text(state, pane);
+    let label = Label::derived(text).debug_name("find-count").style(|s| {
+        s.font_size(theme::TEXT_BADGE)
+            .color(theme::fg_muted())
+            .selectable(false)
+            .text_ellipsis()
+            .min_width(0.0)
+    });
+    tip_on_overflow(label, text).style(|s| {
+        s.min_width(64.0)
+            .max_width_pct(42.0)
+            .justify_end()
+            .margin_right(10.0)
+            .flex_shrink(0.0_f32)
     })
 }
 
-/// The count's words, and whether they are bad news. Nothing while the
-/// file is still on its way.
-fn count_text(state: ReviewState, pane: Pane) -> (String, bool) {
-    if let Some(error) = pane.error(state) {
-        return (error, true);
+fn count_text(state: ReviewState, pane: Pane) -> String {
+    if state.find_query.with(String::is_empty)
+        || pane.error(state).is_some()
+        || (pane == Pane::Code && state.active_file().is_none())
+    {
+        return String::new();
     }
-    if pane == Pane::Code && state.active_file().is_none() {
-        return (String::new(), false);
-    }
-    let n = pane.found(state);
-    if n == 0 {
-        let empty = state.find_query.with(|q| q.is_empty());
-        return ("No results".to_string(), !empty);
-    }
-    match pane.current(state) {
-        Some(i) => (format!("{} of {n}", i + 1), false),
-        None => (format!("? of {n}"), false),
+    match (pane.found(state), pane.current(state)) {
+        (0, _) => "No results".into(),
+        (n, Some(i)) => format!("{} of {n}", i + 1),
+        (1, None) => "1 match".into(),
+        (n, None) => format!("{n} matches"),
     }
 }
 
-/// Previous or next, as the strip's chevrons; greyed with nothing to
-/// walk.
-fn arrow(state: ReviewState, pane: Pane, forward: bool) -> impl IntoView {
-    let glyph = if forward {
-        SidebarIcon::ChevronDown
-    } else {
-        SidebarIcon::ChevronUp
-    };
-    let none = move || pane.found(state) == 0;
-    let tile = Container::new(sidebar_glyph(glyph, theme::fg_muted))
-        .on_event_stop(el::Click, move |_, _| {
-            walk(state, pane, forward);
-            keep_keyboard(state);
-        })
-        .debug_name(if forward {
-            "find-next"
-        } else {
-            "find-previous"
-        })
-        .style(move |s| {
-            let s = s
-                .size(20.0, 20.0)
+fn bar_button(glyph: SidebarIcon, name: &'static str, click: impl Fn() + 'static) -> impl IntoView {
+    Container::new(sidebar_glyph(glyph, theme::fg_muted))
+        .on_event_stop(el::Click, move |_, _| click())
+        .debug_name(name)
+        .style(|s| {
+            clickable(s)
+                .size(28.0, 28.0)
                 .items_center()
                 .justify_center()
-                .border_radius(4.0);
-            if none() {
-                s.opacity(0.3_f32)
-            } else {
-                s.hover(|s| s.background(theme::badge_bg()).cursor(CursorStyle::Pointer))
-            }
-        });
-    let text = if forward {
-        "Next match (Enter)"
-    } else {
-        "Previous match (⇧Enter)"
-    };
-    tip(tile, text.to_string())
+                .border_radius(8.0)
+                .hover(|s| s.background(theme::canvas_hover()))
+        })
 }
 
-fn close_button(state: ReviewState, pane: Pane) -> impl IntoView {
-    let tile = crate::review::references::close_button(move || close(state, pane))
-        .debug_name("find-close");
-    tip(tile, "Close (Escape)".to_string())
+fn arrow(state: ReviewState, pane: Pane, forward: bool) -> impl IntoView {
+    let (glyph, name, text) = if forward {
+        (SidebarIcon::ChevronDown, "find-next", "Next match (Enter)")
+    } else {
+        (
+            SidebarIcon::ChevronUp,
+            "find-previous",
+            "Previous match (⇧Enter)",
+        )
+    };
+    let tile = bar_button(glyph, name, move || {
+        walk(state, pane, forward);
+        keep_keyboard(state);
+    })
+    .style(move |s| {
+        s.apply_if(pane.found(state) == 0, |s| {
+            s.opacity(0.35_f32).pointer_events_none()
+        })
+    });
+    tip(tile, text.into())
 }
 
 // ---------------------------------------------------------------------
@@ -1911,6 +1906,34 @@ mod window {
     }
 
     #[test]
+    fn empty_query_and_pattern_errors_keep_the_field_and_controls_in_place() {
+        let (mut harness, state) = harness();
+        state.find_options.update(|o| o.regex = true);
+        harness.dispatch_event(cmd(Code::KeyF, "f"));
+        harness.rebuild();
+        let root = harness.root_id();
+        let rect = |name| named(root, name).unwrap().get_visual_rect_no_clip();
+        let field = rect("find-box");
+        let next = rect("find-next");
+
+        state.find_query.set(String::new());
+        harness.rebuild();
+        assert_eq!(count(&harness), "");
+        assert_eq!(rect("find-box"), field);
+
+        typed(&mut harness, "let[");
+        assert!(rect("find-error").y0 >= field.y1);
+        assert_eq!(rect("find-box"), field);
+        assert_eq!(rect("find-next"), next);
+
+        typed(&mut harness, " ]");
+        assert!(named(root, "find-error").is_none());
+        assert_eq!(count(&harness), "1 of 5");
+        assert_eq!(rect("find-box"), field);
+        assert_eq!(rect("find-next"), next);
+    }
+
+    #[test]
     fn enter_walks_forward_and_shift_enter_back_wrapping_at_the_ends() {
         let (mut harness, state) = harness();
         harness.dispatch_event(cmd(Code::KeyF, "f"));
@@ -2068,7 +2091,9 @@ mod window {
             .find_error
             .get()
             .expect("a pattern that does not parse says why");
-        assert_eq!(count(&harness), why);
+        let error = named(harness.root_id(), "find-error").unwrap();
+        assert!(error.debug_name().contains(&why));
+        assert_eq!(count(&harness), "");
 
         state.find_query.set("p.th".into());
         harness.rebuild();
@@ -2118,7 +2143,7 @@ mod window {
             "the new file's"
         );
         assert_eq!(state.find_current.get(), None, "and on none of them yet");
-        assert_eq!(count(&harness), "? of 1");
+        assert_eq!(count(&harness), "1 match");
         let text = live(state).doc.get().text.clone();
         let (lo, hi) = selection(state);
         assert_eq!(lo, hi, "nothing selected until the bar is asked");
