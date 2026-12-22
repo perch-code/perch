@@ -2,17 +2,9 @@
 //! from GitHub, a line for each event, and each thread, the reader's own
 //! and GitHub's review threads alike.
 //!
-//! Everything said is a card, and every card is one of two boxes: white
-//! and framed for what is on GitHub, Codex's grey for what only Perch
-//! has (`github_surface`, `perch_surface`). What kind of thing a card is,
-//! a comment, a review, a thread on a line, is said by its header, never
-//! by its box. What happened, a push or a merge, is a line between the
-//! cards with no box at all.
-//!
-//! A local thread and a GitHub thread must never look like one: nothing
-//! local reaches GitHub, so a local thread is grey and its header says
-//! Perch only, and the reader's asks inside a GitHub thread are a grey
-//! band across its white.
+//! File cards group threads around their code snippets. A private thread
+//! or the file above it says Perch only. Private replies in a shared thread
+//! carry the same label. Events such as pushes and merges sit between cards.
 //!
 //! What a GitHub entry does carry of the reader's is its reactions: the
 //! pills under its text, and the face in its header that opens the
@@ -238,7 +230,7 @@ pub fn github_surface(s: floem::style::Style) -> floem::style::Style {
         .border_radius(theme::CARD_RADIUS)
 }
 
-/// A box of what only Perch has: Codex's grey, framed a step quieter.
+/// A quiet surface for a Perch panel.
 pub fn perch_surface(s: floem::style::Style) -> floem::style::Style {
     s.background(theme::perch_bg())
         .border(1.0)
@@ -2467,6 +2459,7 @@ fn path_link(state: ReviewState, open_file: OpenFile, anchor: Anchor) -> impl In
             clickable(s)
                 .font_size(theme::TEXT_BADGE)
                 .font_family(theme::CODE_FONT_STACK.to_string())
+                .font_weight(theme::weight_strong())
                 .color(theme::fg())
                 .text_ellipsis()
                 .min_width(0.0)
@@ -3558,9 +3551,7 @@ fn open_commit(state: ReviewState, sha: &str) {
 /// header the lines it is on, its comments, the Follow up bar and the
 /// foot with Resolve conversation. A resolved thread is folded to its
 /// header, as it arrives on github.com, and Resolve folds one; so is a
-/// fixed or dismissed finding's, with Show resolved to open it. One of
-/// Perch's own is marked Local in its header and has a dashed border, so
-/// it is never taken for one of GitHub's.
+/// fixed or dismissed finding's, with Show resolved to open it.
 pub fn thread_card(
     app: AppState,
     state: ReviewState,
@@ -3568,7 +3559,7 @@ pub fn thread_card(
     open_file: OpenFile,
     thread: CommentThread,
 ) -> impl IntoView {
-    let local = thread.origin == perch_core::ThreadOrigin::Local;
+    let origin = thread.origin;
     let folded = {
         let id = thread.id.clone();
         Memo::new(move |_| state.is_folded(&id))
@@ -3578,7 +3569,7 @@ pub fn thread_card(
         .first()
         .filter(|m| m.from_github())
         .and_then(|m| m.diff_hunk.clone());
-    let header = thread_header(state, open_file, &thread, folded);
+    let header = thread_header(app, state, backend.clone(), open_file, &thread, folded);
     let body = dyn_container(
         move || folded.get(),
         move |folded| {
@@ -3629,28 +3620,27 @@ pub fn thread_card(
     )
     .style(|s| s.width_full());
     Stack::vertical((header, body)).style(move |s| {
-        let s = s.flex_col().width_full();
-        if local {
-            perch_surface(s)
-        } else {
-            github_surface(s)
-        }
+        threads::thread_frame(s, origin, ThreadFace::Card, false)
+            .flex_col()
+            .width_full()
+            .border_radius(theme::CARD_RADIUS)
     })
 }
 
 /// The header across a thread on Conversation: the chevron that folds
 /// the thread, the file it is on, Outdated, Perch only on one of Perch's
 /// own, then Show resolved or Hide resolved on one that is resolved, or
-/// whose finding is fixed or dismissed, and the thread's `...` menu. A thread about the item as a whole says so
-/// where a file would be. It is on the box's own colour, with a hairline
-/// under it while the thread is open: a grey strip would read as Perch's
-/// on a GitHub thread.
+/// whose finding is fixed or dismissed, and the thread's `...` menu. A
+/// thread about the item as a whole says so where a file would be.
 fn thread_header(
+    app: AppState,
     state: ReviewState,
+    backend: Rc<Backend>,
     open_file: OpenFile,
     thread: &CommentThread,
     folded: Memo<bool>,
 ) -> impl IntoView {
+    let origin = thread.origin;
     let location = match thread.anchor.clone() {
         Some(anchor) => path_link(state, open_file, anchor).into_any(),
         None => Label::derived(move || format!("This {}", threads::subject_word(state)))
@@ -3671,33 +3661,39 @@ fn thread_header(
             move || state.toggle_fold(&chevron_id),
         )
         .style(|s| s.margin_right(8.0)),
+        header_severity(app, state, thread),
         location,
         threads::test_code_pill(state, thread.id.clone()),
         threads::outdated_pill(thread.outdated),
         threads::local_chip(!thread.is_github_bound()),
         crate::review::run_view::running_mark(state, thread.id.clone()),
-        Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(12.0)),
-        threads::resolved_toggle(
-            state,
-            thread.id.clone(),
-            move || folded.get(),
-            ThreadFace::Card,
-            move || state.toggle_fold(&toggle_id),
-        ),
-        threads::thread_menu(state, thread, theme::THREAD_MENU, move || {
-            if state.is_folded(&open_id) {
-                state.toggle_fold(&open_id);
-            }
-        })
-        .style(|s| s.margin_left(4.0)),
+        Stack::horizontal((
+            header_review(app, state, backend, thread)
+                .style(move |s| s.apply_if(folded.get(), |s| s.hide())),
+            threads::resolved_toggle(
+                state,
+                thread.id.clone(),
+                move || folded.get(),
+                ThreadFace::Card,
+                move || state.toggle_fold(&toggle_id),
+            ),
+            threads::thread_menu(state, thread, theme::THREAD_MENU, move || {
+                if state.is_folded(&open_id) {
+                    state.toggle_fold(&open_id);
+                }
+            })
+            .style(|s| s.margin_left(4.0)),
+        ))
+        .style(header_controls),
     ))
     .debug_name("thread-header")
     .style(move |s| {
         s.items_center()
             .width_full()
+            .flex_wrap(FlexWrap::Wrap)
             .padding(theme::THREAD_HEADER_PADDING)
             .apply_if(!folded.get(), |s| {
-                s.border_bottom(1.0).border_color(theme::border_muted())
+                threads::open_header(s, origin, theme::CARD_RADIUS)
             })
     })
 }
@@ -4233,15 +4229,27 @@ pub(super) fn file_threads_card(
                     let snippet =
                         Memo::new(move |_| snippets.with(|all| all.get(ci).cloned().flatten()));
                     let has_block = Memo::new(move |_| snippet.with(Option::is_some));
-                    let snippet_path = body_path.clone();
-                    let snippet_open = open_file.clone();
-                    let side = cluster.side;
-                    let snippet_backend = backend.clone();
                     let expand_key = cluster
                         .threads
                         .first()
                         .map(|t| t.id.clone())
                         .unwrap_or_default();
+                    // A divider or a truncated preview may leave the
+                    // anchor out. Keep its jump until the line is visible.
+                    let end = cluster.end_line as usize;
+                    let key = expand_key.clone();
+                    let beside_line = Memo::new(move |_| {
+                        snippet.with(|block| {
+                            block.as_ref().is_some_and(|block| {
+                                (block.lines.len() <= block.preview || state.anchor_expanded(&key))
+                                    && block.lines.last().and_then(|line| line.number) == Some(end)
+                            })
+                        })
+                    });
+                    let snippet_path = body_path.clone();
+                    let snippet_open = open_file.clone();
+                    let side = cluster.side;
+                    let snippet_backend = backend.clone();
                     let cut_again = Rc::new(Cell::new(false));
                     let asked = cut_again.clone();
                     let snippet_view = dyn_container(
@@ -4311,6 +4319,7 @@ pub(super) fn file_threads_card(
                                 open_file.clone(),
                                 thread.clone(),
                                 !all_local,
+                                beside_line,
                             )
                             .into_any()
                         })
@@ -4341,13 +4350,13 @@ pub(super) fn file_threads_card(
     )
     .style(|s| s.width_full());
 
-    Stack::vertical((header, body)).style(move |s| {
-        let s = s.flex_col().width_full();
-        if all_local {
-            perch_surface(s)
-        } else {
-            github_surface(s)
-        }
+    Stack::vertical((header, body)).style(|s| {
+        s.flex_col()
+            .width_full()
+            .background(theme::file_group_bg())
+            .border(1.0)
+            .border_color(theme::border())
+            .border_radius(theme::CARD_RADIUS)
     })
 }
 
@@ -4414,8 +4423,11 @@ fn file_threads_header(
         s.items_center()
             .width_full()
             .padding(theme::THREAD_HEADER_PADDING)
+            .background(theme::perch_bg())
+            .border_top_left_radius(theme::CARD_RADIUS - 1.0)
+            .border_top_right_radius(theme::CARD_RADIUS - 1.0)
             .apply_if(!folded.get(), |s| {
-                s.border_bottom(1.0).border_color(theme::border_muted())
+                s.border_bottom(1.0).border_color(theme::border())
             })
     })
 }
@@ -4493,8 +4505,9 @@ fn nested_thread_view(
     open_file: OpenFile,
     thread: CommentThread,
     show_local_chip: bool,
+    beside_line: Memo<bool>,
 ) -> impl IntoView {
-    let local = thread.origin == perch_core::ThreadOrigin::Local;
+    let origin = thread.origin;
     let card_id = crate::review::doc::CardId::Thread(thread.id.clone());
     let folded = {
         let id = thread.id.clone();
@@ -4530,6 +4543,7 @@ fn nested_thread_view(
                     open_file.clone(),
                     inner_thread.clone(),
                     show_local_chip,
+                    beside_line,
                 )
                 .into_any()
             }
@@ -4540,17 +4554,9 @@ fn nested_thread_view(
     let view = Container::new(content)
         .debug_name("nested-thread")
         .style(move |s| {
-            let base = s.width_full().border(1.0).border_radius(theme::RADIUS);
-            let (bg, border) = if local {
-                (theme::perch_bg(), theme::border_muted())
-            } else {
-                (theme::canvas(), theme::border())
-            };
-            base.background(bg).border_color(if flashing.get() {
-                theme::accent()
-            } else {
-                border
-            })
+            threads::thread_frame(s, origin, ThreadFace::Card, flashing.get())
+                .width_full()
+                .border_radius(theme::RADIUS)
         });
 
     crate::review::conversation::focusable(view, state, card_id)
@@ -4621,7 +4627,9 @@ fn nested_open_thread(
     open_file: OpenFile,
     thread: CommentThread,
     show_local_chip: bool,
+    beside_line: Memo<bool>,
 ) -> impl IntoView {
+    let origin = thread.origin;
     let chevron_id = thread.id.clone();
     let header_id = thread.id.clone();
     let toggle_id = thread.id.clone();
@@ -4636,32 +4644,35 @@ fn nested_open_thread(
             theme::CARD_CHEVRON_GLYPH,
             move || state.toggle_fold(&chevron_id),
         ),
-        threads::lines_heading_with_jump(app, state, &thread, jump),
+        threads::lines_heading_with_jump(app, state, &thread, jump, Some(beside_line)),
         threads::test_code_pill(state, thread.id.clone()),
         threads::outdated_pill(thread.outdated),
         threads::local_chip(show_local_chip && !thread.is_github_bound()),
         crate::review::run_view::running_mark(state, thread.id.clone()),
-        Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(12.0)),
-        threads::resolved_toggle(
-            state,
-            thread.id.clone(),
-            || false,
-            ThreadFace::Inline,
-            move || state.toggle_fold(&toggle_id),
-        ),
-        reactive_thread_menu(state, &thread, theme::COLLAPSED_CARD_MENU, || {})
-            .style(|s| s.margin_left(4.0)),
+        Stack::horizontal((
+            header_review(app, state, backend.clone(), &thread),
+            threads::resolved_toggle(
+                state,
+                thread.id.clone(),
+                || false,
+                ThreadFace::Inline,
+                move || state.toggle_fold(&toggle_id),
+            ),
+            reactive_thread_menu(state, &thread, theme::COLLAPSED_CARD_MENU, || {})
+                .style(|s| s.margin_left(4.0)),
+        ))
+        .style(header_controls),
     ))
     .on_event_stop(el::Click, move |_, _| state.toggle_fold(&header_id))
     .debug_name("thread-header")
-    .style(|s| {
-        clickable(s)
+    .style(move |s| {
+        threads::open_header(clickable(s), origin, theme::RADIUS)
             .items_center()
             .width_full()
-            .height(theme::INLINE_THREAD_HEADER)
+            .min_height(theme::INLINE_THREAD_HEADER)
+            .flex_wrap(FlexWrap::Wrap)
+            .padding_vert(3.0)
             .padding_horiz(theme::COLLAPSED_CARD_PADDING)
-            .border_bottom(1.0)
-            .border_color(theme::border_muted())
     });
 
     Stack::vertical((
@@ -4710,7 +4721,7 @@ fn nested_resolved_row(
             theme::CARD_CHEVRON_GLYPH,
             move || state.toggle_fold(&chevron_id),
         ),
-        threads::lines_heading_with_jump(app, state, &thread, jump),
+        threads::lines_heading_with_jump(app, state, &thread, jump, None),
         threads::test_code_pill(state, thread.id.clone()),
         threads::outdated_pill(thread.outdated),
         threads::local_chip(show_local_chip && !thread.is_github_bound()),
@@ -4902,19 +4913,63 @@ pub(crate) fn finding_of(
     }
 }
 
-/// Keep severity with the reviewer when the byline wraps. Long names
-/// can give way to the actions, with the full attribution on hover.
-fn finding_byline(summary: &ReviewFindingSummary) -> impl IntoView {
+/// An agent's original report can carry the review details on its byline.
+/// A published, replaced or deleted draft may no longer have that byline.
+pub(crate) fn has_review_byline(thread: &CommentThread) -> bool {
+    thread.messages.first().is_some_and(|message| {
+        message.is_private()
+            && message.run.is_none()
+            && matches!(message.author, perch_core::Author::Agent { .. })
+    })
+}
+
+fn header_severity(app: AppState, state: ReviewState, thread: &CommentThread) -> floem::AnyView {
+    if !has_review_byline(thread) {
+        return absent();
+    }
+    let id = thread.id.clone();
+    let severity = Memo::new(move |_| finding_of(app, state, &id).map(|summary| summary.severity));
+    dyn_container(
+        move || severity.get(),
+        |level| match level {
+            Some(level) => finding_severity(level)
+                .style(|s| s.margin_right(8.0))
+                .into_any(),
+            None => absent(),
+        },
+    )
+    .into_any()
+}
+
+pub(crate) fn finding_severity(level: perch_core::FindingSeverity) -> impl IntoView {
     use perch_core::FindingSeverity;
-    let (icon, ink): (_, ChipInk) = match summary.severity {
-        FindingSeverity::Critical => (SidebarIcon::Caution, theme::alert_caution),
-        FindingSeverity::High => (SidebarIcon::Warning, theme::alert_caution),
+    let (icon, ink): (_, ChipInk) = match level {
+        FindingSeverity::Critical => (SidebarIcon::Caution, theme::review_error),
+        FindingSeverity::High => (SidebarIcon::Warning, theme::review_error),
         FindingSeverity::Medium => (SidebarIcon::Warning, theme::notice_fg),
         FindingSeverity::Low => (SidebarIcon::Note, theme::fg_muted),
-        FindingSeverity::Note => (SidebarIcon::Note, theme::alert_note),
+        FindingSeverity::Note => (SidebarIcon::Note, theme::review_accent),
         FindingSeverity::Unknown => (SidebarIcon::Thread, theme::fg_muted),
     };
-    let severity = finding_severity_label(summary.severity);
+    let severity = finding_severity_label(level);
+    Stack::horizontal((
+        sidebar_glyph(icon, ink).style(|s| s.size(16.0, 16.0).flex_shrink(0.0_f32)),
+        Label::new(severity)
+            .debug_name("finding-severity")
+            .style(move |s| {
+                s.font_size(theme::TEXT_META)
+                    .font_weight(theme::weight_strong())
+                    .color(ink())
+                    .margin_left(5.0)
+                    .flex_shrink(0.0_f32)
+                    .selectable(false)
+            }),
+    ))
+    .style(|s| s.items_center().flex_shrink(0.0_f32))
+}
+
+/// Fallback for findings without a private agent comment.
+fn finding_byline(summary: &ReviewFindingSummary) -> impl IntoView {
     let reviewer = if summary.attributions.is_empty() {
         match (&summary.backend, &summary.model) {
             (Some(backend), Some(model)) => threads::model_name(backend, model),
@@ -4932,17 +4987,7 @@ fn finding_byline(summary: &ReviewFindingSummary) -> impl IntoView {
             .join(", ")
     };
     Stack::horizontal((
-        sidebar_glyph(icon, ink).style(|s| s.size(16.0, 16.0).flex_shrink(0.0_f32)),
-        Label::new(severity)
-            .debug_name("finding-severity")
-            .style(move |s| {
-                s.font_size(theme::TEXT_META)
-                    .font_weight(theme::weight_strong())
-                    .color(ink())
-                    .margin_left(5.0)
-                    .flex_shrink(0.0_f32)
-                    .selectable(false)
-            }),
+        finding_severity(summary.severity),
         Empty::new().style(|s| {
             s.size(1.0, 14.0)
                 .margin_horiz(10.0)
@@ -5063,8 +5108,8 @@ fn finding_review(
 
 fn finding_link(s: floem::style::Style) -> floem::style::Style {
     underlined_link(finding_meta(s))
-        .color(theme::link())
-        .hover(|s| s.border_color(theme::link()))
+        .color(theme::review_accent())
+        .hover(|s| s.border_color(theme::review_accent()))
         .keyboard_navigable()
         .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
 }
@@ -5109,6 +5154,231 @@ fn finding_actions(backend: Rc<Backend>, summary: &ReviewFindingSummary) -> floe
         .into_any()
 }
 
+fn rechecked(summary: &ReviewFindingSummary) -> bool {
+    // The first observation reports presence. Only a later review checks it.
+    match summary.original_review_number {
+        Some(original) => summary.seen_in_reviews.iter().any(|n| *n != original),
+        None => summary.seen_in_reviews.len() > 1,
+    }
+}
+
+fn verified_fixed(finding: &perch_core::Finding) -> bool {
+    finding.verification == perch_core::FindingVerification::Fixed
+        || finding.disposition == perch_core::FindingDisposition::VerifiedFixed
+}
+
+fn finding_details(
+    summary: &ReviewFindingSummary,
+    head: Option<&str>,
+) -> (floem::AnyView, floem::AnyView, floem::AnyView, bool) {
+    let finding = &summary.finding;
+    let fixed = verified_fixed(finding);
+    let rechecked = rechecked(summary);
+    // The checkout has moved past where the finding was last
+    // looked at, so what it says may no longer hold.
+    let last_looked = finding
+        .last_checked_head_sha
+        .as_ref()
+        .or(finding.last_verified_head_sha.as_ref());
+    let moved = !fixed
+        && finding.disposition == perch_core::FindingDisposition::Open
+        && head.zip(last_looked).is_some_and(|(head, sha)| head != sha);
+    let status_info = finding_status(finding, rechecked);
+    let has_status = status_info.is_some();
+    let status = match status_info {
+        Some((text, detail, ink, fill)) => {
+            let chip = crate::ui::widgets::badge(move || text.clone(), ink, fill, None)
+                .debug_name("finding-status");
+            match detail {
+                Some(detail) => tip(chip, detail).into_any(),
+                None => chip.into_any(),
+            }
+        }
+        None => absent(),
+    };
+    // The Dismissed chip already covers a manual dismissal.
+    let reason = match finding.dismissal_reason.as_deref() {
+        Some(reason)
+            if reason != USER_DISMISSAL
+                && finding.disposition == perch_core::FindingDisposition::Dismissed =>
+        {
+            tip(
+                Label::new(reason).style(|s| {
+                    finding_meta(s)
+                        .text_ellipsis()
+                        .min_width(0.0)
+                        .flex_shrink(1.0_f32)
+                }),
+                reason.to_owned(),
+            )
+            .style(|s| s.min_width(0.0).max_width_full())
+            .into_any()
+        }
+        _ => absent(),
+    };
+
+    let moved_notice = Label::new("Code changed since review")
+        .debug_name("finding-moved")
+        .style(move |s| {
+            finding_meta(s)
+                .color(theme::notice_fg())
+                .apply_if(!moved, |s| s.hide())
+        });
+    (status, reason, moved_notice.into_any(), has_status)
+}
+
+fn effort_gauge(raw: &str) -> floem::AnyView {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return absent();
+    }
+    let effort = perch_agent::Effort::parse(raw)
+        .map(|e| e.label())
+        .unwrap_or(raw);
+    tip(
+        Stack::horizontal((
+            sidebar_glyph(SidebarIcon::Gauge, theme::review_accent).style(|s| s.size(15.0, 15.0)),
+            Label::new(effort).style(|s| {
+                finding_meta(s)
+                    .color(theme::activity_muted())
+                    .font_weight(theme::weight_emphasis())
+            }),
+        ))
+        .style(|s| s.items_center().gap(4.0)),
+        format!("{effort} effort"),
+    )
+    .debug_name("finding-effort")
+    .style(|s| s.flex_shrink(0.0_f32))
+    .into_any()
+}
+
+fn reviewer_details(author: &perch_core::Author, summary: &ReviewFindingSummary) -> floem::AnyView {
+    let perch_core::Author::Agent { backend, model } = author else {
+        return absent();
+    };
+    if summary.attributions.is_empty() {
+        return absent();
+    }
+    // Do not attribute another reviewer's effort to the author.
+    let current = summary
+        .attributions
+        .iter()
+        .position(|(b, m, _)| b == backend && m == model);
+    let effort = current
+        .map(|i| effort_gauge(&summary.attributions[i].2))
+        .unwrap_or_else(absent);
+    let others = summary
+        .attributions
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != current)
+        .map(|(_, (b, m, e))| threads::agent_name(b, m, e))
+        .collect::<Vec<_>>();
+    let more = if others.is_empty() {
+        absent()
+    } else {
+        tip(
+            Label::new(format!("+{}", others.len())).style(finding_meta),
+            others.join(", "),
+        )
+        .into_any()
+    };
+    Stack::horizontal((effort, more, Label::new("·").style(finding_meta)))
+        .style(|s| s.items_center().gap(6.0).margin_left(9.0))
+        .into_any()
+}
+
+/// Share one byline with the finding's author, keeping verification details
+/// together when they need a second line in a narrow diff.
+pub(crate) fn review_byline(
+    app: AppState,
+    state: ReviewState,
+    thread: &CommentThread,
+    name: floem::AnyView,
+    after: Vec<floem::AnyView>,
+    actions: floem::AnyView,
+    width: RwSignal<f64>,
+) -> floem::AnyView {
+    let id = thread.id.clone();
+    let author = thread.messages[0].author.clone();
+    let summary = Memo::new(move |_| finding_of(app, state, &id));
+    let reviewer = dyn_container(
+        move || summary.get(),
+        move |summary| match summary {
+            Some(summary) => reviewer_details(&author, &summary),
+            None => absent(),
+        },
+    );
+    let name = name.style(|s| s.text_ellipsis().min_width(0.0).flex_shrink(1.0_f32));
+    let mut children = vec![name, reviewer.into_any()];
+    children.extend(after);
+    let identity = Stack::horizontal_from_iter(children).style(|s| {
+        s.items_center()
+            .min_height(24.0)
+            .min_width(0.0)
+            .max_width_full()
+            .flex_grow(1.0_f32)
+    });
+    let head = Memo::new(move |_| {
+        state.item.with(|item| {
+            item.as_ref()?
+                .checkout
+                .as_ref()
+                .map(|checkout| checkout.head_sha.clone())
+        })
+    });
+    let details = dyn_container(
+        move || (summary.get(), head.get()),
+        |(summary, head)| {
+            let Some(summary) = summary else {
+                return absent();
+            };
+            let (status, reason, moved, _) = finding_details(&summary, head.as_deref());
+            Stack::horizontal((status, reason, moved))
+                .style(|s| {
+                    s.items_center()
+                        .gap(8.0)
+                        .min_width(0.0)
+                        .max_width_full()
+                        .flex_wrap(FlexWrap::Wrap)
+                })
+                .into_any()
+        },
+    )
+    .style(|s| s.min_width(0.0));
+    let trailing = Stack::horizontal((details, actions))
+        .style(|s| s.items_center().min_width(0.0).max_width_full().gap(6.0));
+    let row = Stack::horizontal((identity, trailing))
+        .debug_name("comment-byline")
+        .style(|s| {
+            s.items_center()
+                .width_full()
+                .min_width(0.0)
+                .flex_wrap(FlexWrap::Wrap)
+        });
+    threads::measure_byline(row, width)
+}
+
+/// Keep the menu beside the review actions when the header wraps.
+pub(crate) fn header_controls(s: floem::style::Style) -> floem::style::Style {
+    s.items_center()
+        .margin_left(LengthAuto::Auto)
+        .min_width(0.0)
+        .max_width_full()
+}
+
+pub(crate) fn header_review(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    thread: &CommentThread,
+) -> floem::AnyView {
+    if !has_review_byline(thread) {
+        return absent();
+    }
+    finding_row(app, state, backend, thread.id.clone(), None).into_any()
+}
+
 /// Provenance and explicit lifecycle controls for a durable review finding.
 /// Ordinary user-created threads have no finding record and render no row.
 pub(crate) fn finding_controls(
@@ -5117,6 +5387,17 @@ pub(crate) fn finding_controls(
     backend: Rc<Backend>,
     thread_id: String,
     inset: f64,
+) -> impl IntoView {
+    finding_row(app, state, backend, thread_id, Some(inset))
+}
+
+/// Without a separate band, only the links and actions go in the header.
+fn finding_row(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    thread_id: String,
+    inset: Option<f64>,
 ) -> impl IntoView {
     // Memoized so updates to unrelated review groups or findings do not
     // rebuild this thread's controls.
@@ -5154,27 +5435,8 @@ pub(crate) fn finding_controls(
         move |summary| match summary {
             Some((summary, historical, original_group, head)) => {
                 let finding = &summary.finding;
-                // A review's first report of a finding is stored as an
-                // observation that it is present, at the review's commit;
-                // only a later review seeing it again checks it.
-                let rechecked = match summary.original_review_number {
-                    Some(original) => summary.seen_in_reviews.iter().any(|n| *n != original),
-                    None => summary.seen_in_reviews.len() > 1,
-                };
-                let fixed = finding.verification == perch_core::FindingVerification::Fixed
-                    || finding.disposition == perch_core::FindingDisposition::VerifiedFixed;
-                // The checkout has moved past where the finding was last
-                // looked at, so what it says may no longer hold.
-                let last_looked = finding
-                    .last_checked_head_sha
-                    .as_ref()
-                    .or(finding.last_verified_head_sha.as_ref());
-                let moved = !fixed
-                    && finding.disposition == perch_core::FindingDisposition::Open
-                    && head
-                        .as_ref()
-                        .zip(last_looked)
-                        .is_some_and(|(head, sha)| head != sha);
+                let rechecked = rechecked(&summary);
+                let fixed = verified_fixed(finding);
                 let review = finding_review(
                     app,
                     state,
@@ -5234,53 +5496,6 @@ pub(crate) fn finding_controls(
                     }
                     None => absent(),
                 };
-                let status_info = finding_status(finding, rechecked);
-                let has_status = status_info.is_some();
-                let status = match status_info {
-                    Some((text, detail, ink, fill)) => {
-                        let chip = crate::ui::widgets::badge(move || text.clone(), ink, fill, None)
-                            .debug_name("finding-status");
-                        match detail {
-                            Some(detail) => tip(chip, detail).into_any(),
-                            None => chip.into_any(),
-                        }
-                    }
-                    None => absent(),
-                };
-                // The Dismissed chip already covers a manual dismissal.
-                let reason = match finding.dismissal_reason.as_deref() {
-                    Some(reason)
-                        if reason != USER_DISMISSAL
-                            && finding.disposition == perch_core::FindingDisposition::Dismissed =>
-                    {
-                        tip(
-                            Label::new(reason).style(|s| {
-                                finding_meta(s)
-                                    .text_ellipsis()
-                                    .min_width(0.0)
-                                    .flex_shrink(1.0_f32)
-                            }),
-                            reason.to_owned(),
-                        )
-                        .style(|s| s.min_width(0.0).max_width_full())
-                        .into_any()
-                    }
-                    _ => absent(),
-                };
-
-                let primary =
-                    Stack::horizontal((finding_byline(&summary), status)).style(move |s| {
-                        s.items_center()
-                            .gap(8.0)
-                            .flex_grow(1000.0_f32)
-                            .flex_shrink(1.0_f32)
-                            // Keep room for severity and a readable reviewer prefix
-                            // (plus any status chip) before wrapping provenance and
-                            // actions onto a second line.
-                            .flex_basis(if has_status { 300.0 } else { 220.0 })
-                            .min_width(0.0)
-                            .max_width_full()
-                    });
                 let provenance = Stack::horizontal((review, revision))
                     .debug_name("finding-provenance")
                     .style(|s| {
@@ -5295,25 +5510,35 @@ pub(crate) fn finding_controls(
                 } else {
                     finding_actions(backend.clone(), &summary)
                 };
-                let trailing = Stack::horizontal((provenance, actions)).style(|s| {
+                let trailing = Stack::horizontal((provenance, actions)).style(move |s| {
                     s.items_center()
                         .row_col_gap(10.0, 4.0)
                         .flex_wrap(FlexWrap::Wrap)
-                        .flex_grow(1.0_f32)
+                        .apply_if(inset.is_some(), |s| s.flex_grow(1.0_f32))
                         .min_width(0.0)
                         .max_width_full()
                 });
-                let moved_notice = Label::new("Code changed since review")
-                    .debug_name("finding-moved")
-                    .style(move |s| {
-                        finding_meta(s)
-                            .color(theme::notice_fg())
-                            .apply_if(!moved, |s| s.hide())
+                let Some(inset) = inset else {
+                    return trailing.debug_name("finding-header-actions").into_any();
+                };
+                let (status, reason, moved_notice, has_status) =
+                    finding_details(&summary, head.as_deref());
+                let primary =
+                    Stack::horizontal((finding_byline(&summary), status)).style(move |s| {
+                        s.items_center()
+                            .gap(8.0)
+                            .flex_grow(1000.0_f32)
+                            .flex_shrink(1.0_f32)
+                            // Keep room for severity and a readable reviewer prefix
+                            // (plus any status chip) before wrapping provenance and
+                            // actions onto a second line.
+                            .flex_basis(if has_status { 300.0 } else { 220.0 })
+                            .min_width(0.0)
+                            .max_width_full()
                     });
                 Stack::horizontal((primary, reason, moved_notice, trailing))
                     .debug_name("finding-band")
-                    // Keep the same grey as the reader's private notes. When wide,
-                    // provenance and actions sit flush right on the same row; in a
+                    // When wide, provenance and actions sit flush right. In a
                     // split diff, they wrap together as a balanced second row.
                     .style(move |s| {
                         s.items_center()
@@ -5324,14 +5549,18 @@ pub(crate) fn finding_controls(
                             .padding_horiz(inset)
                             .background(theme::perch_bg())
                             .border_bottom(1.0)
-                            .border_color(theme::border_muted())
+                            .border_color(theme::border())
                     })
                     .into_any()
             }
             None => Empty::new().into_any(),
         },
     )
-    .style(|s| s.width_full())
+    .style(move |s| {
+        s.apply_if(inset.is_some(), |s| s.width_full())
+            .min_width(0.0)
+            .max_width_full()
+    })
 }
 
 /// Other reviewers' reports and verification notes consolidated beneath a
@@ -5499,7 +5728,7 @@ fn alternate_review_row(
     can_use_as_draft: bool,
     inset: f64,
 ) -> floem::AnyView {
-    let reviewer = threads::agent_name(&alt.backend, &alt.model, &alt.effort);
+    let reviewer = threads::model_name(&alt.backend, &alt.model);
     let is_report = alt.kind == AlternateReviewKind::Report;
     let (badge_label, badge_tip, badge_ink, badge_fill, badge_debug): (
         &'static str,
@@ -5603,10 +5832,11 @@ fn alternate_review_row(
         Label::derived(move || reviewer.clone()).style(|s| {
             s.font_size(theme::TEXT_META)
                 .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
+                .color(theme::review_accent())
                 .flex_shrink(0.0_f32)
                 .selectable(false)
         }),
+        effort_gauge(&alt.effort),
         badge_view,
         match review_tag {
             Some(tag) => Label::derived(move || tag.clone())
@@ -5652,6 +5882,7 @@ fn alternate_review_row(
         .style(move |s| {
             s.flex_col()
                 .width_full()
+                .background(theme::agent_comment_bg())
                 .gap(6.0)
                 .padding_vert(10.0)
                 .padding_horiz(inset)
@@ -6917,6 +7148,48 @@ mod tests {
             perch_git::Scope::Branch,
             String::new(),
         )
+    }
+
+    #[test]
+    fn a_question_keeps_its_jump_until_its_line_is_visible() {
+        use crate::ui::agents::test_support::{settle, shown};
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        let path = "src/vfs_uring.rs";
+        // A range and a single-line question share the same snippet.
+        let threads = vec![
+            snippet_thread("question", 12, 12, Side::Right, false, None),
+            snippet_thread("range", 1, 12, Side::Right, false, None),
+        ];
+        state.set_comment_threads(Arc::new(threads.clone()));
+        let view = file_threads_card(
+            AppState::new(),
+            state,
+            Rc::new(Backend::detached()),
+            Rc::new(|_| {}),
+            FileThreads {
+                fold_key: file_group_fold_key(path, &threads),
+                path: path.into(),
+                total: threads.len(),
+                threads,
+            },
+        );
+        let mut harness = HeadlessHarness::new_with_size(root, view, 750.0, 1100.0);
+        settle(&mut harness);
+        assert!(shown(&harness, "lines-jump"), "file still loading");
+        state.finish_load(path, Arc::new(numbered_file(12)));
+        settle(&mut harness);
+        assert!(
+            shown(&harness, "lines-jump"),
+            "line 12 is beyond the preview"
+        );
+        state.toggle_anchor_lines("question");
+        settle(&mut harness);
+        assert!(!shown(&harness, "lines-jump"), "line 12 is now visible");
+        assert!(shown(&harness, "on lines"), "the range keeps its label");
+        state.toggle_anchor_lines("question");
+        settle(&mut harness);
+        assert!(shown(&harness, "lines-jump"));
     }
 
     #[test]

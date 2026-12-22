@@ -35,6 +35,7 @@ use crate::review::cards;
 use crate::review::doc::CardId;
 use crate::review::markdown::{self, BodyKind};
 use crate::review::model::{AgentChoice, CommentFilter, Composer, Destination, ReviewState};
+use crate::review::run_view::{run_header, RunLayout};
 use crate::review::timeline::count_of;
 use crate::state::AppState;
 use crate::theme;
@@ -1090,7 +1091,7 @@ fn composer_footer(
             Label::derived(|| "The agent reads this after its current step".to_string()).style(
                 |s| {
                     s.font_size(theme::TEXT_META)
-                        .color(theme::fg_subtle())
+                        .color(theme::fg_muted())
                         .text_ellipsis()
                         .min_width(0.0)
                         .selectable(false)
@@ -2309,12 +2310,48 @@ pub(crate) fn test_code_pill(state: ReviewState, thread_id: String) -> impl Into
 // Threads
 // ---------------------------------------------------------------------
 
+/// The header and reply bar share the theme's neutral control surface.
+/// A jump from the gutter briefly lights the frame.
+pub(crate) fn thread_frame(
+    s: floem::style::Style,
+    origin: ThreadOrigin,
+    face: ThreadFace,
+    flashing: bool,
+) -> floem::style::Style {
+    let background = match (origin, face) {
+        (ThreadOrigin::Local, _) => theme::perch_bg(),
+        (ThreadOrigin::Remote, ThreadFace::Card) => theme::canvas(),
+        (ThreadOrigin::Remote, ThreadFace::Inline) => theme::review_comment_bg(),
+    };
+    s.background(background)
+        .border(1.0)
+        .border_color(if flashing {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+}
+
+pub(crate) fn open_header(
+    s: floem::style::Style,
+    origin: ThreadOrigin,
+    radius: f64,
+) -> floem::style::Style {
+    s.background(match origin {
+        ThreadOrigin::Local => theme::perch_bg(),
+        ThreadOrigin::Remote => theme::canvas_subtle(),
+    })
+    .border_top_left_radius(radius - 1.0)
+    .border_top_right_radius(radius - 1.0)
+    .border_bottom(1.0)
+    .border_color(theme::border())
+}
+
 /// A thread inline in the code, as github.com's Files changed draws one:
 /// a box under the lines it is about, headed "Comment on line R12" with
 /// the chevron that collapses it to one row, then its comments, the
 /// Follow up box and the foot with Resolve. A gutter marker click
-/// flashes its border. One of the reader's own has a dashed border and
-/// one of GitHub's a solid one, so neither can be taken for the other.
+/// flashes its border.
 pub fn thread_card(
     app: AppState,
     state: ReviewState,
@@ -2352,25 +2389,14 @@ pub fn thread_card(
         // sits inside them. The layer sets its width from the edges it is
         // placed against.
         let folded = collapsed.get();
-        let base = s
+        thread_frame(s, origin, ThreadFace::Inline, flashing.get())
             .apply_if(folded, |s| {
                 s.height(
                     crate::review::doc::COLLAPSED_ROWS as f64 * theme::code_line_height() as f64
                         - 2.0 * theme::COLLAPSED_CARD_INSET,
                 )
             })
-            .border(1.0)
-            .border_radius(theme::RADIUS);
-        // The two surfaces distinguish GitHub's threads from local threads.
-        let (background, border) = match origin {
-            ThreadOrigin::Local => (theme::perch_bg(), theme::border_muted()),
-            ThreadOrigin::Remote => (theme::review_comment_bg(), theme::border()),
-        };
-        base.background(background).border_color(if flashing.get() {
-            theme::accent()
-        } else {
-            border
-        })
+            .border_radius(theme::RADIUS)
     });
 
     // The editor layer scrolls to inline cards before asking them to flash.
@@ -2407,15 +2433,17 @@ fn open_inline_card(
     thread: CommentThread,
 ) -> impl IntoView {
     let menu = thread_menu(state, &thread, theme::THREAD_MENU, || {}).into_any();
+    let local = thread.origin == ThreadOrigin::Local;
     let messages = messages_view(
         app,
         state,
         backend.clone(),
         thread.id.clone(),
         ThreadFace::Inline,
-    );
+    )
+    .style(move |s| s.apply_if(local, |s| s.background(theme::canvas())));
     Stack::vertical((
-        inline_header(app, state, &thread, menu).style(|s| s.flex_shrink(0.0_f32)),
+        inline_header(app, state, backend.clone(), &thread, menu).style(|s| s.flex_shrink(0.0_f32)),
         notices(app, state, backend.clone(), &thread, ThreadFace::Inline)
             .style(|s| s.flex_shrink(0.0_f32)),
         messages,
@@ -2443,51 +2471,56 @@ fn open_inline_card(
 fn inline_header(
     app: AppState,
     state: ReviewState,
+    backend: Rc<Backend>,
     thread: &CommentThread,
     menu: floem::AnyView,
 ) -> impl IntoView {
+    let origin = thread.origin;
+    let anchored = !thread.outdated;
     let card_id = CardId::Thread(thread.id.clone());
     let toggle_id = card_id.clone();
     let header_id = card_id.clone();
     Stack::horizontal((
         chevron(state, card_id, true),
-        lines_heading(app, state, thread),
+        lines_heading_with_jump(app, state, thread, None, Some(Memo::new(move |_| anchored))),
         test_code_pill(state, thread.id.clone()),
         outdated_pill(thread.outdated),
         local_chip(!thread.is_github_bound()),
         crate::review::run_view::running_mark(state, thread.id.clone()),
-        Empty::new().style(|s| s.flex_grow(1.0_f32)),
-        resolved_toggle(
-            state,
-            thread.id.clone(),
-            || false,
-            ThreadFace::Inline,
-            move || state.toggle_card(&toggle_id),
-        ),
-        menu,
+        Stack::horizontal((
+            cards::header_review(app, state, backend, thread),
+            resolved_toggle(
+                state,
+                thread.id.clone(),
+                || false,
+                ThreadFace::Inline,
+                move || state.toggle_card(&toggle_id),
+            ),
+            menu,
+        ))
+        .style(cards::header_controls),
     ))
     .on_event_stop(el::Click, move |_, _| state.toggle_card(&header_id))
     .debug_name("thread-header")
-    .style(|s| {
-        clickable(s)
+    .style(move |s| {
+        open_header(clickable(s), origin, theme::RADIUS)
             .items_center()
             .width_full()
-            .height(theme::INLINE_THREAD_HEADER)
+            .min_height(theme::INLINE_THREAD_HEADER)
+            .flex_wrap(floem::style::FlexWrap::Wrap)
+            .padding_vert(3.0)
             .padding_horiz(theme::COLLAPSED_CARD_PADDING)
-            .border_bottom(1.0)
-            .border_color(theme::border())
     })
 }
 
-/// What a thread in the code is on, as Files changed words it: "Comment
-/// on line R12", or on lines R10 to R12, L for the base's side. A thread
-/// of the reader's own is a question, and a finding's a finding.
+/// What a folded thread is on. Keep its location visible even when
+/// folding the thread also removes the code snippet above it.
 pub(crate) fn lines_heading(
     app: AppState,
     state: ReviewState,
     thread: &CommentThread,
 ) -> floem::AnyView {
-    lines_heading_with_jump(app, state, thread, None)
+    lines_heading_with_jump(app, state, thread, None, None)
 }
 
 /// Like [`lines_heading`], optionally making the line numbers a clickable
@@ -2498,6 +2531,7 @@ pub(crate) fn lines_heading_with_jump(
     state: ReviewState,
     thread: &CommentThread,
     jump: Option<Rc<dyn Fn()>>,
+    beside_line: Option<Memo<bool>>,
 ) -> floem::AnyView {
     let Some(anchor) = thread.anchor.clone() else {
         return Empty::new().into_any();
@@ -2509,16 +2543,10 @@ pub(crate) fn lines_heading_with_jump(
     let id = thread.id.clone();
     let github = thread.is_github_bound();
     let range = anchor.start_line != anchor.line;
-    let words = move || {
-        let noun = if github {
-            "Comment"
-        } else if cards::finding_of(app, state, &id).is_some() {
-            "Finding"
-        } else {
-            "Question"
-        };
-        format!("{noun} on {}", if range { "lines" } else { "line" })
-    };
+    // A range and a line hidden by folding still need their location.
+    let compact = !github && !range;
+    let is_report = cards::has_review_byline(thread) && beside_line.is_some();
+    let severity = Memo::new(move |_| cards::finding_of(app, state, &id).map(|f| f.severity));
     let muted = |s: floem::style::Style| {
         s.font_size(theme::TEXT_META)
             .color(theme::fg_muted())
@@ -2530,14 +2558,13 @@ pub(crate) fn lines_heading_with_jump(
         let base = s
             .font_size(theme::TEXT_META)
             .font_weight(theme::weight_strong())
-            .color(theme::fg())
             .selectable(false)
             .margin_left(4.0)
             .flex_shrink(0.0_f32);
         if clickable_lines {
-            clickable(base).hover(|s| s.color(theme::github()))
+            crate::ui::widgets::underlined_link(base).color(theme::review_accent())
         } else {
-            base
+            base.color(theme::fg())
         }
     };
     let first = format!("{side}{}", anchor.start_line);
@@ -2563,26 +2590,67 @@ pub(crate) fn lines_heading_with_jump(
             .into_any(),
         None => numbers.into_any(),
     };
-    Stack::horizontal((Label::derived(words).style(muted), numbers))
+    let kind = dyn_container(
+        move || severity.get(),
+        move |severity| {
+            if let Some(level) = severity.filter(|_| is_report) {
+                return cards::finding_severity(level).into_any();
+            }
+            let word = if github {
+                "Comment"
+            } else if severity.is_some() {
+                "Finding"
+            } else {
+                "Question"
+            };
+            Label::new(word)
+                .style(move |s| {
+                    muted(s)
+                        .font_weight(theme::weight_strong())
+                        .color(if github {
+                            theme::fg()
+                        } else {
+                            theme::private_fg()
+                        })
+                })
+                .into_any()
+        },
+    );
+    let numbers = Container::new(numbers).style(move |s| {
+        s.apply_if(
+            compact && beside_line.is_some_and(|shown| shown.get()),
+            |s| s.hide(),
+        )
+    });
+    let preposition = if compact {
+        Empty::new().into_any()
+    } else {
+        Label::new(if range { "on lines" } else { "on line" })
+            .style(move |s| muted(s).margin_left(4.0))
+            .into_any()
+    };
+    Stack::horizontal((kind, preposition, numbers))
         .debug_name("lines-heading")
         .style(|s| s.items_center().margin_left(6.0).min_width(0.0))
         .into_any()
 }
 
-/// The mark that says a thread is Perch's and not GitHub's, where
-/// `shown`.
+fn private_badge(text: impl Fn() -> String + 'static) -> Container {
+    badge(
+        text,
+        theme::private_fg,
+        theme::private_bg,
+        Some(theme::private_border),
+    )
+}
+
+/// Mark a private thread when the surrounding file doesn't already say so.
 pub(crate) fn local_chip(shown: bool) -> floem::AnyView {
     if !shown {
         return Empty::new().into_any();
     }
     cards::tip(
-        badge(
-            || "Perch only".to_string(),
-            theme::fg_muted,
-            theme::canvas,
-            None,
-        )
-        .style(|s| s.margin_left(8.0)),
+        private_badge(|| "Perch only".to_string()).style(|s| s.margin_left(8.0)),
         "This thread is on this machine and has not been posted.".to_string(),
     )
     .into_any()
@@ -2642,7 +2710,7 @@ pub(crate) fn resolved_toggle_when(
                         "Hide resolved".to_string()
                     }
                 })
-                .style(move |s| s.font_size(size).color(theme::fg()).selectable(false)),
+                .style(move |s| s.font_size(size).color(theme::fg_muted()).selectable(false)),
             ))
             .on_event_stop(el::Click, move |_, _| toggle())
             .debug_name("resolved-toggle")
@@ -2714,8 +2782,7 @@ fn collapsed_row(app: AppState, state: ReviewState, thread: CommentThread) -> im
         .unwrap_or_default();
     let card_id = CardId::Thread(thread.id.clone());
     let open_id = card_id.clone();
-    // A thread on GitHub that holds the reader's asks says how many, in
-    // Perch's grey, so folding it does not hide that they are there.
+    // Keep the private count visible even with the thread folded.
     let private = if thread.has_github_message() {
         thread.messages.iter().filter(|m| m.is_private()).count()
     } else {
@@ -2727,15 +2794,10 @@ fn collapsed_row(app: AppState, state: ReviewState, thread: CommentThread) -> im
     let trailing = Stack::horizontal((
         match private {
             0 => Empty::new().into_any(),
-            n => badge(
-                move || format!("{n} Perch only"),
-                theme::fg_muted,
-                theme::perch_bg,
-                None,
-            )
-            .debug_name("perch-only-count")
-            .style(|s| s.margin_left(theme::COLLAPSED_CARD_PILL_GAP))
-            .into_any(),
+            n => private_badge(move || format!("{n} Perch only"))
+                .debug_name("perch-only-count")
+                .style(|s| s.margin_left(theme::COLLAPSED_CARD_PILL_GAP))
+                .into_any(),
         },
         crate::review::run_view::running_mark(state, thread.id.clone()),
         thread_menu(state, &thread, theme::COLLAPSED_CARD_MENU, move || {
@@ -2907,7 +2969,7 @@ fn viewer_login(app: AppState) -> Option<String> {
         .filter(|l| !l.is_empty())
 }
 
-/// An agent's mark in place of a face: its provider's mark on a grey disc,
+/// An agent's mark in place of a face: its provider's mark on a tinted disc,
 /// or the generic agent sparkles when the provider has none.
 pub(crate) fn agent_avatar(backend: Option<perch_agent::Backend>, size: f64) -> impl IntoView {
     let logo_backend = backend.filter(|backend| icons::has_agent_logo(*backend));
@@ -2916,7 +2978,7 @@ pub(crate) fn agent_avatar(backend: Option<perch_agent::Backend>, size: f64) -> 
         None => "agent-logo:generic".to_string(),
     };
     Container::new(
-        crate::ui::widgets::agent_avatar_glyph(logo_backend, theme::fg_muted)
+        crate::ui::widgets::agent_avatar_glyph(logo_backend, theme::review_accent)
             .debug_name(mark_name)
             .style(move |s| s.size(size * 0.6, size * 0.6)),
     )
@@ -2924,7 +2986,7 @@ pub(crate) fn agent_avatar(backend: Option<perch_agent::Backend>, size: f64) -> 
     .style(move |s| {
         s.size(size, size)
             .border_radius(size / 2.0)
-            .background(theme::badge_bg())
+            .background(theme::activity_bg())
             .items_center()
             .justify_center()
             .flex_shrink(0.0_f32)
@@ -3335,9 +3397,8 @@ pub fn messages_view(
                     .into_any(),
                     None => Empty::new().into_any(),
                 },
-                // A message only Perch has, in a thread on GitHub, is on
-                // a grey band from one side of the box to the other, so
-                // what a colleague can see is the white.
+                // The private band runs from one side of a shared thread
+                // to the other, across both the avatar and the message.
                 (Some(thread), None) => Container::new(message_view(
                     app,
                     state,
@@ -3354,12 +3415,11 @@ pub fn messages_view(
                 })
                 .style(move |s| {
                     s.width_full()
-                        .padding_horiz(face.inset())
-                        .apply_if(lane != Lane::Flush, |s| s.background(theme::perch_bg()))
-                        // Each row paints its own grey, and two meeting
+                        .apply_if(lane != Lane::Flush, |s| s.background(theme::private_bg()))
+                        // Each row paints its own tint, and two meeting
                         // on a fractional y leave a hairline of their
                         // blended edges. One under another reaches a
-                        // pixel up over the first, which its grey covers.
+                        // pixel up over the first to cover that seam.
                         .apply_if(lane == Lane::PrivateContinue, |s| {
                             s.margin_top(-1.0).padding_top(1.0)
                         })
@@ -3370,7 +3430,11 @@ pub fn messages_view(
         },
     )
     .debug_name("thread-messages")
-    .style(|s| s.flex_col().width_full());
+    .style(move |s| {
+        s.flex_col()
+            .width_full()
+            .apply_if(face == ThreadFace::Card, |s| s.background(theme::canvas()))
+    });
     if face == ThreadFace::Card {
         let stack_id = stack.id();
         Effect::new(move |first: Option<()>| {
@@ -3411,6 +3475,9 @@ pub(crate) fn notices(
     thread: &CommentThread,
     face: ThreadFace,
 ) -> impl IntoView {
+    if cards::has_review_byline(thread) {
+        return delete_confirmation(state, backend, thread, face).into_any();
+    }
     let inset = face.inset();
     let finding_id = thread.id.clone();
     let finding = Memo::new(move |_| cards::finding_of(app, state, &finding_id).is_some());
@@ -3428,6 +3495,7 @@ pub(crate) fn notices(
         delete_confirmation(state, backend, thread, face),
     ))
     .style(|s| s.flex_col().width_full())
+    .into_any()
 }
 
 /// The foot of a thread: the Follow up box, or the composer when one is
@@ -3526,14 +3594,12 @@ pub fn follow_up(
         ))
         .debug_name("reply-bar")
         .style(move |s| {
-            // On the box's own colour, as its header is: a grey strip
-            // would read as Perch's on a GitHub thread.
             s.items_center()
                 .width_full()
                 .padding_vert(theme::THREAD_CONTROL_SPACE)
                 .padding_horiz(theme::THREAD_INSET)
                 .border_top(1.0)
-                .border_color(theme::border_muted())
+                .border_color(theme::border())
                 .apply_if(empty.get(), |s| s.hide())
         })
         .into_any(),
@@ -3729,7 +3795,7 @@ const COMMENT_BODY_GAP: f64 = 6.0;
 /// avatar, with a line down the avatars from each message to the next.
 /// The first is laid out as the rest are, in the code too: set flush, as
 /// Files changed sets the comment a thread opens with, it sat apart from
-/// the replies and from a grey band under it.
+/// the replies and from a private band under it.
 pub(crate) fn comment_frame(
     face: ThreadFace,
     place: Place,
@@ -3765,8 +3831,15 @@ pub(crate) fn comment_frame(
             .padding_top(top)
             .padding_bottom(space)
     });
+    // Inset each comment independently so an answer can paint all the way
+    // to the edges even while it shares a row with the question.
     Stack::horizontal((rail, content))
-        .style(|s| s.width_full().gap(theme::THREAD_AVATAR_GAP))
+        .debug_name("comment-frame")
+        .style(move |s| {
+            s.width_full()
+                .padding_horiz(face.inset())
+                .gap(theme::THREAD_AVATAR_GAP)
+        })
         .into_any()
 }
 
@@ -3775,8 +3848,67 @@ pub(crate) fn comment_frame(
 fn connector(shown: bool) -> impl IntoView {
     Empty::new().style(move |s| {
         s.width(theme::THREAD_CONNECTOR)
-            .apply_if(shown, |s| s.background(theme::border_muted()))
+            .apply_if(shown, |s| s.background(theme::border()))
     })
+}
+
+/// The status shares the byline with the model. Measure the byline
+/// itself so the controls also adapt to a narrow split in Code.
+fn run_byline(
+    app: AppState,
+    backend: Rc<Backend>,
+    name: floem::AnyView,
+    after: Vec<floem::AnyView>,
+    actions: floem::AnyView,
+    active: Option<(RunLayout, LiveRun)>,
+) -> floem::AnyView {
+    let Some((layout, live)) = active else {
+        return byline_row(name, after, actions);
+    };
+    let status = run_header(app, backend, live, layout);
+    let name = name.style(|s| s.min_width(0.0).text_ellipsis().flex_shrink(1.0_f32));
+    let identity = Stack::horizontal_from_iter(std::iter::once(name).chain(after)).style(|s| {
+        s.items_center()
+            .min_width(0.0)
+            .max_width_full()
+            .min_height(BYLINE_ROW)
+            .flex_grow(1.0_f32)
+    });
+    let trailing = Stack::horizontal((status, actions)).style(move |s| {
+        s.items_center()
+            .min_width(0.0)
+            .max_width_pct(if layout.compact() { 100.0 } else { 58.0 })
+            .flex_shrink(0.0_f32)
+    });
+    // In a narrow split the private badge and the permissions picker
+    // can take up most of the line. Keep the controls together below it.
+    let row = Stack::horizontal((identity, trailing))
+        .debug_name("comment-byline")
+        .style(move |s| {
+            s.items_center()
+                .width_full()
+                .min_width(0.0)
+                .row_col_gap(4.0, 2.0)
+                .apply_if(layout.compact(), |s| {
+                    s.flex_wrap(floem::style::FlexWrap::Wrap)
+                })
+        });
+    measure_byline(row, layout.width)
+}
+
+/// Use the space beside the avatar, which can be much narrower than the
+/// window when reading a split diff.
+pub(super) fn measure_byline(row: Stack, width: RwSignal<f64>) -> floem::AnyView {
+    row.on_event_cont(
+        floem::context::LayoutChanged::listener(),
+        move |_, change: &floem::context::LayoutChanged| {
+            let new_width = change.new_box.width();
+            if width.get_untracked() != new_width {
+                width.set(new_width);
+            }
+        },
+    )
+    .into_any()
 }
 
 /// A comment's byline: the `name`, then what comes `after` it, when it
@@ -3820,15 +3952,23 @@ fn when_label(
     at: jiff::Timestamp,
     face: ThreadFace,
     name: &'static str,
+    width: Option<RwSignal<f64>>,
 ) -> impl IntoView {
     // `now` ticks forward on refresh; a memo only tells the label when the
     // words change.
-    let ago = Memo::new(move |_| crate::timefmt::relative(at, app.now.get()));
+    let ago = Memo::new(move |_| {
+        let now = app.now.get();
+        if width.is_some_and(|w| w.get() < 480.0) {
+            crate::timefmt::short(at, now)
+        } else {
+            crate::timefmt::relative(at, now)
+        }
+    });
     Label::derived(move || ago.get())
         .debug_name(name)
         .style(move |s| {
             let size = match face {
-                ThreadFace::Card => theme::TEXT_BODY,
+                ThreadFace::Card => theme::TEXT_META,
                 ThreadFace::Inline => theme::TEXT_BADGE,
             };
             s.font_size(size)
@@ -3896,7 +4036,9 @@ fn author_label(state: ReviewState, login: impl Fn() -> Option<String> + 'static
 /// thread where they can see the rest.
 pub(crate) fn perch_only_label() -> impl IntoView {
     cards::tip(
-        byline_label("Perch only", "perch-only"),
+        private_badge(|| "Perch only".to_string())
+            .debug_name("perch-only")
+            .style(|s| s.margin_left(6.0)),
         "Only you can see this in Perch.".to_string(),
     )
 }
@@ -3962,6 +4104,14 @@ fn local_message_view(
         .is_some_and(|r| r.status == RunStatus::Completed);
     let settled = is_agent && !body.trim().is_empty() && (finished || message.run.is_none());
     let text = message_body(state, &thread, &message, None);
+    let agent_run = message
+        .run
+        .as_deref()
+        .filter(|_| is_agent)
+        .map(|run| live_run(state, run.clone()));
+    let layout = agent_run
+        .as_ref()
+        .and_then(|r| r.with_untracked(|run| run.status.is_active().then(RunLayout::new)));
     let actions = if settled {
         // Only what a reviewer said is the reader's to edit; an answer
         // stays as its run left it.
@@ -3976,15 +4126,15 @@ fn local_message_view(
             hovered,
         )
     } else {
-        match message.run.as_deref().filter(|_| is_agent) {
+        match &agent_run {
             Some(run) => unsettled_actions(state, run.clone(), body.clone(), hovered),
             None => Empty::new().into_any(),
         }
     };
     // A run on the reader's question is the answer on its way: it takes a
     // comment of its own under the question, as the answer will.
-    let (content, pending) = match message.run.as_deref() {
-        Some(run) if is_agent && finished => (
+    let (content, pending) = match (message.run.as_deref(), &agent_run) {
+        (Some(run), Some(_)) if finished => (
             Stack::vertical((
                 crate::review::run_view::run_fold(state, run, steps_without_answer(run, &body)),
                 text,
@@ -3994,22 +4144,25 @@ fn local_message_view(
             .into_any(),
             None,
         ),
-        Some(run) if is_agent => (
-            Stack::vertical((text, run_block(app, state, backend.clone(), run.clone())))
-                .style(|s| s.flex_col().width_full().gap(8.0))
-                .into_any(),
-            None,
-        ),
-        Some(run) => (text, Some(run.clone())),
-        None => (text, None),
+        (Some(run), Some(live)) => {
+            let block = run_block(state, backend.clone(), run, live.clone(), layout);
+            let content = if body.trim().is_empty() {
+                block.into_any()
+            } else {
+                Stack::vertical((text, block))
+                    .style(|s| s.flex_col().width_full().gap(8.0))
+                    .into_any()
+            };
+            (content, None)
+        }
+        (pending, _) => (text, pending.cloned()),
     };
     let author = message.author.clone();
-    // The run that wrote an agent's message, as it goes.
-    let agent_run = match (&author, &message.run) {
-        (Author::Agent { .. }, Some(run)) => Some(live_run(state, (**run).clone())),
-        _ => None,
-    };
-    let mut after = vec![when_label(app, message.created_at, face, "comment-when").into_any()];
+    let review_width =
+        (place.first && cards::has_review_byline(&thread)).then(|| RwSignal::new(0.0));
+    let width = review_width.or(layout.map(|l| l.width));
+    let mut after =
+        vec![when_label(app, message.created_at, face, "comment-when", width).into_any()];
     if private {
         after.push(perch_only_label().into_any());
     }
@@ -4021,9 +4174,10 @@ fn local_message_view(
             Some(run) => run.with(run_model_name),
             None => author_name(app, &author, None),
         },
-        move |s| name_style(s, face),
+        move |s| name_style(s, face).apply_if(is_agent, |s| s.color(theme::review_accent())),
     )
     .into_any();
+    let active = layout.zip(agent_run.clone());
     let (avatar, name) = match agent_run {
         Some(run) => (
             with_agent_card(avatar, run.clone()).into_any(),
@@ -4031,10 +4185,15 @@ fn local_message_view(
         ),
         None => (avatar, name),
     };
-    let byline = byline_row(name, after, actions);
+    let byline = if let Some(width) = review_width {
+        cards::review_byline(app, state, &thread, name, after, actions, width)
+    } else {
+        run_byline(app, backend.clone(), name, after, actions, active)
+    };
     let Some(run) = pending else {
-        return cards::track_hover(comment_frame(face, place, avatar, byline, content), hovered)
-            .into_any();
+        let frame = comment_frame(face, place, avatar, byline, content)
+            .style(move |s| s.apply_if(is_agent, |s| s.background(theme::agent_comment_bg())));
+        return cards::track_hover(frame, hovered).into_any();
     };
     let question = Place {
         first: place.first,
@@ -4067,28 +4226,36 @@ fn pending_answer_view(
     let at = run.started_at.unwrap_or(run.queued_at);
     // The model the CLI reports can land after the run starts.
     let live = live_run(state, run.clone());
+    let layout = run.status.is_active().then(RunLayout::new);
     let model_live = live.clone();
     let model = move || model_live.with(run_model_name);
-    let mut after = vec![when_label(app, at, face, "comment-when").into_any()];
+    let mut after =
+        vec![when_label(app, at, face, "comment-when", layout.map(|l| l.width)).into_any()];
     if private {
         after.push(perch_only_label().into_any());
     }
-    let byline = byline_row(
+    let byline = run_byline(
+        app,
+        backend.clone(),
         with_agent_card(
-            name_label(model, move |s| name_style(s, face)),
+            name_label(model, move |s| {
+                name_style(s, face).color(theme::review_accent())
+            }),
             live.clone(),
         )
         .into_any(),
         after,
-        unsettled_actions(state, run.clone(), Arc::from(""), hovered),
+        unsettled_actions(state, live.clone(), Arc::from(""), hovered),
+        layout.map(|layout| (layout, live.clone())),
     );
     let frame = comment_frame(
         face,
         place,
-        with_agent_card(agent_avatar(run_backend(&run), face.avatar()), live).into_any(),
+        with_agent_card(agent_avatar(run_backend(&run), face.avatar()), live.clone()).into_any(),
         byline,
-        run_block(app, state, backend, run).into_any(),
-    );
+        run_block(state, backend, &run, live, layout).into_any(),
+    )
+    .style(|s| s.background(theme::agent_comment_bg()));
     cards::track_hover(frame, hovered).into_any()
 }
 
@@ -4098,11 +4265,10 @@ fn pending_answer_view(
 /// text where it has any; the run's words otherwise.
 fn unsettled_actions(
     state: ReviewState,
-    run: RunRecord,
+    live: LiveRun,
     body: Arc<str>,
     hovered: RwSignal<bool>,
 ) -> floem::AnyView {
-    let live = live_run(state, run);
     let said = Memo::new(move |_| {
         if !body.trim().is_empty() {
             return Some(body.to_string());
@@ -4363,7 +4529,7 @@ fn github_message_view(
             move |s| name_style(s, face),
         ),
         vec![
-            when_label(app, message.created_at, face, "comment-when").into_any(),
+            when_label(app, message.created_at, face, "comment-when", None).into_any(),
             author_label(state, move || Some(author.clone())).into_any(),
             after_review_label(state, message.created_at).into_any(),
         ],
@@ -4492,7 +4658,7 @@ fn posted_message_view(
             move |s| name_style(s, face),
         ),
         vec![
-            when_label(app, message.created_at, face, "posted-when").into_any(),
+            when_label(app, message.created_at, face, "posted-when", None).into_any(),
             author_label(state, move || viewer_login(app)).into_any(),
             after_review_label(state, message.created_at).into_any(),
         ],
@@ -4581,25 +4747,17 @@ pub fn draft_pill() -> impl IntoView {
     )
 }
 
-/// A run under the question while it works, or when it stopped or
-/// failed. While it goes: the line saying what it is doing, with Stop,
-/// then its words and calls as they come. Once it is over: the fold, and
-/// the error with Retry. Either way what it asks the reader, the words of
-/// a run from before notes, and what a Work run changed.
-pub fn run_block(
-    app: AppState,
+/// The content below the byline. Only the steps fold while a run is
+/// active. An approval or a retry must always remain reachable.
+fn run_block(
     state: ReviewState,
     backend: Rc<Backend>,
-    run: RunRecord,
+    run: &RunRecord,
+    live: LiveRun,
+    layout: Option<RunLayout>,
 ) -> impl IntoView {
-    use crate::review::run_view::{run_fold, run_header, timeline};
+    use crate::review::run_view::{run_fold, timeline};
 
-    // Its steps and words as they arrive, read from the thread list: the
-    // row holding the block is kept through the run, and a step's result
-    // comes after the step, with nothing else to build the block again.
-    let live = live_run(state, run.clone());
-    let active_live = live.clone();
-    let active = Memo::new(move |_| active_live.with(|run| run.status.is_active()));
     // A run from before notes has only the text.
     let partial_live = live.clone();
     let partial = Memo::new(move |_| {
@@ -4621,32 +4779,22 @@ pub fn run_block(
         },
     )
     .style(|s| s.width_full());
-    let changes = work_changes(state, backend.clone(), &run);
+    let changes = work_changes(state, backend.clone(), run);
     let asks = approval_cards(state, backend.clone(), run.id.clone());
-    let body = dyn_container(
-        move || active.get(),
-        move |active| {
-            if active {
-                let steps_live = live.clone();
-                let steps = Memo::new(move |_| steps_live.with(|run| run.steps.clone()));
-                Stack::vertical((
-                    run_header(app, backend.clone(), live.clone()),
-                    timeline(state, move || steps.get(), || true),
-                ))
-                .style(|s| s.flex_col().width_full().gap(4.0))
-                .into_any()
-            } else {
-                let run = live.get_untracked();
-                Stack::vertical((
-                    run_fold(state, &run, run.steps.clone()),
-                    run_footer(backend.clone(), &run),
-                ))
-                .style(|s| s.flex_col().width_full().gap(6.0))
-                .into_any()
-            }
-        },
-    )
-    .style(|s| s.width_full());
+    // Message rows are keyed by run status, but persist across step events.
+    let body = if let Some(layout) = layout {
+        let steps = Memo::new(move |_| live.with(|run| run.steps.clone()));
+        timeline(state, move || steps.get(), || true)
+            .style(move |s| s.apply_if(!layout.expanded.get(), |s| s.hide()))
+            .into_any()
+    } else {
+        Stack::vertical((
+            run_fold(state, run, run.steps.clone()),
+            run_footer(backend, run),
+        ))
+        .style(|s| s.flex_col().width_full().gap(6.0))
+        .into_any()
+    };
     // No gap: each part below the body sets itself off while it shows,
     // since taffy gaps an empty child too.
     Stack::vertical((body, asks, response, changes))
@@ -4674,13 +4822,6 @@ impl LiveRun {
         match self {
             Self::Fixed(run) => f(run),
             Self::Streaming(memo) => memo.with_untracked(|r| f(r)),
-        }
-    }
-
-    pub(crate) fn get_untracked(&self) -> Arc<RunRecord> {
-        match self {
-            Self::Fixed(run) => run.clone(),
-            Self::Streaming(memo) => memo.get_untracked(),
         }
     }
 }
@@ -5022,7 +5163,7 @@ fn run_footer(backend: Rc<Backend>, run: &RunRecord) -> floem::AnyView {
             Label::derived(move || footer.clone())
                 .style(|s| {
                     s.font_size(theme::TEXT_SECTION)
-                        .color(theme::fg_subtle())
+                        .color(theme::activity_muted())
                         .selectable(false)
                 })
                 .into_any()
@@ -5033,7 +5174,7 @@ fn run_footer(backend: Rc<Backend>, run: &RunRecord) -> floem::AnyView {
             Stack::horizontal((
                 Label::derived(move || error.clone()).style(|s| {
                     s.font_size(theme::TEXT_BADGE)
-                        .color(theme::closed())
+                        .color(theme::review_error())
                         .text_wrap()
                         .min_width(0.0)
                         .flex_grow(1.0_f32)
@@ -5185,7 +5326,7 @@ pub fn reply_line(
                 ThreadFace::Inline => (theme::THREAD_CONTROL - 4.0, theme::TEXT_META),
             };
             s.font_size(size)
-                .color(theme::fg_subtle())
+                .color(theme::fg_muted())
                 .width_full()
                 .height(height)
                 .padding_horiz(12.0)
@@ -5345,7 +5486,13 @@ mod tests {
         };
         let (backend, mut commands) = Backend::recording();
         let root = TestRoot::new();
-        let view = run_block(AppState::new(), state, Rc::new(backend), run);
+        let view = run_block(
+            state,
+            Rc::new(backend),
+            &run,
+            live_run(state, run.clone()),
+            Some(RunLayout::new()),
+        );
         let mut harness = HeadlessHarness::new_with_size(root, view, 700.0, 400.0);
         harness.rebuild();
         harness.paint();
@@ -5494,7 +5641,13 @@ mod tests {
         thread.messages[1].run = Some(Box::new(run.clone()));
         state.comment_threads.set(Arc::new(vec![thread]));
         let (backend, mut commands) = Backend::recording();
-        let view = run_block(app, state, Rc::new(backend), run);
+        let view = messages_view(
+            app,
+            state,
+            Rc::new(backend),
+            "gh-31".into(),
+            ThreadFace::Card,
+        );
         let mut harness = HeadlessHarness::new_with_size(root, view, 700.0, 400.0);
         let draw = |h: &mut HeadlessHarness| {
             h.rebuild();
@@ -5890,6 +6043,18 @@ mod tests {
         found
     }
 
+    fn comments_with_agent_background(harness: &HeadlessHarness) -> Vec<bool> {
+        find_all(harness.root_id(), "comment-frame")
+            .into_iter()
+            .map(|frame| {
+                harness
+                    .get_computed_style(frame)
+                    .get(floem::style::Background)
+                    == Some(theme::agent_comment_bg().into())
+            })
+            .collect()
+    }
+
     /// One of GitHub's threads with a comment by rohan and, after it, the
     /// reader's question and the agent's answer, which are Perch's alone.
     fn github_thread_with_private_messages() -> CommentThread {
@@ -6197,12 +6362,15 @@ mod tests {
             backend: "claude-code".into(),
             requested_model: "opus".into(),
             requested_effort: "high".into(),
+            steps: (0..6)
+                .map(|i| step(&format!("Read file{i}.rs"), true))
+                .collect(),
             mode: perch_core::RunMode::Work,
             approvals: Some(perch_core::Approvals::Auto),
             ..RunRecord::default()
         }));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
-        let (backend, _commands) = crate::backend::Backend::recording();
+        let (backend, mut commands) = crate::backend::Backend::recording();
         let view = messages_view(
             app,
             state,
@@ -6229,6 +6397,36 @@ mod tests {
             find_all(harness.root_id(), "comment-rail").len(),
             3,
             "rohan, the reader and the agent"
+        );
+        assert_eq!(
+            comments_with_agent_background(&harness),
+            [false, false, true],
+            "only the pending answer gets the agent background"
+        );
+
+        let rect = |h: &HeadlessHarness, text: &str| {
+            find(h.root_id(), text).unwrap().get_visual_rect_no_clip()
+        };
+        let model = rect(&harness, "Label: \"Claude Opus\"");
+        let activity = rect(&harness, "run-toggle");
+        let stop = rect(&harness, "run-stop");
+        assert!(model.x1 <= activity.x0 && activity.x1 <= stop.x0);
+        assert!((model.center().y - activity.center().y).abs() < 2.0);
+        assert!((model.center().y - stop.center().y).abs() < 2.0);
+        assert!(!shown(&harness, "file0.rs"));
+        click(&mut harness, "run-fold");
+        assert!(shown(&harness, "file0.rs"));
+        click(&mut harness, "run-fold");
+        assert!(!shown(&harness, "file0.rs"));
+        click(&mut harness, "run-toggle");
+        assert!(!shown(&harness, "run-timeline"));
+        assert!(shown(&harness, "run-access") && shown(&harness, "run-stop"));
+        click(&mut harness, "run-toggle");
+        assert!(shown(&harness, "run-timeline"));
+        assert!(commands.try_recv().is_err());
+        click(&mut harness, "run-stop");
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::CancelRun { run_id }) if run_id == "run-1")
         );
 
         state.comment_threads.update(|threads| {
@@ -8974,6 +9172,89 @@ mod tests {
         assert!(!state.github_offered_on(&lines), "but no draft");
     }
 
+    fn record_finding(app: AppState) {
+        let at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
+        app.update_review_finding(
+            "item-1".into(),
+            crate::review::model::ReviewFindingSummary {
+                finding: perch_core::Finding {
+                    id: "f-1".into(),
+                    item_id: "item-1".into(),
+                    stable_key: "lock".into(),
+                    thread_id: "finding-1".into(),
+                    created_group_id: None,
+                    disposition: perch_core::FindingDisposition::Open,
+                    verification: perch_core::FindingVerification::Unverified,
+                    dismissal_reason: None,
+                    possible_duplicate_of: None,
+                    duplicate_of: None,
+                    primary_observation_id: None,
+                    last_verified_snapshot_id: None,
+                    last_verified_head_sha: None,
+                    last_checked_snapshot_id: None,
+                    last_checked_head_sha: None,
+                    created_at: at,
+                    updated_at: at,
+                },
+                severity: perch_core::FindingSeverity::High,
+                attributions: vec![("claude-code".into(), "sonnet".into(), "xhigh".into())],
+                seen_in_reviews: Vec::new(),
+                backend: None,
+                model: None,
+                original_review_number: Some(2),
+                title: "The lock is held across an await.".into(),
+                other_reviews: Vec::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn the_finding_header_shares_one_row_and_effort_follows_the_author() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_pull_request();
+        let mut thread = finding_thread("Check the lock.");
+        thread.anchor.as_mut().unwrap().start_line = 9;
+        state.comment_threads.set(Arc::new(vec![thread.clone()]));
+        let (backend, mut commands) = Backend::recording();
+        let view = open_inline_card(app, state, Rc::new(backend), thread);
+        let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
+        harness.rebuild();
+        harness.paint();
+        assert!(shown(&harness, "Question"));
+        assert!(!shown(&harness, "R9"));
+
+        record_finding(app);
+        harness.rebuild();
+        harness.paint();
+        assert!(!shown(&harness, "Question") && !shown(&harness, "finding-band"));
+        assert!(shown(&harness, "XHigh") && shown(&harness, "Not yet checked"));
+        let rect = |h: &HeadlessHarness, name: &str| {
+            find(h.root_id(), name).unwrap().get_visual_rect_no_clip()
+        };
+        let severity = rect(&harness, "finding-severity");
+        let review = rect(&harness, "Review #2");
+        let dismiss = rect(&harness, "finding-action");
+        assert!(severity.x1 < review.x0 && review.x1 < dismiss.x0);
+        assert!((severity.center().y - dismiss.center().y).abs() < 2.0);
+        let author = rect(&harness, "Claude Sonnet");
+        let effort = rect(&harness, "finding-effort");
+        assert!(author.x1 <= effort.x0 && (author.center().y - effort.center().y).abs() < 2.0);
+        assert!(effort.y0 > severity.y1);
+        harness.set_size(342.0, 400.0);
+        harness.rebuild();
+        harness.paint();
+        for name in ["finding-action", "finding-effort", "finding-status"] {
+            let r = rect(&harness, name);
+            assert!(r.x1 <= 342.5 && r.width() > 0.0, "{name} at {r:?}");
+        }
+        click(&mut harness, "finding-action");
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::DismissReviewFinding { finding_id, .. }) if finding_id == "f-1")
+        );
+        assert!(!state.is_collapsed(&CardId::Thread("finding-1".into())));
+    }
+
     /// A finding's thread as the reviewer leaves it: Perch's own, on the
     /// lines the finding is about, with the finding's text as an agent's
     /// message that no run produced.
@@ -9252,13 +9533,17 @@ mod tests {
                 [false, true, true, false],
                 "{face:?}: the question and the answer"
             );
-            // And on a grey band from one side of the box to the other,
-            // so what a colleague can see is the white.
+            // The tint covers the entire width of each private row.
             let banded: Vec<bool> = rows
                 .iter()
                 .map(|r| r.debug_name().contains("private-band"))
                 .collect();
             assert_eq!(banded, [false, true, true, false], "{face:?}: banded");
+            assert_eq!(
+                comments_with_agent_background(&harness),
+                [false, false, true, false],
+                "{face:?}: only the agent's answer gets the agent background"
+            );
             let band = rows[1].get_visual_rect_no_clip();
             let messages = stack.get_visual_rect_no_clip();
             assert_eq!(
@@ -9315,7 +9600,7 @@ mod tests {
 
     /// In the code, as on Conversation, the reply bar is set off from the
     /// comments above it by a rule across the card and even room above and
-    /// below, whether the thread ends on a grey band or a white message.
+    /// below, whether the last message is private or shared.
     #[test]
     fn the_inline_reply_bar_is_set_off_by_a_top_rule() {
         for ends_private in [true, false] {
@@ -9905,39 +10190,7 @@ mod tests {
 
         // Once the thread is a finding's, the finding's controls say what
         // becomes of it.
-        let at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
-        app.update_review_finding(
-            "item-1".into(),
-            crate::review::model::ReviewFindingSummary {
-                finding: perch_core::Finding {
-                    id: "f-1".into(),
-                    item_id: "item-1".into(),
-                    stable_key: "lock".into(),
-                    thread_id: "finding-1".into(),
-                    created_group_id: None,
-                    disposition: perch_core::FindingDisposition::Open,
-                    verification: perch_core::FindingVerification::Unverified,
-                    dismissal_reason: None,
-                    possible_duplicate_of: None,
-                    duplicate_of: None,
-                    primary_observation_id: None,
-                    last_verified_snapshot_id: None,
-                    last_verified_head_sha: None,
-                    last_checked_snapshot_id: None,
-                    last_checked_head_sha: None,
-                    created_at: at,
-                    updated_at: at,
-                },
-                severity: perch_core::FindingSeverity::High,
-                attributions: Vec::new(),
-                seen_in_reviews: Vec::new(),
-                backend: None,
-                model: None,
-                original_review_number: None,
-                title: "The lock is held across an await.".into(),
-                other_reviews: Vec::new(),
-            },
-        );
+        record_finding(app);
         harness.rebuild();
         harness.paint();
         assert!(!shown(&harness, "thread-resolve"));

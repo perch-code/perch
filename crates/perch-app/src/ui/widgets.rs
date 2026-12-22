@@ -601,7 +601,11 @@ pub(crate) fn prose_editor(
 ) -> TextEditor {
     let editor = text_editor(text.into())
         .placeholder(placeholder)
-        .editor_style(|s| s.hide_gutter(true).selection_color(theme::selection_bg()));
+        .editor_style(|s| {
+            s.hide_gutter(true)
+                .placeholder_color(theme::fg_muted())
+                .selection_color(theme::selection_bg())
+        });
     let editor = match markdown {
         Some(id) => {
             let doc = editor.editor().doc();

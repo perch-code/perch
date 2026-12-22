@@ -43,7 +43,7 @@ palettes! {
     canvas:                0xffffff, 0x181818;    0xfffdf7, 0x24231f;      0xfafcfc, 0x1d252c;
     canvas_subtle:         0xf7f7f5, 0x1f1f1f;    0xf8f4ea, 0x2b2923;      0xf0f5f7, 0x222e37;
     canvas_hover:          0xeeeeeb, 0x282828;    0xeeeadf, 0x353228;      0xe5eef2, 0x293a47;
-    /// A local Perch thread, or a private comment inside a GitHub thread.
+    /// The surface behind Perch controls, including the foot of a local thread.
     perch_bg:              0xf4f4f2, 0x212121;    0xf6f1e2, 0x352f24;      0xecf2f4, 0x2b3943;
     /// An inline review thread on GitHub.
     review_comment_bg:     0xffffff, 0x181818;    0xfaf5e4, 0x302b22;      0xf8f4e9, 0x2c2e2b;
@@ -56,6 +56,28 @@ palettes! {
     accent_subtle:         0xe9e9e6, 0x2e2e2c;    0xdfebef, 0x344651;      0xdbe8ef, 0x314959;
     action_hover:          0x43433f, 0xf0f0ed;    0x345569, 0xd6e7ef;      0x274c62, 0xcfe7f5;
     badge_bg:              0xededea, 0x2e2e2c;    0xf1ebde, 0x3a352c;      0xe7eff3, 0x2b3d49;
+
+    // Conversation and inline review threads
+    /// The file around a group of threads and their code snippets.
+    file_group_bg:         0xf1f4f8, 0x20252c;    0xf3efe3, 0x302d25;      0xe7eff4, 0x25333e;
+    /// Private badges and questions within a shared thread.
+    private_bg:            0xe1f4f0, 0x173532;    0xe5f2e9, 0x203930;      0xdcf2ef, 0x183d3d;
+    private_border:        0x9dcec5, 0x37665f;    0xaacdbb, 0x456b59;      0x95c9c7, 0x366969;
+    private_fg:            0x09675f, 0x8fe2d2;    0x256750, 0xa3debd;      0x096366, 0x8bdedb;
+    /// The whole agent comment, including its avatar and byline.
+    agent_comment_bg:      0xe9f3ff, 0x1b2c40;    0xe9f2f7, 0x263644;      0xe1f0fc, 0x213a50;
+    /// The agent's avatar disc.
+    activity_bg:           0xdbeaff, 0x253e59;    0xd9e9f1, 0x304553;      0xd2e7fa, 0x2b4860;
+    /// Connectors, secondary text and commands in an agent's timeline.
+    activity_line:         0xb6cde3, 0x415d78;    0xbacfd2, 0x516976;      0xabc7dd, 0x466681;
+    activity_muted:        0x506984, 0xb0c4db;    0x536967, 0xbfcfc9;      0x446581, 0xb5d0e3;
+    activity_text:         0x334b64, 0xd5e2f0;    0x3b504f, 0xe1e5df;      0x2d5069, 0xd5e8f7;
+    /// Agent bylines, activity and links on the thread headings.
+    review_accent:         0x255e9f, 0x94c4ff;    0x35617b, 0xa5cee5;      0x265f88, 0x9ed4f6;
+
+    /// High severity, failed commands and line counts on the tinted surfaces.
+    review_error:          0xbc2935, 0xff8080;    0xb1362e, 0xff9783;      0xb42b39, 0xff9092;
+    activity_added:        0x196f3b, 0x6ed28a;    0x326b3e, 0x8ed19d;      0x156d48, 0x76d6a6;
 
     // Navigation
     nav_canvas:            0xffffff, 0x181818;    0xf4f0e4, 0x2b2822;      0xeaf1f5, 0x24333f;
@@ -103,5 +125,45 @@ pub fn colors(theme: Theme, appearance: Appearance) -> &'static Palette {
         (Theme::WarmLinen, Appearance::Dark) => &LINEN_DARK,
         (Theme::BlueMist, Appearance::Light) => &MIST_LIGHT,
         (Theme::BlueMist, Appearance::Dark) => &MIST_DARK,
+    }
+}
+
+#[test]
+fn review_text_contrasts_with_its_surfaces_in_every_palette() {
+    for theme in Theme::ALL {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let p = colors(theme, appearance);
+            for (ink, background) in [
+                (p.fg_muted, p.canvas),
+                (p.fg_muted, p.file_group_bg),
+                (p.fg_muted, p.perch_bg),
+                (p.fg_muted, p.private_bg),
+                (p.fg, p.agent_comment_bg),
+                (p.fg_muted, p.agent_comment_bg),
+                (p.activity_muted, p.agent_comment_bg),
+                (p.activity_text, p.agent_comment_bg),
+                (p.review_error, p.perch_bg),
+                (p.review_error, p.agent_comment_bg),
+                (p.activity_added, p.agent_comment_bg),
+                (p.private_fg, p.agent_comment_bg),
+                (p.fg_muted, p.activity_bg),
+                (p.private_fg, p.private_bg),
+                (p.private_fg, p.perch_bg),
+                (p.review_accent, p.canvas),
+                (p.review_accent, p.canvas_subtle),
+                (p.review_accent, p.perch_bg),
+                (p.review_accent, p.private_bg),
+                (p.review_accent, p.agent_comment_bg),
+                (p.review_accent, p.activity_bg),
+            ] {
+                let a = ink.discard_alpha().relative_luminance();
+                let b = background.discard_alpha().relative_luminance();
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(
+                    contrast >= 4.5,
+                    "{theme:?} {appearance:?} {ink:?} on {background:?} has {contrast:.2} contrast"
+                );
+            }
+        }
     }
 }

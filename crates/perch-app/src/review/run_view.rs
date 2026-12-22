@@ -1,10 +1,7 @@
-//! A run as a thread shows it. While it goes: a line saying what the
-//! agent is doing and for how long, with Stop at its end; the agent's
-//! words as prose, where it said them; and its tool calls between them as
-//! rows in an inset box, an icon for each kind of call and the file one
-//! names as a chip that opens it. The latest box shows only its last few
-//! rows, and one the agent has talked past folds to a count. Once the run
-//! is over, all of it folds to how long it worked and what it did.
+//! Live activity shares the agent's byline. Below it, a timeline keeps
+//! the agent's words and tool calls in order. The latest calls show a
+//! short tail, while earlier groups fold to a count. Once a run is over
+//! the whole timeline folds under a summary.
 //!
 //! A step is only a line of text, "Read src/x.rs", so its kind, its verb
 //! and what it names are read back from the words the agent crate wrote.
@@ -36,9 +33,9 @@ use crate::review::threads::{steps_summary, worked_for};
 use crate::review::timeline::count_of;
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::{clickable, icon_button, sidebar_glyph};
+use crate::ui::widgets::{clickable, sidebar_glyph};
 
-/// How many of the latest box's rows show while the run goes.
+/// How many of the latest calls to show while a run is active.
 const TAIL: usize = 4;
 
 // ---------------------------------------------------------------------
@@ -553,7 +550,7 @@ pub fn running_mark_any(state: ReviewState, thread_ids: Vec<String>) -> impl Int
                 return Empty::new().into_any();
             }
             cards::tip(
-                spinner(theme::fg_muted).style(|s| s.size(10.0, 10.0).margin_left(8.0)),
+                spinner(theme::running).style(|s| s.size(10.0, 10.0).margin_left(8.0)),
                 "An agent is working in this thread".to_string(),
             )
             .into_any()
@@ -567,87 +564,160 @@ pub fn running_mark_any(state: ReviewState, thread_ids: Vec<String>) -> impl Int
 // The line over a running run
 // ---------------------------------------------------------------------
 
-/// What the run is doing and for how long, the tokens it has used under
-/// the pointer, and its permission and stop controls. A queued run can
-/// only be cancelled. The labels follow the run, so the line is built once.
-pub fn run_header(
+fn timeline_action(s: floem::style::Style) -> floem::style::Style {
+    clickable(s)
+        .keyboard_navigable()
+        .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
+}
+
+/// The activity lives in the byline, while the steps it folds live below.
+#[derive(Clone, Copy)]
+pub(super) struct RunLayout {
+    pub expanded: RwSignal<bool>,
+    pub width: RwSignal<f64>,
+}
+
+impl RunLayout {
+    pub fn new() -> Self {
+        Self {
+            expanded: RwSignal::new(true),
+            width: RwSignal::new(0.0),
+        }
+    }
+
+    pub fn compact(self) -> bool {
+        self.width.get() < 430.0
+    }
+}
+
+/// The activity and elapsed time toggle the timeline. Keep Stop independent
+/// so folding the steps never hides or triggers it.
+pub(super) fn run_header(
     app: AppState,
     backend: Rc<Backend>,
     live: crate::review::threads::LiveRun,
+    layout: RunLayout,
 ) -> impl IntoView {
-    let hovered = RwSignal::new(false);
     let doing_live = live.clone();
     let doing = Memo::new(move |_| doing_live.with(doing_now));
     let status_live = live.clone();
     let status = Memo::new(move |_| status_live.with(|run| run.status));
-    let usage_live = live.clone();
-    let usage = Memo::new(move |_| usage_live.with(usage_label));
     let run_id = live.with_untracked(|run| run.id.clone());
     let access = crate::review::threads::run_access_picker(backend.clone(), live.clone());
+    let stop_word = move || {
+        if status.get() == RunStatus::Queued {
+            "Cancel"
+        } else {
+            "Stop"
+        }
+    };
     let stop = cards::tip_with(
-        icon_button(
-            || SidebarIcon::Stop,
-            theme::fg_muted,
-            move || backend.cancel_run(&run_id),
-        )
-        .debug_name("run-stop"),
-        move || {
-            if status.get_untracked() == RunStatus::Queued {
-                "Cancel".to_string()
-            } else {
-                "Stop".to_string()
-            }
-        },
-    );
+        Stack::horizontal((
+            sidebar_glyph(SidebarIcon::Stop, theme::fg_muted)
+                .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32)),
+            Label::derived(move || stop_word().to_string()).style(move |s| {
+                s.font_size(theme::TEXT_BADGE)
+                    .color(theme::fg_muted())
+                    .selectable(false)
+                    .margin_left(3.0)
+                    .apply_if(layout.compact(), |s| s.hide())
+            }),
+        ))
+        .debug_name("run-stop")
+        .action(move || backend.cancel_run(&run_id))
+        .style(move |s| {
+            timeline_action(s)
+                .items_center()
+                .justify_center()
+                .height(24.0)
+                .padding_horiz(if layout.compact() { 4.5 } else { 7.0 })
+                .border(1.0)
+                .border_radius(theme::RADIUS)
+                .border_color(theme::activity_line())
+                .background(theme::canvas())
+                .hover(|s| {
+                    s.border_color(theme::fg_muted())
+                        .background(theme::canvas_hover())
+                })
+        }),
+        move || stop_word().to_string(),
+    )
+    .style(move |s| {
+        s.margin_left(if layout.compact() { 6.0 } else { 10.0 })
+            .flex_shrink(0.0_f32)
+            .apply_if(status.get() == RunStatus::Stopping, |s| s.hide())
+    });
+    let clock = live.clone();
     let elapsed_text = Memo::new(move |_| {
         let now = app.agent_now.get();
-        format!("\u{00b7} {}", live.with(|run| elapsed(run, now)))
+        format!("\u{00b7} {}", clock.with(|run| elapsed(run, now)))
     });
-    let row = Stack::horizontal((
+    let toggle = Stack::horizontal((
         doing_row(doing),
         Label::derived(move || elapsed_text.get())
             .debug_name("run-elapsed")
             .style(|s| {
                 s.font_size(theme::TEXT_BADGE)
-                    .color(theme::fg_subtle())
-                    .margin_left(6.0)
+                    .color(theme::activity_muted())
+                    .margin_left(5.0)
                     .selectable(false)
                     .flex_shrink(0.0_f32)
             }),
-        Label::derived(move || format!("\u{00b7} {}", usage.get().unwrap_or_default())).style(
-            move |s| {
-                s.font_size(theme::TEXT_BADGE)
-                    .color(theme::fg_subtle())
-                    .margin_left(6.0)
-                    .selectable(false)
-                    .flex_shrink(0.0_f32)
-                    .apply_if(!hovered.get() || usage.get().is_none(), |s| s.hide())
+        crate::ui::widgets::dynamic_sidebar_glyph(
+            move || {
+                if layout.expanded.get() {
+                    SidebarIcon::ChevronDown
+                } else {
+                    SidebarIcon::ChevronRight
+                }
             },
-        ),
-        Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(8.0)),
-        access,
-        Container::new(stop).style(move |s| {
-            s.flex_shrink(0.0_f32)
-                .apply_if(status.get() == RunStatus::Stopping, |s| s.hide())
+            theme::activity_muted,
+        )
+        .style(move |s| {
+            s.size(11.0, 11.0)
+                .margin_left(4.0)
+                .flex_shrink(0.0_f32)
+                .apply_if(layout.width.get() < 290.0, |s| s.hide())
         }),
     ))
-    .debug_name("run-header")
-    .style(|s| s.items_center().width_full().min_width(0.0).height(28.0));
-    cards::track_hover(row, hovered)
+    .debug_name("run-toggle")
+    .action(move || layout.expanded.update(|open| *open = !*open))
+    .style(|s| {
+        timeline_action(s)
+            .height(24.0)
+            .items_center()
+            .min_width(0.0)
+    });
+    // Token counts and long commands belong in the tip so hovering never
+    // displaces a stop button or a model name.
+    let toggle = cards::tip_with(toggle, move || {
+        let (verb, arg, _) = doing.get_untracked();
+        let mut text = format!("{verb} {arg}").trim_end().to_string();
+        if let Some(usage) = live.with_untracked(usage_label) {
+            text.push_str(" \u{00b7} ");
+            text.push_str(&usage);
+        }
+        text
+    })
+    .style(|s| s.min_width(0.0));
+    Stack::horizontal((toggle, access, stop))
+        .debug_name("run-header")
+        .style(|s| s.items_center().min_width(0.0).height(24.0))
 }
 
 /// A spinner, then what the agent is doing and what to, as `doing_now`
 /// words it, the start of a running run's line.
 pub fn doing_row(doing: Memo<(String, String, bool)>) -> impl IntoView {
     Stack::horizontal((
-        spinner(theme::fg_muted)
-            .style(|s| s.size(12.0, 12.0).flex_shrink(0.0_f32).margin_right(8.0)),
+        spinner(theme::running)
+            .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32).margin_right(6.0)),
         // A step no verb matched, such as an approval prompt, is all verb:
         // it gives way at the edge instead of the missing argument.
         Label::derived(move || doing.get().0).style(move |s| {
-            let alone = doing.with(|(_, arg, _)| arg.is_empty());
+            let alone = doing.with(|(verb, arg, _)| arg.is_empty() || verb.len() > 10);
             s.font_size(theme::TEXT_META)
-                .color(theme::fg())
+                .font_weight(theme::weight_emphasis())
+                .color(theme::review_accent())
                 .selectable(false)
                 .apply_if(alone, |s| s.text_ellipsis().min_width(0.0))
                 .apply_if(!alone, |s| s.flex_shrink(0.0_f32))
@@ -816,7 +886,7 @@ pub fn timeline(
                     live_box_reactive(state, live_calls, whole)
                 }
                 Place::Past => folded_box(state, entry.index, calls, opened),
-                Place::Done => tools_box(rows(state, &calls, false)),
+                Place::Done => tools_box(rows(state, &calls, false)).into_any(),
             },
         },
     )
@@ -854,7 +924,7 @@ fn steer_view(state: ReviewState, text: &str, unread: bool, place: Place) -> flo
                 .debug_name("run-steer-unread")
                 .style(|s| {
                     s.font_size(theme::TEXT_META)
-                        .color(theme::fg_subtle())
+                        .color(theme::fg_muted())
                         .selectable(false)
                 })
                 .into_any(),
@@ -874,19 +944,21 @@ fn steer_view(state: ReviewState, text: &str, unread: bool, place: Place) -> flo
     .into_any()
 }
 
-/// The inset a run of calls sits in.
-fn tools_box(inner: impl IntoView + 'static) -> floem::AnyView {
-    Container::new(inner)
+/// The line is behind the icons, which mask it in the colour of the
+/// comment. It stops at the centres of the first and last row.
+fn tools_box(inner: impl IntoView + 'static) -> impl IntoView {
+    let line = Empty::new().debug_name("step-connector").style(|s| {
+        s.absolute()
+            .inset_left(7.5)
+            .inset_top(12.0)
+            .inset_bottom(12.0)
+            .width(1.0)
+            .background(theme::activity_line())
+            .pointer_events_none()
+    });
+    Stack::vertical((line, inner))
         .debug_name("run-steps")
-        .style(|s| {
-            s.width_full()
-                .min_width(0.0)
-                .padding_horiz(8.0)
-                .padding_vert(4.0)
-                .border_radius(theme::RADIUS)
-                .background(theme::canvas_subtle())
-        })
-        .into_any()
+        .style(|s| s.flex_col().width_full().min_width(0.0))
 }
 
 fn rows(state: ReviewState, calls: &[RunStep], live: bool) -> impl IntoView {
@@ -902,26 +974,20 @@ fn live_box_reactive(
     calls: Memo<Vec<RunStep>>,
     whole: RwSignal<bool>,
 ) -> floem::AnyView {
-    let hidden_count = Memo::new(move |_| {
-        if whole.get() {
-            0
-        } else {
-            calls.with(|c| c.len().saturating_sub(TAIL))
-        }
-    });
+    let more = Memo::new(move |_| calls.with(|c| c.len().saturating_sub(TAIL)));
+    let hidden_count = Memo::new(move |_| if whole.get() { 0 } else { more.get() });
     let earlier = dyn_container(
-        move || hidden_count.get(),
-        move |hidden| {
-            if hidden == 0 {
-                Empty::new().into_any()
-            } else {
-                fold_row(
-                    count_of(hidden, "earlier step", "earlier steps"),
-                    false,
-                    move || whole.set(true),
-                )
-                .into_any()
+        move || (more.get(), whole.get()),
+        move |(count, open)| {
+            if count == 0 {
+                return Empty::new().into_any();
             }
+            let text = if open {
+                "Hide earlier steps".to_string()
+            } else {
+                count_of(count, "earlier step", "earlier steps")
+            };
+            fold_row(text, open, move || whole.set(!open)).into_any()
         },
     )
     .style(|s| s.width_full());
@@ -941,7 +1007,7 @@ fn live_box_reactive(
         move |(_, step)| step_row(state, step, true),
     )
     .style(|s| s.flex_col().width_full().min_width(0.0));
-    tools_box(Stack::vertical((earlier, step_rows)).style(|s| s.flex_col().width_full()))
+    tools_box(Stack::vertical((earlier, step_rows)).style(|s| s.flex_col().width_full())).into_any()
 }
 
 /// A run of calls the agent has talked past, folded to what it did until
@@ -974,9 +1040,10 @@ fn folded_box(
             }
         },
     ))
+    .into_any()
 }
 
-/// A chevron and a muted line that opens or closes what is under it.
+/// A chevron and a summary that opens or closes the earlier steps.
 fn fold_row(text: String, open: bool, toggle: impl Fn() + 'static) -> impl IntoView {
     Stack::horizontal((
         Container::new(
@@ -986,91 +1053,80 @@ fn fold_row(text: String, open: bool, toggle: impl Fn() + 'static) -> impl IntoV
                 } else {
                     SidebarIcon::ChevronRight
                 },
-                theme::fg_subtle,
+                theme::activity_muted,
             )
             .style(|s| s.size(10.0, 10.0)),
         )
         .style(|s| {
             s.width(16.0)
+                .height(18.0)
+                .background(theme::agent_comment_bg())
                 .items_center()
                 .justify_center()
                 .flex_shrink(0.0_f32)
         }),
         Label::derived(move || text.clone()).style(|s| {
             s.font_size(theme::TEXT_BADGE)
-                .color(theme::fg_subtle())
-                .margin_left(6.0)
+                .color(theme::activity_muted())
+                .margin_left(8.0)
                 .selectable(false)
         }),
     ))
     .on_event_stop(el::Click, move |_, _| toggle())
     .debug_name("run-fold")
-    .style(|s| clickable(s).items_center().width_full().height(22.0))
+    .style(|s| timeline_action(s).items_center().width_full().height(25.0))
 }
 
 /// One call: its icon, or a spinner while it goes; its verb; what it was
-/// on, a file as a chip that opens it; and what an edit added and
+/// on, a link when the file can open; and what an edit added and
 /// removed. A call that failed is red, with what went wrong after it.
 fn step_row(state: ReviewState, step: RunStep, live: bool) -> floem::AnyView {
     let line = step_line(&step.summary);
     let pending = live && step.pending;
     let failed = !step.ok;
-    let tint = if failed {
-        theme::closed
-    } else {
-        theme::fg_muted
-    };
     let icon = if pending {
-        spinner(theme::fg_muted)
+        spinner(theme::running)
             .style(|s| s.size(11.0, 11.0))
             .into_any()
     } else if failed {
-        sidebar_glyph(SidebarIcon::Warning, theme::closed)
+        sidebar_glyph(SidebarIcon::Warning, theme::review_error)
             .style(|s| s.size(13.0, 13.0))
             .into_any()
     } else {
-        sidebar_glyph(icon_of(line.kind), theme::fg_subtle)
-            .style(|s| s.size(13.0, 13.0))
+        let ink: fn() -> Color = if matches!(line.kind, StepKind::Read | StepKind::Edit) {
+            theme::private_fg
+        } else {
+            theme::activity_muted
+        };
+        sidebar_glyph(icon_of(line.kind), ink)
+            .style(|s| s.size(15.0, 15.0))
             .into_any()
     };
-    let verb = if pending {
-        line.doing.clone()
+    let (verb, ink): (_, fn() -> Color) = if pending {
+        (line.doing, theme::review_accent)
     } else if failed {
-        line.verb.clone()
+        (line.verb, theme::review_error)
     } else {
-        line.done.clone()
+        (line.done, theme::activity_muted)
     };
     let arg = if line.arg.is_empty() {
         Empty::new().into_any()
     } else if line.path && !failed {
-        path_chip(state, line.arg.clone())
+        step_path(state, line.arg.clone())
     } else {
-        let (arg, code) = (line.arg.clone(), is_code(line.kind));
-        Label::derived(move || arg.clone())
-            .style(move |s| {
-                s.font_size(if code {
-                    theme::TEXT_BADGE
-                } else {
-                    theme::TEXT_META
-                })
-                .apply_if(code, |s| s.font_family(theme::CODE_FONT_STACK.to_string()))
-                .color(tint())
-                .text_ellipsis()
-                .min_width(0.0)
-            })
-            .into_any()
+        step_argument(line.arg.clone(), is_code(line.kind), failed)
     };
     let counts = match line.counts {
         Some((added, removed)) => Stack::horizontal((
             Label::derived(move || format!("+{added}")).style(|s| {
                 s.font_family(theme::CODE_FONT_STACK.to_string())
                     .font_size(theme::TEXT_BADGE)
-                    .color(theme::status_added())
+                    .color(theme::activity_added())
             }),
             Label::derived(move || format!("\u{2212}{removed}")).style(|s| {
                 s.font_family(theme::CODE_FONT_STACK.to_string())
                     .font_size(theme::TEXT_BADGE)
-                    .color(theme::status_deleted())
+                    .color(theme::review_error())
             }),
         ))
         .style(|s| s.gap(4.0).margin_left(6.0).flex_shrink(0.0_f32))
@@ -1082,7 +1138,8 @@ fn step_row(state: ReviewState, step: RunStep, live: bool) -> floem::AnyView {
     Stack::horizontal((
         Container::new(icon).style(|s| {
             s.width(16.0)
-                .height(16.0)
+                .height(19.0)
+                .background(theme::agent_comment_bg())
                 .items_center()
                 .justify_center()
                 .flex_shrink(0.0_f32)
@@ -1091,8 +1148,9 @@ fn step_row(state: ReviewState, step: RunStep, live: bool) -> floem::AnyView {
         // way at the edge instead of the missing argument.
         Label::derived(move || verb.clone()).style(move |s| {
             s.font_size(theme::TEXT_META)
-                .color(if pending { theme::fg() } else { tint() })
-                .margin_left(6.0)
+                .color(ink())
+                .margin_left(8.0)
+                .apply_if(!alone, |s| s.min_width(34.0))
                 .apply_if(alone, |s| s.text_ellipsis().min_width(0.0))
                 .apply_if(!alone, |s| s.flex_shrink(0.0_f32))
         }),
@@ -1104,47 +1162,120 @@ fn step_row(state: ReviewState, step: RunStep, live: bool) -> floem::AnyView {
         s.items_center()
             .width_full()
             .min_width(0.0)
-            .height(24.0)
+            .min_height(25.0)
             .apply_if(nested, |s| s.padding_left(18.0))
     })
     .into_any()
 }
 
-/// A file a step names, as a chip that opens it in Files when the
-/// worktree has it, or as plain code when it does not.
-fn path_chip(state: ReviewState, path: String) -> floem::AnyView {
+/// A long command stays on one line until opened. Wrap even a single
+/// argument without spaces so it never widens the code pane.
+fn step_argument(arg: String, code: bool, failed: bool) -> floem::AnyView {
+    use floem::style::TextOverflow;
+    use floem::text::{OverflowWrap, TextOverflowChanged, WordBreakStrength};
+
+    let clipped = RwSignal::new(false);
+    let expanded = RwSignal::new(false);
+    let label = Label::new(&arg)
+        .debug_name("step-argument")
+        .on_event_cont(
+            TextOverflowChanged::listener(),
+            move |_, event: &TextOverflowChanged| {
+                clipped.set(event.is_overflowing);
+            },
+        )
+        .action(move || {
+            if clipped.get_untracked() || expanded.get_untracked() {
+                expanded.update(|open| *open = !*open);
+            }
+        })
+        .style(move |s| {
+            let open = expanded.get();
+            s.font_size(if code {
+                theme::TEXT_BADGE
+            } else {
+                theme::TEXT_META
+            })
+            .apply_if(code, |s| s.font_family(theme::CODE_FONT_STACK.to_string()))
+            .color(if failed {
+                theme::review_error()
+            } else {
+                theme::activity_text()
+            })
+            .min_width(0.0)
+            .apply_if(open || clipped.get(), timeline_action)
+            .apply_if(!open, |s| s.text_ellipsis())
+            .apply_if(open, |s| {
+                s.text_overflow(TextOverflow::Wrap {
+                    overflow_wrap: OverflowWrap::Anywhere,
+                    word_break: WordBreakStrength::Normal,
+                })
+                .padding_vert(4.0)
+            })
+        });
+    cards::tip_with(label, move || {
+        if expanded.get_untracked() {
+            "Collapse line".to_string()
+        } else {
+            arg.clone()
+        }
+    })
+    .style(move |s| {
+        s.min_width(0.0)
+            .max_width_full()
+            .apply_if(!clipped.get() && !expanded.get(), |s| {
+                s.pointer_events_none()
+            })
+    })
+    .into_any()
+}
+
+/// Let long directories yield space to the filename. A linked path
+/// opens in Code, including clicks on its directory or arrow.
+fn step_path(state: ReviewState, path: String) -> floem::AnyView {
     let link = Refs::of(state).and_then(|refs| refs.file(&written_place(&path)?));
-    let label = Label::derived(move || path.clone());
-    match link {
-        Some(link) => label
-            .on_event_stop(el::Click, move |_, _| state.go_to_file(&link.path, None))
+    let linked = link.is_some();
+    let split = path.rfind('/').map_or(0, |at| at + 1);
+    let (dir, name) = path.split_at(split);
+    let part = |s: floem::style::Style| {
+        s.font_family(theme::CODE_FONT_STACK.to_string())
+            .font_size(theme::TEXT_BADGE)
+            .text_ellipsis()
+            .min_width(0.0)
+    };
+    let dir = Label::new(dir).style(move |s| {
+        part(s)
+            .color(theme::activity_muted())
+            .flex_shrink(5.0_f32)
+            .apply_if(split == 0, |s| s.hide())
+    });
+    let name = Label::new(name).style(move |s| {
+        part(s).color(theme::activity_text()).apply_if(linked, |s| {
+            s.color(theme::review_accent())
+                .font_weight(theme::weight_strong())
+        })
+    });
+    let arrow = if linked {
+        sidebar_glyph(SidebarIcon::ArrowUpRight, theme::review_accent)
+            .style(|s| s.size(13.0, 13.0).margin_left(2.0).flex_shrink(0.0_f32))
+            .into_any()
+    } else {
+        Empty::new().into_any()
+    };
+    let row = Stack::horizontal((dir, name, arrow)).style(move |s| {
+        s.items_center()
+            .min_width(0.0)
+            .apply_if(linked, crate::ui::widgets::underlined_link)
+    });
+    let row = match link {
+        Some(link) => row
+            .action(move || state.go_to_file(&link.path, None))
             .debug_name("step-file")
-            .style(|s| {
-                clickable(s)
-                    .font_family(theme::CODE_FONT_STACK.to_string())
-                    .font_size(theme::TEXT_BADGE)
-                    .color(theme::fg())
-                    .padding_horiz(5.0)
-                    .padding_vert(1.0)
-                    .background(theme::canvas())
-                    .border(1.0)
-                    .border_color(theme::border())
-                    .border_radius(4.0)
-                    .text_ellipsis()
-                    .min_width(0.0)
-                    .hover(|s| s.border_color(theme::fg_subtle()))
-            })
+            .style(timeline_action)
             .into_any(),
-        None => label
-            .style(|s| {
-                s.font_family(theme::CODE_FONT_STACK.to_string())
-                    .font_size(theme::TEXT_BADGE)
-                    .color(theme::fg_muted())
-                    .text_ellipsis()
-                    .min_width(0.0)
-            })
-            .into_any(),
-    }
+        None => row.into_any(),
+    };
+    cards::tip(row, path).style(|s| s.min_width(0.0)).into_any()
 }
 
 // ---------------------------------------------------------------------
@@ -1176,7 +1307,7 @@ pub fn run_fold(state: ReviewState, run: &RunRecord, mut steps: Vec<RunStep>) ->
                         } else {
                             SidebarIcon::ChevronRight
                         },
-                        theme::fg_subtle,
+                        theme::review_accent,
                     )
                     .style(|s| s.size(10.0, 10.0))
                     .into_any()
@@ -1187,7 +1318,7 @@ pub fn run_fold(state: ReviewState, run: &RunRecord, mut steps: Vec<RunStep>) ->
             .style(|s| s.width(12.0).items_center().flex_shrink(0.0_f32)),
             Label::derived(move || main.clone()).style(move |s| {
                 s.font_size(theme::TEXT_META)
-                    .color(theme::fg_muted())
+                    .color(theme::review_accent())
                     .margin_left(8.0)
                     .selectable(false)
                     .apply_if(alone, |s| s.text_ellipsis().min_width(0.0))
@@ -1195,7 +1326,7 @@ pub fn run_fold(state: ReviewState, run: &RunRecord, mut steps: Vec<RunStep>) ->
             }),
             Label::derived(move || detail.clone()).style(move |s| {
                 s.font_size(theme::TEXT_META)
-                    .color(theme::fg_subtle())
+                    .color(theme::fg_muted())
                     .margin_left(5.0)
                     .selectable(false)
                     .text_ellipsis()
@@ -1212,7 +1343,7 @@ pub fn run_fold(state: ReviewState, run: &RunRecord, mut steps: Vec<RunStep>) ->
         })
         .debug_name("run-fold")
         .style(|s| {
-            clickable(s)
+            timeline_action(s)
                 .items_center()
                 .width_full()
                 .min_width(0.0)
@@ -1487,9 +1618,14 @@ mod tests {
         let live = crate::review::threads::LiveRun::Streaming(Memo::new(move |_| {
             std::sync::Arc::new(run.get())
         }));
-        let view = Container::new(run_header(app, Rc::new(Backend::detached()), live))
-            .debug_name("page")
-            .style(|s| s.width(300.0).height_full());
+        let view = Container::new(run_header(
+            app,
+            Rc::new(Backend::detached()),
+            live,
+            RunLayout::new(),
+        ))
+        .debug_name("page")
+        .style(|s| s.width(300.0).height_full());
         let mut harness = HeadlessHarness::new_with_size(root, view, 600.0, 120.0);
 
         let check_bounds = |harness: &mut HeadlessHarness, label: &str| {
@@ -1546,6 +1682,29 @@ mod tests {
             )];
         });
         check_bounds(&mut harness, "back to unmatched step");
+    }
+
+    #[test]
+    fn a_clipped_command_can_be_opened_and_closed_in_place() {
+        use crate::ui::agents::test_support::{click, settle};
+        use floem::headless::{HeadlessHarness, TestRoot};
+        let root = TestRoot::new();
+        let row = step_row(
+            ReviewState::new(),
+            step(&format!("Ran rg {}", "a".repeat(128)), false),
+            true,
+        );
+        let page = Stack::vertical((row,)).style(|s| s.width(300.0).flex_col());
+        let mut harness = HeadlessHarness::new_with_size(root, page, 350.0, 300.0);
+        settle(&mut harness);
+        let height =
+            |h: &HeadlessHarness| crate::review::header::tests::rect(h, "run-step").height();
+        let folded = height(&harness);
+        click(&mut harness, "step-argument");
+        assert!(height(&harness) > folded);
+        assert!(crate::review::header::tests::rect(&harness, "step-argument").x1 <= 300.5);
+        click(&mut harness, "step-argument");
+        assert_eq!(height(&harness), folded);
     }
 
     /// Multiline step summaries — such as approval steps persisted before
@@ -1607,7 +1766,7 @@ mod tests {
             }));
             let view = Container::new(
                 Stack::vertical((
-                    run_header(app, Rc::new(Backend::detached()), live),
+                    run_header(app, Rc::new(Backend::detached()), live, RunLayout::new()),
                     tools_box(rows(ReviewState::new(), &steps, true)),
                 ))
                 .style(|s| s.flex_col().width_full().gap(4.0)),
