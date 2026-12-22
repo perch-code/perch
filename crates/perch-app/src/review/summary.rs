@@ -12,7 +12,8 @@ use std::sync::Arc;
 use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
-use floem::style::{CursorStyle, LengthAuto};
+use floem::style::{CursorStyle, LengthAuto, TextOverflow};
+use floem::text::{OverflowWrap, WordBreakStrength};
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 use perch_cache::WorkGrantRecord;
 use perch_core::{CheckState, Checks, Item, ItemKind, ItemSubject, MentionableUser, SubjectState};
@@ -39,8 +40,8 @@ use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::notifications::{self, InboxStanding};
 use crate::ui::widgets::{
     action_button, action_button_with_icon, avatar, badge_box, badge_text, clickable,
-    copy_to_clipboard, icon_button, name_label, open_in_browser, sidebar_glyph, worktree_menu,
-    Name,
+    copy_to_clipboard, icon_button, name_label, on_press, open_in_browser, sidebar_glyph,
+    state_glyph, worktree_menu, Name,
 };
 
 /// Whether the description's head says what the item is, rather than the
@@ -54,7 +55,7 @@ fn head_in_description(state: ReviewState) -> bool {
 /// empty when there is nothing to say, so what follows it starts at the
 /// top.
 pub fn summary(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    let author = Memo::new(move |_| github_data(app, state).author);
+    let author = Memo::new(move |_| github_data(state).author);
     let in_card = Memo::new(move |_| head_in_description(state));
     let has_worktree_summary = Memo::new(move |_| {
         state.item.with(|item| {
@@ -548,7 +549,7 @@ fn non_open_state(state: ReviewState) -> impl IntoView {
 
 /// The title and metadata above the description tabs.
 pub fn card_head(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    let author = Memo::new(move |_| github_data(app, state).author);
+    let author = Memo::new(move |_| github_data(state).author);
     Stack::vertical((
         Stack::horizontal((item_title(state),))
             .debug_name("title row")
@@ -763,10 +764,10 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>, refresh_labels:
     }
 }
 
-/// State, branch and worktree actions, forge metadata, then inbox actions.
+/// State, branch and worktree actions, forge metadata, linked work, then inbox actions.
 /// Only rows with a value or an available action take up space.
 pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    let data = Memo::new(move |_| github_data(app, state));
+    let data = Memo::new(move |_| github_data(state));
     let Asked {
         grants,
         assignable,
@@ -797,8 +798,24 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             || label_choices.with(Option::is_some)
             || requestable_reviewers.with(Option::is_some)
     });
+    let linked = Memo::new(move |_| {
+        state.item.with(|parent| {
+            let Some(parent) = parent else {
+                return Vec::new();
+            };
+            app.items.with(|items| {
+                items
+                    .iter()
+                    .filter(|item| item.from_item_id.as_ref() == Some(&parent.id))
+                    .map(|item| (item.clone(), item.title() == parent.given_title()))
+                    .collect()
+            })
+        })
+    });
+    let has_linked = Memo::new(move |_| linked.with(|items| !items.is_empty()));
     let has_inbox = Memo::new(move |_| standing.with(Option::is_some));
-    let rows_shown = Memo::new(move |_| has_git.get() || has_meta.get() || has_inbox.get());
+    let has_details = move || has_git.get() || has_meta.get() || has_linked.get();
+    let rows_shown = Memo::new(move |_| has_details() || has_inbox.get());
     let shown = Memo::new(move |_| {
         rows_shown.get() || subject_state(state).is_some() || url_of(app, state).is_some()
     });
@@ -988,30 +1005,33 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                 .into_any()
             },
         ),
-        dyn_row(
-            SidebarIcon::Link,
-            "In Perch",
-            move || data.with(|d| d.in_perch.clone()),
-            |i| !i.is_empty(),
-            move |items| {
-                let backend = open_backend.clone();
-                chips(items, move |item| {
-                    let backend = backend.clone();
-                    let name = item.title().to_string();
-                    let open = move || {
-                        close_details(state, false);
-                        crate::ui::open_item(app, state, &backend, &item, crate::ui::ItemOpen::Row);
-                    };
-                    chip(name, theme::badge_bg, theme::fg_muted, Some(Rc::new(open)))
-                })
-            },
-        ),
     ))
     .style(move |s| {
         s.flex_col()
             .width_full()
             .apply_if(!has_meta.get(), |s| s.hide())
     });
+    let linked_work = Stack::vertical((
+        Label::new("Linked work").style(|s| {
+            s.font_size(theme::TEXT_SECTION)
+                .font_weight(theme::weight_emphasis())
+                .color(theme::fg_muted())
+                .padding_vert(4.0)
+                .selectable(false)
+        }),
+        dyn_container(
+            move || linked.get(),
+            move |items| {
+                Stack::vertical_from_iter(items.into_iter().map(|(item, same_title)| {
+                    linked_item(app, state, open_backend.clone(), item, same_title)
+                }))
+                .style(|s| s.width_full())
+            },
+        )
+        .style(|s| s.width_full()),
+    ))
+    .debug_name("summary row Linked work")
+    .style(move |s| s.width_full().apply_if(!has_linked.get(), |s| s.hide()));
     let inbox_row = dyn_row(
         SidebarIcon::Inbox,
         "Inbox",
@@ -1026,7 +1046,9 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
         git_rows,
         details_divider(move || has_git.get() && has_meta.get()),
         meta_rows,
-        details_divider(move || (has_git.get() || has_meta.get()) && has_inbox.get()),
+        details_divider(move || (has_git.get() || has_meta.get()) && has_linked.get()),
+        linked_work,
+        details_divider(move || has_details() && has_inbox.get()),
         inbox_row,
     ))
     .debug_name("details rows")
@@ -1182,6 +1204,93 @@ fn start_work_button(app: AppState, state: ReviewState) -> impl IntoView {
         || keymap::tip("Start work in a new worktree", Action::StartWork),
     )
     .style(move |s| s.apply_if(!shown.get(), |s| s.hide()))
+}
+
+/// One destination per row. Start Work seeds the new worktree with the
+/// parent's title, so the branch alone often says which item will open.
+fn linked_item(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    item: Item,
+    same_title: bool,
+) -> impl IntoView {
+    let line = |text: String| {
+        Label::new(text).style(|s| {
+            s.width_full()
+                .min_width(0.0)
+                .font_size(theme::TEXT_META)
+                .color(theme::fg())
+                .line_height(1.35)
+                .text_overflow(TextOverflow::Wrap {
+                    overflow_wrap: OverflowWrap::Anywhere,
+                    word_break: WordBreakStrength::Normal,
+                })
+        })
+    };
+    let mut lines = Vec::new();
+    let title = item.title();
+    let glyph = if let Some(subject) = &item.subject {
+        let status = subject.subject_state();
+        let forge = app.forge_kind_for_repo(subject.repo());
+        let reference = subject.kind().reference(forge, subject.number());
+        lines.push(line(format!("{reference}  {title}")));
+        state_glyph(status, move || icons::state_color(status)).into_any()
+    } else {
+        let branch = item.branch().unwrap_or_default();
+        let named = !same_title && title != branch;
+        if named || branch.is_empty() {
+            lines.push(line(title.to_owned()));
+        }
+        if !branch.is_empty() {
+            lines.push(line(branch.to_owned()).style(move |s| {
+                s.font_size(theme::TEXT_BADGE)
+                    .font_family(theme::CODE_FONT_STACK.to_string())
+                    .apply_if(named, |s| s.color(theme::fg_muted()))
+            }));
+        }
+        sidebar_glyph(SidebarIcon::Branch, theme::fg_muted).into_any()
+    };
+    let text = Stack::vertical_from_iter(lines).style(|s| {
+        s.flex_grow(1.0_f32)
+            .flex_basis(0.0)
+            .min_width(0.0)
+            .gap(2.0)
+            .pointer_events_none()
+    });
+    let row = Stack::horizontal((
+        glyph.style(|s| {
+            s.size(theme::SUMMARY_GLYPH, theme::SUMMARY_GLYPH)
+                .margin_top(2.0)
+                .flex_shrink(0.0_f32)
+                .pointer_events_none()
+        }),
+        text,
+        sidebar_glyph(SidebarIcon::ChevronRight, theme::fg_subtle).style(|s| {
+            s.size(10.0, 10.0)
+                .align_self(floem::taffy::AlignItems::CENTER)
+                .flex_shrink(0.0_f32)
+                .pointer_events_none()
+        }),
+    ))
+    .debug_name(format!("linked item:{}", item.id));
+    on_press(row, move || {
+        close_details(state, false);
+        crate::ui::open_item(app, state, &backend, &item, crate::ui::ItemOpen::Row);
+    })
+    .style(|s| {
+        // Let the hover fill extend past the icon without shifting it out
+        // of the column shared by the other rows.
+        s.items_start()
+            .margin_left(-6.0)
+            .padding_left(6.0)
+            .min_height(theme::SUMMARY_ROW)
+            .padding_vert(7.0)
+            .padding_right(5.0)
+            .col_gap(10.0)
+            .border_radius(theme::RADIUS)
+            .hover(|s| s.background(theme::canvas_hover()))
+    })
 }
 
 /// Open pull request, on the Pull request row of a local worktree with commits
@@ -3482,8 +3591,6 @@ struct GitHubData {
     milestone: Option<String>,
     /// The issues a pull request's description says it closes.
     closes: Vec<u64>,
-    /// The branches and pull requests Perch started from this item.
-    in_perch: Vec<Item>,
 }
 
 impl GitHubData {
@@ -3493,12 +3600,11 @@ impl GitHubData {
             && self.labels.is_empty()
             && self.assignees.is_empty()
             && self.milestone.is_none()
-            && self.closes.is_empty()
-            && self.in_perch.is_empty())
+            && self.closes.is_empty())
     }
 }
 
-fn github_data(app: AppState, state: ReviewState) -> GitHubData {
+fn github_data(state: ReviewState) -> GitHubData {
     let mut data = GitHubData::default();
     if let Some(pr) = state.pull_request.get() {
         let opened = state
@@ -3544,13 +3650,6 @@ fn github_data(app: AppState, state: ReviewState) -> GitHubData {
         data.labels = issue.labels.clone();
         data.assignees = issue.assignees.clone();
     }
-    let id = state.item.with(|i| i.as_ref().map(|i| i.id.clone()));
-    data.in_perch = app.items.with(|all| {
-        all.iter()
-            .filter(|i| i.from_item_id.is_some() && i.from_item_id == id)
-            .cloned()
-            .collect()
-    });
     data
 }
 
@@ -5542,31 +5641,84 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn what_perch_started_from_the_item_is_a_row_of_chips() {
-        let (mut harness, app, state) = pull_request_harness();
+    fn linked_work_shows_the_branch_instead_of_repeating_the_issue_title() {
+        let (mut harness, app, state) = issue_harness();
         open_details(&mut harness, state);
-        assert!(!rows_shown(&harness).contains(&"In Perch".to_string()));
-        let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut child = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
+        assert_eq!(rows_shown(&harness), ["Worktree"]);
+
+        let mut child = branch_item("slatedb/slatedb");
         child.id = "child".into();
-        child.name = Some("Child branch".into());
-        child.from_item_id = Some("pr".into());
+        child.worktree_title = Some("Trace reads".into());
+        child.checkout.as_mut().unwrap().branch = "perch/issue-400".into();
+        child.from_item_id = Some("issue".into());
         app.items.set(vec![child]);
         harness.rebuild();
         harness.paint();
-        // The sidebar names the child too; the chip is the row's.
-        let row_id = named(harness.root_id(), "summary row In Perch").unwrap();
-        let row = row_id.get_visual_rect_no_clip();
-        // The name is the label in the chip; the chip is around it.
-        let chip = named(row_id, "Child branch")
-            .and_then(|label| label.parent())
-            .expect("no chip in the row")
+        assert_eq!(rows_shown(&harness), ["Worktree", "Linked work"]);
+        let link = named(harness.root_id(), "linked item:child").unwrap();
+        assert!(named(link, "Trace reads").is_none());
+        let row = link.get_visual_rect_no_clip();
+        let branch = named(link, "perch/issue-400")
+            .unwrap()
             .get_visual_rect_no_clip();
-        assert!(
-            within(chip, row),
-            "the chip at {chip:?} is not in the row {row:?}"
-        );
-        assert_eq!(chip.x0, row.x0 + theme::SUMMARY_NAME_WIDTH);
+        assert_eq!(row.height(), theme::SUMMARY_ROW);
+        assert!(within(branch, row));
+        let worktree = rect(&harness, "summary row Worktree");
+        assert_eq!(branch.x0, worktree.x0 + ICON_COLUMN);
+        assert!(row.x0 <= worktree.x0 && row.x1 >= worktree.x1);
+        // The far end of the row is part of the same link.
+        harness.click(row.x1 - 5.0, row.center().y);
+        assert!(!state.details_open.get());
+        assert_eq!(app.open_item.get().as_deref(), Some("child"));
+    }
+
+    #[test]
+    fn linked_work_wraps_long_names_and_opens_the_focused_item() {
+        let (mut harness, app, state) = pull_request_harness();
+        let mut child = branch_item("slatedb/slatedb");
+        child.from_item_id = Some("pr".into());
+        child.id = "local".into();
+        let title = "A clone can't read its parent if the parent has been moved";
+        child.name = Some(title.into());
+        let branch = "x".repeat(80);
+        child.checkout.as_mut().unwrap().branch = branch.clone();
+        let mut pull = pull_request(834);
+        pull.repo = "gitlab.com/group/project".parse().unwrap();
+        let mut linked = Item::new(&pull.repo, child.created_at);
+        linked.id = "mr".into();
+        linked.subject = Some(ItemSubject::PullRequest(pull));
+        linked.from_item_id = Some("pr".into());
+        app.items.set(vec![child, linked]);
+        open_details(&mut harness, state);
+        let section = rect(&harness, "summary row Linked work");
+        let first = named(harness.root_id(), "linked item:local").unwrap();
+        let title = named(first, title).unwrap().get_visual_rect_no_clip();
+        let branch = named(first, &branch).unwrap().get_visual_rect_no_clip();
+        let row = first.get_visual_rect_no_clip();
+        assert!(within(title, section) && within(branch, section));
+        assert!(within(title, row) && within(branch, row));
+        assert!(title.height() > 24.0 && branch.height() > 24.0);
+        assert!(title.y1 <= branch.y0);
+
+        let next = named(harness.root_id(), "linked item:mr").unwrap();
+        assert!(named(next, "!834").is_some());
+        let second = next.get_visual_rect_no_clip();
+        assert!(within(second, rect(&harness, "item details")) && second.y0 >= row.y1);
+        first.request_focus();
+        harness.rebuild();
+        harness.dispatch_event(crate::ui::tests::key(
+            Code::Tab,
+            Key::Named(NamedKey::Tab),
+            Modifiers::empty(),
+        ));
+        assert!(harness.is_focused(next));
+        harness.dispatch_event(crate::ui::tests::key(
+            Code::Enter,
+            Key::Named(NamedKey::Enter),
+            Modifiers::empty(),
+        ));
+        assert!(!state.details_open.get());
+        assert_eq!(app.open_item.get().as_deref(), Some("mr"));
     }
 
     #[test]
@@ -6932,7 +7084,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_byline_tracks_the_review_and_merge_across_refreshes() {
-        let (mut harness, app, state) = pull_request_harness();
+        let (mut harness, _, state) = pull_request_harness();
         let status_says = |harness: &floem::headless::HeadlessHarness, text: &str| {
             let status = named(harness.root_id(), "status group").unwrap();
             assert!(named(status, text).is_some(), "expected {text} in status");
@@ -7024,7 +7176,7 @@ pub(crate) mod tests {
             ],
             ..Default::default()
         })));
-        let reviewers = github_data(app, state).reviewers;
+        let reviewers = github_data(state).reviewers;
         let verdict = |login: &str| {
             reviewers
                 .iter()

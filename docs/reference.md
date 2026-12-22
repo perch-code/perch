@@ -1051,12 +1051,14 @@ notification. The starting branch depends on the item.
 - **Worktree.** Perch starts from its current commit and adds a suffix such as
   `-2` to the branch name.
 
-For an issue or PR, Perch prepares a prompt in the new worktree. Click **Start
-Work** on the original item again to reopen the same worktree, or find it under
-**In Perch**. Check the closing reference in the proposed description,
-especially on GitLab where an issue and a merge request can share a number.
-Merged PRs and archived items have no **Start Work**
-action.
+For an issue or PR, Perch prepares a prompt in the new worktree. To reopen
+the worktree, choose its branch under **Linked work** in the original item’s
+details or click **Start Work** again. If you open a pull or merge request
+from the branch, **Linked work** shows its number and title.
+
+Check the closing reference in the proposed description, especially on GitLab
+where an issue and a merge request can share a number. Merged PRs and archived
+items have no **Start Work** action.
 
 Starting from a notification opens or creates its Perch item first. The action
 is disabled once Perch sees that the PR merged or the issue closed. If you

@@ -976,8 +976,7 @@ fn card_view(
     let debug = card.kind();
     let card_id = cards::card_id(&card);
     let view: floem::AnyView = match card {
-        // What Perch started from an issue is the summary's In Perch row,
-        // not repeated under the description.
+        // Work started from an issue appears under Linked work in its details.
         Card::Description {
             body,
             target,
