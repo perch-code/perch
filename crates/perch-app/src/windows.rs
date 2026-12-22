@@ -25,6 +25,7 @@ use floem::window::WindowConfig;
 use crate::backend::{Backend, Event, WindowId};
 use crate::review::model::ReviewState;
 use crate::state::AppState;
+use crate::ui::sidebar::Row;
 
 #[derive(Default)]
 struct App {
@@ -71,6 +72,45 @@ struct Environment {
     client_file_broken: Cell<bool>,
 }
 
+/// What to open once the window has its own backend handle and its engine
+/// is connected. A notification or Browse result may have no item ID yet.
+pub(crate) enum InitialOpen {
+    Restore(String),
+    Row(Row),
+}
+
+#[derive(Default)]
+struct WindowStart {
+    from: Option<AppState>,
+    host: Option<String>,
+    frame: Option<String>,
+    target: Option<InitialOpen>,
+}
+
+impl WindowStart {
+    fn new(from: AppState, row: Option<Row>) -> Self {
+        Self {
+            from: Some(from),
+            // Capture the environment now. The source window may close before
+            // Floem builds the new one.
+            host: from.place.get_untracked().host(),
+            frame: None,
+            target: row.map(InitialOpen::Row),
+        }
+    }
+}
+
+impl From<SavedWindow> for WindowStart {
+    fn from(saved: SavedWindow) -> Self {
+        Self {
+            from: None,
+            host: saved.host,
+            frame: saved.frame,
+            target: saved.item.map(InitialOpen::Restore),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Window {
     id: WindowId,
@@ -92,7 +132,13 @@ impl Window {
             .open_item
             .get()
             .or_else(|| self.review.item.with(|i| i.as_ref().map(|i| i.id.clone())))
-            .or_else(|| self.state.pending_restore.get())
+            .or_else(|| {
+                self.state.initial_open.with(|target| match target {
+                    Some(InitialOpen::Restore(id)) => Some(id.clone()),
+                    Some(InitialOpen::Row(Row::Item(item))) => Some(item.id.clone()),
+                    _ => None,
+                })
+            })
     }
 }
 
@@ -187,7 +233,7 @@ pub fn restore(
     let saved = session.last.borrow().clone();
     let count = saved.len();
     for (index, saved) in saved.into_iter().enumerate().rev() {
-        let (config, frame) = config(Some(&saved));
+        let (config, frame) = config(saved.frame.as_deref());
         let session = session.clone();
         application = application.window(
             move |_| {
@@ -196,7 +242,7 @@ pub fn restore(
                     crate::app_menu::install();
                     start(session.clone());
                 }
-                let root = view(None, frame, index + 1 == count, Some(saved.clone())).into_any();
+                let root = view(saved.into(), frame, index + 1 == count).into_any();
                 session.opening.set(session.opening.get().saturating_sub(1));
                 save_windows();
                 root
@@ -513,9 +559,6 @@ fn environment_windows(env: &Environment) -> Vec<Window> {
 
 /// Hand `event` to the windows as it is.
 fn deliver_as_is(app: &Environment, window: WindowId, event: Event) {
-    if let Event::Link(link) = &event {
-        linked(app, link);
-    }
     // Appearance, theme, code font size and keybindings are the whole
     // app's, so they are taken up once here rather than by each window's
     // state.
@@ -553,6 +596,11 @@ fn deliver_as_is(app: &Environment, window: WindowId, event: Event) {
     }
     for to in &windows {
         to.state.apply_with_review(event.clone(), to.review);
+    }
+    // A pending notification or Browse result checks the window's link
+    // when it opens. Let the window hear that it is connected first.
+    if let Event::Link(link) = &event {
+        linked(app, link);
     }
     if let Some(review) = app.model.review.get_untracked() {
         app.model.apply_with_review(event, review);
@@ -703,7 +751,7 @@ fn linked(app: &Environment, link: &crate::backend::EngineLink) {
         }
     }
     for window in environment_windows(app) {
-        if !restore_item(&window) && *again {
+        if !open_initial(&window) && *again {
             reopen_item(window.state, window.review, &window.backend, host);
         }
     }
@@ -712,14 +760,24 @@ fn linked(app: &Environment, link: &crate::backend::EngineLink) {
     }
 }
 
-fn restore_item(window: &Window) -> bool {
-    let Some(item) = window.state.pending_restore.get_untracked() else {
+fn open_initial(window: &Window) -> bool {
+    let Some(target) = window.state.initial_open.try_update(Option::take).flatten() else {
         return false;
     };
-    let navigation = window.backend.open_item(&item);
-    window
-        .state
-        .begin_item_review(window.review, "Reopening item", &item, navigation);
+    match target {
+        InitialOpen::Restore(item) => {
+            let navigation = window.backend.open_item(&item);
+            window
+                .state
+                .begin_item_review(window.review, "Reopening item", &item, navigation);
+        }
+        InitialOpen::Row(row) => row.open(
+            window.state,
+            window.review,
+            &window.backend,
+            crate::ui::ItemOpen::NewWindow,
+        ),
+    }
     true
 }
 
@@ -779,33 +837,23 @@ fn window(env: &Environment, settings: Option<AppState>) -> (AppState, ReviewSta
 
 /// The window's whole view: the app's, and what makes it one of several.
 /// `frame` is where it was opened, from `config`.
-fn view(
-    from: Option<AppState>,
-    frame: Rect,
-    run_launch_hooks: bool,
-    saved: Option<SavedWindow>,
-) -> impl IntoView {
+fn view(start: WindowStart, frame: Rect, run_launch_hooks: bool) -> impl IntoView {
     let raise = Raise::new();
     let raise_id = raise.id;
-    let host = saved
-        .as_ref()
-        .map(|s| s.host.clone())
-        .unwrap_or_else(|| from.and_then(|s| s.place.get_untracked().host()));
-    let restore_item_id = saved.and_then(|s| s.item);
     let saved_frame = Rc::new(Cell::new(frame));
     let window_frame = saved_frame.clone();
     let close_requested = Rc::new(Cell::new(false));
     let window_close = close_requested.clone();
-    let destination = RwSignal::new(host);
+    let destination = RwSignal::new(start.host);
     let full_screen = RwSignal::new(false);
-    let initial = Cell::new(true);
+    let initial = Cell::new(Some((start.from, start.target)));
     let content = floem::views::dyn_container(
         move || destination.get(),
         move |host| {
-            let initial = initial.replace(false);
+            let initial = initial.take();
             // A window that changes environment with Settings open stays
             // on Settings, on the section it showed.
-            let settings = if initial {
+            let settings = if initial.is_some() {
                 None
             } else {
                 let section = open_settings_section(raise_id);
@@ -813,7 +861,11 @@ fn view(
                 section
             };
             let env = environment(host);
-            let (mut state, review, backend) = window(&env, if initial { from } else { None });
+            let from = initial
+                .as_ref()
+                .and_then(|(from, _)| *from)
+                .filter(AppState::is_live);
+            let (mut state, review, backend) = window(&env, from);
             state.full_screen = full_screen;
             floem::reactive::Context::provide(state);
             floem::reactive::Context::provide(Rc::new(state));
@@ -833,8 +885,8 @@ fn view(
                     destination,
                 };
                 app.windows.borrow_mut().push(window.clone());
-                if initial {
-                    state.pending_restore.set(restore_item_id.clone());
+                if let Some((_, target)) = initial {
+                    state.initial_open.set(target);
                     if run_launch_hooks {
                         crate::launch_hooks(state, review, backend.clone());
                     }
@@ -845,7 +897,7 @@ fn view(
                         Some(crate::backend::EngineLink::Up { .. })
                     )
                 {
-                    restore_item(&window);
+                    open_initial(&window);
                 }
                 let item = floem::reactive::Memo::new(move |_| window.session_item());
                 Effect::new(move |_| {
@@ -1123,28 +1175,25 @@ pub fn switch_environment(state: AppState, host: Option<String>) {
 
 /// Open a new window, laid out as `from` is.
 pub fn open(from: Option<AppState>) {
-    let saved = if from.is_none() {
-        last_window().map(|saved| SavedWindow {
-            item: None,
-            ..saved
-        })
-    } else {
-        None
-    };
-    open_window(from, saved);
+    let mut start = from.map_or_else(last_window, |from| WindowStart::new(from, None));
+    start.target = None;
+    open_window(start);
 }
 
-fn last_window() -> Option<SavedWindow> {
-    app()?.session.as_ref()?.last.borrow().last().cloned()
+pub(crate) fn open_row(from: AppState, row: Row) {
+    open_window(WindowStart::new(from, Some(row)));
 }
 
-fn open_window(from: Option<AppState>, saved: Option<SavedWindow>) {
-    let (config, frame) = config(saved.as_ref());
-    floem::new_window(
-        // `from` may have closed before the new window is built.
-        move |_| view(from.filter(AppState::is_live), frame, false, saved.clone()).into_any(),
-        Some(config),
-    );
+fn last_window() -> WindowStart {
+    app()
+        .and_then(|app| app.session.as_ref()?.last.borrow().last().cloned())
+        .map(WindowStart::from)
+        .unwrap_or_default()
+}
+
+fn open_window(start: WindowStart) {
+    let (config, frame) = config(start.frame.as_deref());
+    floem::new_window(move |_| view(start, frame, false), Some(config));
 }
 
 /// New Window, from the File menu: laid out as the window in front, or
@@ -1480,7 +1529,7 @@ pub fn focused_state() -> Option<AppState> {
 /// one macOS brings back itself.
 pub fn reopen() {
     if app().is_some_and(|app| app.windows.borrow().is_empty()) {
-        open_window(None, last_window());
+        open_window(last_window());
     }
 }
 
@@ -1508,9 +1557,9 @@ pub fn raise_holding(state: AppState, item_id: &str, asking: WindowId) -> bool {
 /// A new window's config, and the frame it opens at. Off macOS the frame's
 /// origin is no position: Perch can't see the screens there to check one
 /// against, so the window manager, which can, places the window.
-fn config(saved: Option<&SavedWindow>) -> (WindowConfig, Rect) {
+fn config(saved: Option<&str>) -> (WindowConfig, Rect) {
     let frame = saved
-        .and_then(|s| parse_frame(s.frame.as_deref()?))
+        .and_then(parse_frame)
         .map(|r| {
             if cfg!(target_os = "macos") {
                 fit(r, &screens())
@@ -2177,11 +2226,16 @@ mod tests {
             host_events,
         );
         let frame = Rect::from_origin_size(Point::ZERO, DEFAULT_SIZE);
-        let _first = HeadlessHarness::new(root, view(Some(local.model), frame, false, None));
+        let _first = HeadlessHarness::new(
+            root,
+            view(WindowStart::new(local.model, None), frame, false),
+        );
         let first = app.windows.borrow()[0].clone();
         let second_root = TestRoot::new();
-        let mut second_view =
-            HeadlessHarness::new(second_root, view(Some(first.state), frame, false, None));
+        let mut second_view = HeadlessHarness::new(
+            second_root,
+            view(WindowStart::new(first.state, None), frame, false),
+        );
         let second = app.windows.borrow()[1].clone();
         assert!(Rc::ptr_eq(&first.environment, &second.environment));
 
@@ -2270,18 +2324,21 @@ mod tests {
         (app, remote)
     }
 
-    fn saved_view(host: Option<&str>, item: &str) -> (floem::headless::HeadlessHarness, Window) {
+    fn test_view(start: WindowStart) -> (floem::headless::HeadlessHarness, Window) {
         let root = floem::headless::TestRoot::new();
         let frame = Rect::from_origin_size(Point::ZERO, DEFAULT_SIZE);
+        let harness = floem::headless::HeadlessHarness::new(root, view(start, frame, false));
+        let window = app().unwrap().windows.borrow().last().unwrap().clone();
+        (harness, window)
+    }
+
+    fn saved_view(host: Option<&str>, item: &str) -> (floem::headless::HeadlessHarness, Window) {
         let saved = SavedWindow {
             host: host.map(str::to_owned),
             item: Some(item.into()),
-            frame: Some(format_frame(frame)),
+            frame: None,
         };
-        let harness =
-            floem::headless::HeadlessHarness::new(root, view(None, frame, false, Some(saved)));
-        let window = app().unwrap().windows.borrow().last().unwrap().clone();
-        (harness, window)
+        test_view(saved.into())
     }
 
     fn connected(remote: &Environment) {
@@ -2334,6 +2391,93 @@ mod tests {
         );
         forget_host("devbox");
         assert!(kept().is_empty());
+        APP.set(None);
+    }
+
+    #[test]
+    fn new_window_opens_even_an_item_the_source_is_showing() {
+        let home = tempfile::tempdir().unwrap();
+        let (_app, remote) = session_with_host(home.path());
+        connected(&remote);
+        let (_a, source) = saved_view(Some("devbox"), "branch");
+        let mut item = perch_core::Item::new(&"org/repo".parse().unwrap(), jiff::Timestamp::now());
+        item.id = "branch".into();
+        source.review.item.set(Some(Arc::new(item.clone())));
+        source.state.sidebar_width.set(397.0);
+        let (_b, opened) = test_view(WindowStart::new(
+            source.state,
+            Some(Row::Item(Box::new(item))),
+        ));
+        assert!(Rc::ptr_eq(&opened.environment, &remote));
+        assert_ne!(opened.id, source.id);
+        assert_eq!(opened.state.sidebar_width.get_untracked(), 397.0);
+        assert_eq!(
+            opened.state.open_item.get_untracked().as_deref(),
+            Some("branch")
+        );
+        assert!(source.review.is_item("branch"));
+        assert!(!open_initial(&opened), "the row opens only once");
+        APP.set(None);
+    }
+
+    #[test]
+    fn a_new_window_follows_the_selected_notification_when_its_host_connects() {
+        use crate::backend::{Command, EngineLink, NO_WINDOW};
+        use crate::review::model::Preparing;
+
+        let _root = floem::headless::TestRoot::new();
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let (backend, mut commands) = Backend::recording();
+        let (_, events) = std::sync::mpsc::channel();
+        let remote = register_environment(&app, Some("devbox".into()), backend, events);
+        let (_a, source) = saved_view(Some("devbox"), "original");
+        deliver(
+            &remote,
+            NO_WINDOW,
+            Event::Link(EngineLink::Down {
+                host: "devbox".into(),
+                why: "offline".into(),
+                retry_in: None,
+                ever: true,
+                other: None,
+                retrying: false,
+            }),
+        );
+        let thread: perch_core::Thread = serde_json::from_value(serde_json::json!({
+            "id": "123", "reason": "mention", "unread": true,
+            "updated_at": "2026-09-19T12:00:00Z",
+            "repository": { "key": "org/repo" },
+            "subject": { "title": "Issue", "type": "Issue", "url": "https://api.github.com/repos/org/repo/issues/7" }
+        })).unwrap();
+        let row = Row::Thread(Box::new(thread.clone()));
+        let (_b, opened) = test_view(WindowStart::new(source.state, Some(row)));
+        while let Ok(command) = commands.try_recv() {
+            assert!(!matches!(command, Command::OpenNotification { .. }));
+        }
+        connected(&remote);
+        let visits: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|c| match c {
+                Command::OpenNotification {
+                    thread,
+                    navigation_id: Some(id),
+                } => Some((*thread, id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visits.len(), 1);
+        assert_eq!(visits[0].0, thread);
+        assert!(opened.state.accepts_navigation(visits[0].1));
+        assert!(matches!(
+            opened.review.preparing.get_untracked(),
+            Preparing::Working { .. }
+        ));
+        assert!(opened.review.notified.get_untracked().is_some());
+        assert!(source.review.notified.get_untracked().is_none());
+        assert_eq!(
+            source.state.open_item.get_untracked().as_deref(),
+            Some("original")
+        );
         APP.set(None);
     }
 
@@ -2613,7 +2757,8 @@ mod tests {
         let (_, events) = std::sync::mpsc::channel();
         let env = register_environment(&app, None, Backend::detached(), events);
         let frame = Rect::from_origin_size(Point::ZERO, DEFAULT_SIZE);
-        let _harness = HeadlessHarness::new(root, view(Some(env.model), frame, false, None));
+        let _harness =
+            HeadlessHarness::new(root, view(WindowStart::new(env.model, None), frame, false));
 
         let mut config = perch_core::ClientConfig::default();
         config.display.code_font_size = 18.0;
@@ -2653,7 +2798,8 @@ mod tests {
         let (_, events) = std::sync::mpsc::channel();
         let env = register_environment(&app, None, Backend::detached(), events);
         let frame = Rect::from_origin_size(Point::ZERO, DEFAULT_SIZE);
-        let _harness = HeadlessHarness::new(root, view(Some(env.model), frame, false, None));
+        let _harness =
+            HeadlessHarness::new(root, view(WindowStart::new(env.model, None), frame, false));
 
         let win = app.windows.borrow()[0].clone();
 

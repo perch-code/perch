@@ -470,7 +470,7 @@ pub fn accept(state: AppState, backend: &Backend, index: usize) {
                 }
                 if let Some(item) = item_id.as_deref().and_then(|id| state.item(id)) {
                     close(state, false);
-                    crate::ui::open_item(state, review, backend, &item);
+                    crate::ui::open_item(state, review, backend, &item, crate::ui::ItemOpen::Row);
                     return;
                 }
             }
@@ -488,7 +488,7 @@ pub fn accept(state: AppState, backend: &Backend, index: usize) {
             }
             if let Some(item) = state.item(&item_id) {
                 close(state, false);
-                crate::ui::open_item(state, review, backend, &item);
+                crate::ui::open_item(state, review, backend, &item, crate::ui::ItemOpen::Row);
             }
         }
     }

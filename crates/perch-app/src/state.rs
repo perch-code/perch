@@ -440,8 +440,8 @@ pub struct AppState {
     /// Whether a poll's notifications have arrived since launch. The first
     /// replaces the cached list outright rather than waiting to be asked.
     notifications_polled: RwSignal<bool>,
-    /// An item from the last session waiting for this window’s engine to connect.
-    pub pending_restore: RwSignal<Option<String>>,
+    /// The initial destination, cancelled if the user navigates before connecting.
+    pub initial_open: RwSignal<Option<crate::windows::InitialOpen>>,
     /// The item whose row is selected in the sidebar: the open one.
     pub open_item: RwSignal<Option<String>>,
     /// The agent section of config.toml: binary, defaults, and the models
@@ -752,7 +752,7 @@ impl AppState {
             pending_item_activity: RwSignal::new(None),
             notifications_polled: RwSignal::new(false),
             open_item: RwSignal::new(None),
-            pending_restore: RwSignal::new(None),
+            initial_open: RwSignal::new(None),
             review: RwSignal::new(None),
             viewer: RwSignal::new(None),
             reload: RwSignal::new(Vec::new()),
@@ -4789,7 +4789,7 @@ impl AppState {
     /// Put the progress card up with `message` until the backend says what
     /// it opened.
     pub fn begin_review(&self, review: crate::review::model::ReviewState, message: &str) {
-        self.pending_restore.set(None);
+        self.initial_open.set(None);
         self.drop_trust_offers(None);
         self.reset_drawer_to_files();
         // Begun under new work, so Back from what opens comes to it.
@@ -4817,7 +4817,7 @@ impl AppState {
     /// The progress card, over the open review or the empty main area, for
     /// an act that ends in another item being opened: Start work.
     pub fn begin_open(&self, message: &str, navigation_id: u64) {
-        self.pending_restore.set(None);
+        self.initial_open.set(None);
         self.expected_navigation_id.set(Some(navigation_id));
         self.drop_trust_offers(None);
         self.pending_agent_navigation.set(None);
@@ -4884,7 +4884,7 @@ impl AppState {
 
     /// Register a known item without changing its visible loading state.
     pub fn expect_item_navigation(&self, item_id: &str, navigation_id: u64) {
-        self.pending_restore.set(None);
+        self.initial_open.set(None);
         self.expected_navigation_id.set(Some(navigation_id));
         self.drop_trust_offers(Some(item_id));
         self.open_expectation
@@ -4910,7 +4910,7 @@ impl AppState {
 
     /// A user-initiated close has its own backend navigation identity.
     pub fn begin_close(&self, review: crate::review::model::ReviewState, navigation_id: u64) {
-        self.pending_restore.set(None);
+        self.initial_open.set(None);
         self.expected_navigation_id.set(Some(navigation_id));
         self.leave_review(review);
     }

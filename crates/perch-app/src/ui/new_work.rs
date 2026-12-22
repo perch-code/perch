@@ -110,7 +110,7 @@ impl Default for NewWorkState {
 /// on the last one chosen, else the first declared. Where it covers is
 /// remembered for Back, which shuts it.
 pub fn open(state: AppState, backend: &Backend) {
-    state.pending_restore.set(None);
+    state.initial_open.set(None);
     let nw = state.new_work;
     nw.error.set(None);
     if let Some(review) = state.review.get_untracked() {

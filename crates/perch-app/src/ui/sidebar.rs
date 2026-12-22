@@ -605,14 +605,49 @@ pub(crate) fn show_tab(state: AppState, tab: SidebarTab) {
     }
 }
 
-/// A row of the drawer's list, as the next and previous item keys see it.
-enum Row {
+/// A sidebar destination, including the notification that led to it.
+#[derive(Clone)]
+pub(crate) enum Row {
     Thread(Box<perch_core::Thread>),
     Item(Box<Item>),
     Hit(perch_core::SubjectKey),
 }
 
 impl Row {
+    pub(super) fn new_window_entry(
+        self,
+        state: AppState,
+        entry: super::menu::Item,
+    ) -> super::menu::Item {
+        entry
+            .icon(SidebarIcon::NewWindow)
+            .action(move || crate::windows::open_row(state, self.clone()))
+    }
+
+    pub(super) fn new_window_menu(self, state: AppState, menu: Menu) -> Menu {
+        menu.item("Open in New Window", |entry| {
+            self.new_window_entry(state, entry)
+        })
+    }
+
+    /// A new window always opens the requested item here, even when
+    /// another window already shows it.
+    pub(crate) fn open(
+        &self,
+        state: AppState,
+        review: ReviewState,
+        backend: &Backend,
+        source: super::ItemOpen,
+    ) {
+        match self {
+            Row::Thread(thread) => super::notifications::open_thread(state, backend, thread),
+            Row::Item(item) => super::open_item(state, review, backend, item, source),
+            Row::Hit(hit) => {
+                super::browse::open_hit(state, backend, &hit.repo, hit.kind, hit.number)
+            }
+        }
+    }
+
     fn key(&self) -> String {
         match self {
             Row::Thread(thread) => format!("thread:{}", thread.id),
@@ -705,13 +740,7 @@ pub(crate) fn step(
         return false;
     };
     state.stepped_to.set(Some(row.key()));
-    match row {
-        Row::Thread(thread) => crate::ui::notifications::open_thread(state, backend, thread),
-        Row::Item(item) => crate::ui::open_item(state, review, backend, item),
-        Row::Hit(hit) => {
-            crate::ui::browse::open_hit(state, backend, &hit.repo, hit.kind, hit.number)
-        }
-    }
+    row.open(state, review, backend, super::ItemOpen::Row);
     true
 }
 

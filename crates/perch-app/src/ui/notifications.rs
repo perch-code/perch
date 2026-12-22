@@ -29,6 +29,7 @@ use crate::timefmt;
 use crate::ui::items::OpenItem;
 use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::nav_row;
+use crate::ui::sidebar::Row;
 use crate::ui::widgets::{icon_button, open_in_browser, sidebar_glyph};
 use perch_forge::ForgeCapabilities;
 
@@ -407,7 +408,7 @@ fn local_row(
         .on_event_cont(el::PointerLeave, move |_, _| {
             hover(state, hovered, &row_key, false)
         })
-        .right_click_menu(move || local_menu(menu_backend.clone(), &menu_item, unread))
+        .right_click_menu(move || local_menu(state, menu_backend.clone(), &menu_item, unread))
         .style(|s| nav_row::row_style(s, false));
     Container::new(row).style(nav_row::row_gutter)
 }
@@ -445,7 +446,9 @@ fn local_trailing(
                     move || local_done(&done_backend, &done_item),
                 )
                 .debug_name("mark done"),
-                nav_row::more_button(move || local_menu(menu_backend.clone(), &menu_item, unread)),
+                nav_row::more_button(move || {
+                    local_menu(state, menu_backend.clone(), &menu_item, unread)
+                }),
             ))
             .style(|s| s.items_center().flex_shrink(0.0_f32).margin_left(4.0))
             .into_any()
@@ -454,13 +457,14 @@ fn local_trailing(
     .style(|s| s.flex_shrink(0.0_f32))
 }
 
-fn local_menu(backend: Rc<Backend>, item: &Item, unread: bool) -> Menu {
+fn local_menu(state: AppState, backend: Rc<Backend>, item: &Item, unread: bool) -> Menu {
     let done_backend = backend.clone();
     let done_item = item.clone();
     let id = item.id.clone();
     let pin_backend = backend.clone();
     let pin_id = item.id.clone();
-    nav_row::pin_menu_item(Menu::new(), item.is_pinned(), move |pinned| {
+    let menu = Row::Item(Box::new(item.clone())).new_window_menu(state, Menu::new());
+    nav_row::pin_menu_item(menu.separator(), item.is_pinned(), move |pinned| {
         pin_backend.pin_item(&pin_id, pinned)
     })
     .item("Done", move |entry| {
@@ -1153,9 +1157,14 @@ fn snooze_menu(state: AppState, backend: Rc<Backend>, thread: &Thread) -> Menu {
 }
 
 fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, away: bool) -> Menu {
+    let mut menu = Menu::new();
+    let inside = opens_inside(state, thread);
+    if inside {
+        menu = Row::Thread(Box::new(thread.clone())).new_window_menu(state, menu);
+    }
     if away {
         let id = thread.id.clone();
-        return Menu::new().item("Move to Inbox", move |item| {
+        return menu.item("Move to Inbox", move |item| {
             let backend = backend.clone();
             let id = id.clone();
             item.icon(SidebarIcon::Inbox)
@@ -1165,10 +1174,9 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
     let has_inbox = state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS);
     let done_backend = backend.clone();
     let done_thread = thread.clone();
-    let mut menu = Menu::new();
     // A pull request's or an issue's row starts work on it, greyed once a
     // look has found it merged or closed. Other kinds have nothing to cut.
-    if opens_inside(state, thread) {
+    if inside {
         let open = start_work::thread_open_for_work(thread);
         let thread = thread.clone();
         menu = menu
@@ -1429,6 +1437,36 @@ mod tests {
             snoozed_until: None,
             check_verdict: None,
         }
+    }
+
+    #[test]
+    fn only_rows_that_open_inside_perch_offer_a_new_window() {
+        let _root = floem::headless::TestRoot::new();
+        let state = AppState::new();
+        let backend = Rc::new(Backend::detached());
+        let offers_window = |menu: Menu| menu.outline().iter().any(|s| s == "Open in New Window");
+        for kind in [
+            SubjectKind::Issue,
+            SubjectKind::PullRequest,
+            SubjectKind::Discussion,
+        ] {
+            let inside = kind != SubjectKind::Discussion;
+            let row = thread("7", "a/b", "Fence", kind, Reason::Mention, false);
+            for away in [false, true] {
+                let menu = notification_menu(state, backend.clone(), &row, away);
+                assert_eq!(offers_window(menu), inside);
+            }
+        }
+        let item = Item::new(&"a/b".parse().unwrap(), Timestamp::now());
+        assert!(offers_window(local_menu(
+            state,
+            backend.clone(),
+            &item,
+            true
+        )));
+        let menu = crate::ui::items::item_menu(state, backend, item);
+        let open_in = menu.submenu_named("Open in").unwrap();
+        assert_eq!(open_in.outline()[0], "New Window");
     }
 
     /// The Done commands sent, and whether the pane was closed after.

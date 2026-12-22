@@ -47,38 +47,26 @@ pub(crate) const OS_MOD: Modifiers = if cfg!(target_os = "macos") {
     Modifiers::CONTROL
 };
 
-/// Open an item as a click on its row does. An archived row is restored
-/// on the way, which the backend treats as the same act.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemOpen {
+    Row,
+    NewWindow,
+    History,
+}
+
+/// An archived row is restored on the way, which the backend treats as
+/// the same act.
 pub(crate) fn open_item(
     state: AppState,
     review: ReviewState,
     backend: &Backend,
     item: &perch_core::Item,
+    source: ItemOpen,
 ) {
-    if !open_item_in_window(state, review, backend, item) {
+    if source != ItemOpen::NewWindow
+        && crate::windows::raise_holding(state, &item.id, backend.window())
+    {
         return;
-    }
-    if let Some(subject) = &item.subject {
-        crate::review::notified::follow_subject(
-            state,
-            subject.repo(),
-            subject.kind(),
-            subject.number(),
-        );
-    }
-}
-
-/// Back and Forward open the same item as its row, but already have a
-/// place to go to even if the item has new activity.
-fn open_item_in_window(
-    state: AppState,
-    review: ReviewState,
-    backend: &Backend,
-    item: &perch_core::Item,
-) -> bool {
-    // An item open in another window is looked at there.
-    if crate::windows::raise_holding(state, &item.id, backend.window()) {
-        return false;
     }
     state.pending_agent_navigation.set(None);
     state.agent_archived_owner.set(None);
@@ -99,7 +87,17 @@ fn open_item_in_window(
         backend.open_item(&item.id)
     };
     state.begin_item_review(review, message, &item.id, navigation_id);
-    true
+    // Back and Forward already have a place to go to.
+    if source != ItemOpen::History {
+        if let Some(subject) = &item.subject {
+            crate::review::notified::follow_subject(
+                state,
+                subject.repo(),
+                subject.kind(),
+                subject.number(),
+            );
+        }
+    }
 }
 
 pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
@@ -112,7 +110,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     // Opening from the sidebar.
     let open_item: items::OpenItem = Rc::new({
         let backend = backend.clone();
-        move |item: &perch_core::Item| open_item(state, review, &backend, item)
+        move |item: &perch_core::Item| open_item(state, review, &backend, item, ItemOpen::Row)
     });
     let panel_backend = backend.clone();
     let panel_open = open_item.clone();

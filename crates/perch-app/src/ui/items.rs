@@ -477,9 +477,11 @@ pub fn item_menu(state: AppState, backend: Rc<Backend>, item: Item) -> Menu {
     let mut menu = Menu::new().submenu("Open in", {
         let path = path.clone();
         let web_url = web_url.clone();
+        let row = super::sidebar::Row::Item(Box::new(item.clone()));
         move |sub| {
             let (reveal, terminal, copy) = (path.clone(), path.clone(), path.clone());
             sub.icon(SidebarIcon::ArrowUpRight)
+                .item("New Window", |entry| row.new_window_entry(state, entry))
                 .item(forge_label, {
                     let url = web_url.clone();
                     move |i| {

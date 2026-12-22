@@ -474,6 +474,13 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
             r#"<path d="M4.5 11.5 L11.5 4.5 M5.8 4.5 H11.5 V10.2" fill="none" stroke="{c}"
                      stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>"#
         ),
+        SidebarIcon::NewWindow => format!(
+            r#"<rect x="5" y="2" width="9" height="8.5" rx="1.4" fill="none" stroke="{c}"
+                     stroke-width="1.15"/>
+               <path d="M5 4.7 H14 M3 5.5 A1.4 1.4 0 0 0 2 6.85 V12.5 A1.4 1.4 0 0 0 3.4 13.9
+                        H9.6 A1.4 1.4 0 0 0 11 12.5" fill="none" stroke="{c}"
+                     stroke-width="1.15" stroke-linecap="round"/>"#
+        ),
         // A cog round a hub: one outline, six flat-topped teeth on the rim
         // (tips on r6.9, roots on r4.9). Separate spokes on a ring read as a
         // ship's wheel at 16px. Settings.
@@ -1038,6 +1045,8 @@ pub enum SidebarIcon {
     Suggest,
     /// An arrow up and to the right: open somewhere else.
     ArrowUpRight,
+    /// Two overlapping windows.
+    NewWindow,
     /// Two sliders: the menu of how a file is shown.
     View,
     /// A prompt and a cursor in a window: a terminal.
@@ -1086,7 +1095,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 98] = [
+    pub const ALL: [SidebarIcon; 99] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -1103,6 +1112,7 @@ impl SidebarIcon {
         SidebarIcon::File,
         SidebarIcon::Clock,
         SidebarIcon::ArrowUpRight,
+        SidebarIcon::NewWindow,
         SidebarIcon::Terminal,
         SidebarIcon::Unread,
         SidebarIcon::Archive,

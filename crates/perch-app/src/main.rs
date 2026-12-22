@@ -182,7 +182,7 @@ fn launch_hooks(
             .rsplit_once(':')
             .and_then(|(repo, branch)| Some((repo.parse::<perch_core::RepoKey>().ok()?, branch)))
         {
-            state.pending_restore.set(None);
+            state.initial_open.set(None);
             let branch = branch.to_string();
             let backend = backend.clone();
             floem::reactive::Effect::new(move |opened: Option<bool>| {

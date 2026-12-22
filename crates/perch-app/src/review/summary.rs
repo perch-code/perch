@@ -974,7 +974,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                     let name = item.title().to_string();
                     let open = move || {
                         close_details(state, false);
-                        crate::ui::open_item(app, state, &backend, &item);
+                        crate::ui::open_item(app, state, &backend, &item, crate::ui::ItemOpen::Row);
                     };
                     chip(name, theme::badge_bg, theme::fg_muted, Some(Rc::new(open)))
                 })

@@ -44,7 +44,7 @@ fn open(state: AppState, review: ReviewState, backend: &Backend, place: Place) -
         return false;
     };
     review.travel_to(place, |_| {
-        super::open_item_in_window(state, review, backend, &item);
+        super::open_item(state, review, backend, &item, super::ItemOpen::History);
     });
     true
 }

@@ -72,6 +72,11 @@ Issues, PRs, and merge requests with an item number open inside Perch.
 Other notifications open in the browser on the owning forge. Perch uses the
 repository page when it has no link to the specific activity.
 
+To keep your current view open, right-click an **Inbox** or **Browse** row
+and choose **Open in New Window**. In **Worktrees**, choose **Open in ›
+New Window**. The new Perch window uses the same environment. Browser-only
+notifications don’t offer this command.
+
 ### The sidebar's filter menus
 
 Use the filter beside the search box to choose a view, repository, state, or sort order.

@@ -375,6 +375,10 @@ fn search_row(
     Container::new(row).style(nav_row::row_gutter)
 }
 
+fn opens_inside(state: AppState, repo: &perch_core::RepoKey, kind: ItemKind) -> bool {
+    kind != ItemKind::Issue || state.repo_supports(repo, perch_forge::ForgeCapabilities::ISSUES)
+}
+
 /// Open a result, as a click on its row does.
 pub(crate) fn open_hit(
     state: AppState,
@@ -383,8 +387,7 @@ pub(crate) fn open_hit(
     kind: ItemKind,
     number: u64,
 ) {
-    if kind == ItemKind::Issue && !state.repo_supports(repo, perch_forge::ForgeCapabilities::ISSUES)
-    {
+    if !opens_inside(state, repo, kind) {
         if let Some(url) = state.subject_web_url(repo, kind, number) {
             open_in_browser(&url);
         }
@@ -450,6 +453,10 @@ fn search_menu(
                     .action(move || backend.restore_notification(&id))
             })
             .separator();
+    }
+    if opens_inside(state, repo, kind) {
+        let hit = perch_core::SubjectKey::new(repo.clone(), kind, number);
+        menu = super::sidebar::Row::Hit(hit).new_window_menu(state, menu);
     }
     let url = url.to_string();
     menu.item(
@@ -712,15 +719,25 @@ mod tests {
             )
         };
 
-        assert_eq!(menu(1).outline(), ["Done", "—", "Open on GitHub"]);
+        assert_eq!(
+            menu(1).outline(),
+            ["Done", "—", "Open in New Window", "Open on GitHub"]
+        );
         menu(1).choose("Done");
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::DoneNotification { thread_id, shown_at })
                 if thread_id == "10" && shown_at == thread("10", 1).updated_at
         ));
-        assert_eq!(menu(4).outline(), ["Open on GitHub"], "no notification");
-        assert_eq!(menu(2).outline(), ["Move to Inbox", "—", "Open on GitHub"]);
+        assert_eq!(
+            menu(4).outline(),
+            ["Open in New Window", "Open on GitHub"],
+            "no notification"
+        );
+        assert_eq!(
+            menu(2).outline(),
+            ["Move to Inbox", "—", "Open in New Window", "Open on GitHub"]
+        );
         menu(2).choose("Move to Inbox");
         menu(3).choose("Move to Inbox");
         let restored: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
