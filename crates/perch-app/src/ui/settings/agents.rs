@@ -733,17 +733,10 @@ fn concurrent_runs(page: &Page, backend: AgentBackend) -> Row {
             )
         }
     };
-    let description = match backend {
-        AgentBackend::Gemini => {
-            "How many Gemini runs go at the same time. Defaults to 1 so Perch does not run agy \
-             in parallel unless you raise it."
-                .to_string()
-        }
-        _ => format!(
-            "How many {} runs go at the same time. The rest wait their turn.",
-            title(backend)
-        ),
-    };
+    let description = format!(
+        "How many {} runs go at the same time. The rest wait their turn.",
+        title(backend)
+    );
     Row::new(
         format!("{}-runs", slug(backend)),
         "Runs at once",

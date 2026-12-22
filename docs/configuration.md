@@ -70,7 +70,7 @@ Input shortcut, set `dictation` in `[keybindings]`. Its default is
 | `[agent.gemini] binary` | `"agy"` | Antigravity CLI executable, a name on `PATH` or a path |
 | `[agent.gemini] effort` | `"high"` | Gemini's default effort |
 | `[agent.gemini] models` | `agy`'s own list | Gemini models the picker offers |
-| `[agent.gemini] max_concurrent_runs` | `1` | Maximum simultaneous Gemini (`agy`) runs |
+| `[agent.gemini] max_concurrent_runs` | `4` | Maximum simultaneous Gemini (`agy`) runs |
 | `[agent.gemini] sandbox` | `true` | Run Gemini (`agy`) print-mode commands in its terminal sandbox. See [Without the agent sandbox](reference.md#without-the-agent-sandbox). |
 | `[agent.opencode] binary` | `"opencode"` | OpenCode 2.3.0+ executable, a name on `PATH` or a path |
 | `[agent.opencode] effort` | `"high"` | OpenCode's default effort |

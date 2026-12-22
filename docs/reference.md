@@ -1245,8 +1245,8 @@ the item’s details popover on either tab.
 Switching items leaves it running.
 
 Each agent has its own concurrency limit and starts queued runs in order. By
-default, Claude Code, Codex, and OpenCode run up to four at a time, and Gemini
-runs one at a time. A queued run for one agent never holds back other agents.
+default, each agent runs up to four at a time. A queued run for one agent never
+holds back other agents.
 Stopping a run ends its processes. Quitting the local engine ends the runs it
 owns. After an unexpected exit, unfinished runs appear as **Interrupted**. You
 can retry them yourself.
@@ -1274,7 +1274,7 @@ sandbox = true
 binary = "agy"
 effort = "high"
 models = ["gemini-4-carbon"]   # omit to use agy's own model catalog
-max_concurrent_runs = 1
+max_concurrent_runs = 4
 sandbox = true
 
 [agent.opencode]

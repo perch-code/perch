@@ -1177,7 +1177,7 @@ pub struct RawGeminiConfig {
     pub effort: String,
     #[serde(default)]
     pub models: Vec<String>,
-    #[serde(default = "default_gemini_max_concurrent_runs")]
+    #[serde(default = "default_max_concurrent_runs")]
     pub max_concurrent_runs: usize,
     #[serde(default = "default_sandbox")]
     pub sandbox: bool,
@@ -1195,7 +1195,7 @@ impl Default for RawGeminiConfig {
             binary: default_gemini_binary(),
             effort: default_effort(),
             models: Vec::new(),
-            max_concurrent_runs: default_gemini_max_concurrent_runs(),
+            max_concurrent_runs: default_max_concurrent_runs(),
             sandbox: default_sandbox(),
             env_passthrough: Vec::new(),
             env: BTreeMap::new(),
@@ -1535,9 +1535,8 @@ pub struct GeminiConfig {
     /// offered.
     #[serde(default)]
     pub models: Vec<String>,
-    /// Maximum top-level Gemini (`agy`) processes. Defaults to 1 so Perch
-    /// does not run `agy` in parallel unless configured to.
-    #[serde(default = "default_gemini_max_concurrent_runs")]
+    /// Maximum top-level Gemini (`agy`) processes.
+    #[serde(default = "default_max_concurrent_runs")]
     pub max_concurrent_runs: usize,
     /// Whether Gemini's (`agy`) print-mode commands run in its terminal
     /// sandbox. On unless the file says `false`, for a machine that is
@@ -1661,9 +1660,6 @@ fn default_models() -> Vec<String> {
 fn default_max_concurrent_runs() -> usize {
     4
 }
-fn default_gemini_max_concurrent_runs() -> usize {
-    1
-}
 fn default_sandbox() -> bool {
     true
 }
@@ -1702,7 +1698,7 @@ impl Default for GeminiConfig {
             binary_version: None,
             effort: default_effort(),
             models: Vec::new(),
-            max_concurrent_runs: default_gemini_max_concurrent_runs(),
+            max_concurrent_runs: default_max_concurrent_runs(),
             sandbox: default_sandbox(),
             efforts: BTreeMap::new(),
             env_passthrough: Vec::new(),
@@ -4635,6 +4631,9 @@ network = ["index.crates.io"]
         assert_eq!(c.agent.effort, "high");
         assert_eq!(c.agent.models, vec!["fable", "opus", "sonnet", "haiku"]);
         assert_eq!(c.agent.max_concurrent_runs, 4);
+        assert_eq!(c.agent.codex.max_concurrent_runs, 4);
+        assert_eq!(c.agent.gemini.max_concurrent_runs, 4);
+        assert_eq!(c.agent.opencode.max_concurrent_runs, 4);
         let c = Config::parse(
             "[agent]\nbinary = \"/opt/claude\"\neffort = \"low\"\nmax_concurrent_runs = 7",
         )
@@ -4754,6 +4753,8 @@ network = ["index.crates.io"]
         assert!(!agent.effort_supported("gemini-4-carbon", "max"));
         assert!(!agent.effort_supported("gemini-pro-orchestrator", "medium"));
         assert_eq!(AgentConfig::default().gemini.binary, "agy");
+        assert_eq!(AgentConfig::default().gemini.max_concurrent_runs, 4);
+        assert_eq!(c.agent.gemini.max_concurrent_runs, 4);
     }
 
     #[test]

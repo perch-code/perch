@@ -95,7 +95,7 @@
 <p>Press <code>Cmd-Shift-A</code> or open the Agents button in the top bar to see runs across all items. An amber dot means a run needs your answer. Active runs appear first. The clock on the right shows how long a run has been active or how recently it finished. Hover over a shortened prompt to read the rest.</p>
 <p>Choose the open item's number or <b>This worktree</b> to see only its runs and reviews. <b>All items</b> also shows active runs and up to 15 recent completions elsewhere. Use Left and Right to switch scopes, Up and Down to select a run, Enter to open it, and Escape to dismiss the list.</p>
 <p>Click the repository and number (or worktree name) in the window bar to open the item’s details popover on either tab. <b>View</b> in a completion notice and <b>Full log</b> in Review also open a run. Switching items leaves it running.</p>
-<p>Each agent has its own concurrency limit and starts queued runs in order. By default, Claude Code, Codex, and OpenCode run up to four at a time, and Gemini runs one at a time. A queued run for one agent never holds back other agents. Stopping a run ends its processes. Quitting the local engine ends the runs it owns. After an unexpected exit, unfinished runs appear as <b>Interrupted</b>. You can retry them yourself.</p>
+<p>Each agent has its own concurrency limit and starts queued runs in order. By default, each agent runs up to four at a time. A queued run for one agent never holds back other agents. Stopping a run ends its processes. Quitting the local engine ends the runs it owns. After an unexpected exit, unfinished runs appear as <b>Interrupted</b>. You can retry them yourself.</p>
 <p>Perch finds installed agent CLIs automatically. Set only the options you want to change.</p>
 <pre><code>[agent]
 binary = &quot;claude&quot;
@@ -116,7 +116,7 @@ sandbox = true
 binary = &quot;agy&quot;
 effort = &quot;high&quot;
 models = [&quot;gemini-4-carbon&quot;]   # omit to use agy&#x27;s own model catalog
-max_concurrent_runs = 1
+max_concurrent_runs = 4
 sandbox = true
 
 [agent.opencode]
