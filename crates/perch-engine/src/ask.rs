@@ -195,6 +195,11 @@ pub fn apply_run_event(
                 run.steps.insert(tail, step);
             }
         }
+        RunEvent::ApprovalsChanged(Ok(approvals)) => {
+            run.approvals = Some(*approvals);
+            add_step(run, RunStep::approvals_changed(*approvals));
+        }
+        RunEvent::ApprovalsChanged(Err(_)) => {}
         // The tool call that carried it is already a step.
         RunEvent::Progress { .. } | RunEvent::Report { .. } | RunEvent::Approval { .. } => {}
     }

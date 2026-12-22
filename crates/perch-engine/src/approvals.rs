@@ -54,10 +54,10 @@ pub const DENIED: &str = "The reader said no.";
 /// The card's heading for a request.
 pub fn title(request: &ApprovalRequest) -> String {
     match &request.kind {
-        ApprovalKind::Host => format!("Connect to {}", request.subject),
-        ApprovalKind::Command => "Run outside the sandbox".to_string(),
-        ApprovalKind::Edit => format!("Edit {}", request.subject),
-        ApprovalKind::Tool { name } => format!("Use {name}"),
+        ApprovalKind::Host => format!("Connect to {}?", request.subject),
+        ApprovalKind::Command => "Run this command outside the sandbox?".to_string(),
+        ApprovalKind::Edit => format!("Edit {}?", request.subject),
+        ApprovalKind::Tool { name } => format!("Use {name}?"),
     }
 }
 
@@ -237,6 +237,11 @@ fn shell_words(command: &str) -> Option<Vec<Vec<String>>> {
     Some(commands)
 }
 
+/// Use the same scope for a saved tool permission and its menu label.
+fn tool_scope(request: &ApprovalRequest) -> &str {
+    request.suggestion.as_deref().unwrap_or(&request.subject)
+}
+
 /// What "Always" keeps for a request: its key and the words for it.
 pub fn always(request: &ApprovalRequest) -> (String, String) {
     match &request.kind {
@@ -259,20 +264,17 @@ pub fn always(request: &ApprovalRequest) -> (String, String) {
             ),
         ),
         ApprovalKind::Tool { name } => {
-            let what = request
-                .suggestion
-                .clone()
-                .unwrap_or_else(|| request.subject.clone());
+            let what = tool_scope(request);
             // A grant for the whole tool comes back named after the
             // tool, which would read "AskUserQuestion AskUserQuestion".
-            let label = if what == *name {
+            let label = if what == name {
                 collapse_line(name, MAX_LINE)
             } else {
                 collapse_line(
                     &format!(
                         "{} {}",
                         collapse_line(name, MAX_LINE),
-                        collapse_line(&what, MAX_LINE)
+                        collapse_line(what, MAX_LINE)
                     ),
                     MAX_LINE,
                 )
@@ -282,16 +284,17 @@ pub fn always(request: &ApprovalRequest) -> (String, String) {
     }
 }
 
-/// The Always button's words.
+/// What the saved permission covers. The menu shows its duration separately.
 pub fn always_button(request: &ApprovalRequest) -> String {
     match &request.kind {
-        ApprovalKind::Host => format!("Always allow {} here", request.subject),
-        ApprovalKind::Command if is_git_write(&request.subject) => {
-            "Always let Work commit here".to_string()
-        }
-        ApprovalKind::Command => "Always allow this command here".to_string(),
-        ApprovalKind::Edit | ApprovalKind::Tool { .. } => "Always allow this here".to_string(),
+        ApprovalKind::Command if is_git_write(&request.subject) => "Allow git add, commit and tag",
+        ApprovalKind::Command => "Allow this exact command",
+        ApprovalKind::Host => "Allow connections to this host",
+        ApprovalKind::Edit => "Allow edits to this path",
+        ApprovalKind::Tool { name } if tool_scope(request) == name => "Allow this tool",
+        ApprovalKind::Tool { .. } => "Allow matching tool requests",
     }
+    .into()
 }
 
 /// The grant that answers a request, if the repository has one.
@@ -500,15 +503,20 @@ mod tests {
     fn always_keys_on_what_the_request_is_about() {
         let host = request(ApprovalKind::Host, "example.com");
         assert_eq!(always(&host).0, "network:example.com");
-        assert_eq!(always_button(&host), "Always allow example.com here");
-        assert_eq!(title(&host), "Connect to example.com");
+        assert_eq!(always_button(&host), "Allow connections to this host");
+        assert_eq!(title(&host), "Connect to example.com?");
+
+        let edit = request(ApprovalKind::Edit, "src/lib.rs");
+        assert_eq!(always_button(&edit), "Allow edits to this path");
 
         let commit = request(ApprovalKind::Command, "git commit -m x");
         assert_eq!(always(&commit).0, "commit");
-        assert_eq!(always_button(&commit), "Always let Work commit here");
+        assert_eq!(always_button(&commit), "Allow git add, commit and tag");
 
         let command = request(ApprovalKind::Command, "cargo publish --dry-run");
         assert_eq!(always(&command).0, "command:cargo publish --dry-run");
+        assert_eq!(title(&command), "Run this command outside the sandbox?");
+        assert_eq!(always_button(&command), "Allow this exact command");
         assert_eq!(
             one_line(&command),
             "Run outside the sandbox: cargo publish --dry-run"
@@ -523,6 +531,7 @@ mod tests {
                 "Fetch docs.rs",
             )
         };
+        assert_eq!(always_button(&tool), "Allow matching tool requests");
         assert_eq!(
             always(&tool),
             (
@@ -540,6 +549,7 @@ mod tests {
                 "AskUserQuestion",
             )
         };
+        assert_eq!(always_button(&whole_tool), "Allow this tool");
         assert_eq!(
             always(&whole_tool),
             (

@@ -753,9 +753,14 @@ pub enum Command {
         base: bool,
     },
 
-    /// Who decides an item's Work requests from now on, over config.
+    /// The default for new Work runs on this item, over config.
     SetApprovals {
         item_id: String,
+        approvals: perch_core::Approvals,
+    },
+    /// Change the permissions of one running Work agent.
+    SetRunApprovals {
+        run_id: String,
         approvals: perch_core::Approvals,
     },
     StopSummary {
@@ -1036,7 +1041,7 @@ pub struct ApprovalView {
     pub command: Option<String>,
     /// The agent's reason.
     pub detail: Option<String>,
-    /// The Always button's words.
+    /// The menu label for saving this permission in the repository.
     pub always: String,
 }
 
@@ -1064,6 +1069,8 @@ static ASKINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Settle {
     Answered(ApprovalAnswer),
+    /// The reader switched the whole run to Allow all.
+    AllowAll,
     /// Nobody answered in this long.
     TimedOut(Duration),
     RunEnded,
@@ -1140,9 +1147,8 @@ impl LastRun {
     }
 }
 
-/// Who decides a Work run's requests: config.toml's level for each
-/// repository, and the reader's pick for an item, which stands over it
-/// until Perch quits.
+/// Defaults for new Work runs. The reader's pick for an item overrides
+/// its repository's configured level until Perch quits.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkApprovals {
     pub config: perch_core::ApprovalsTable,
@@ -4279,6 +4285,13 @@ impl Backend {
         });
     }
 
+    pub fn set_run_approvals(&self, run_id: &str, approvals: perch_core::Approvals) {
+        let _ = self.commands.send(Command::SetRunApprovals {
+            run_id: run_id.to_string(),
+            approvals,
+        });
+    }
+
     pub fn stop_summary(&self, item_id: &str) {
         let _ = self.commands.send(Command::StopSummary {
             item_id: item_id.to_string(),
@@ -6311,6 +6324,9 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 }
                 ctx.send_work_approvals();
             }
+            Command::SetRunApprovals { run_id, approvals } => {
+                ctx.runs.set_approvals(&run_id, approvals);
+            }
             Command::StopSummary { item_id } => description_rewrite::stop(&ctx, &item_id),
             Command::RestartSummary { item_id } => {
                 description_rewrite::restart_stopped(&ctx, &item_id);
@@ -7987,8 +8003,7 @@ struct Ctx {
     /// say: the default for how this engine lives (see
     /// `approvals::timeout`).
     approval_timeout: Duration,
-    /// Who the reader picked to decide each item's Work requests, by item
-    /// id, over config. Kept until Perch quits.
+    /// The reader's defaults for new Work runs by item ID, kept until quit.
     approval_picks: Arc<std::sync::Mutex<std::collections::HashMap<String, perch_core::Approvals>>>,
     /// GitHub's inbox as the last successful poll saw it. This is distinct
     /// from durable items and remains usable when the SQLite cache cannot
@@ -8122,7 +8137,7 @@ impl Ctx {
     }
 
     /// The config as it is now.
-    /// Who decides Work requests, config's levels and the reader's picks.
+    /// Defaults for new Work runs from config and the reader's picks.
     fn work_approvals(&self) -> WorkApprovals {
         WorkApprovals {
             config: self.config().approvals_table(),
@@ -8132,15 +8147,6 @@ impl Ctx {
                 .map(|picks| picks.clone())
                 .unwrap_or_default(),
         }
-    }
-
-    /// Who decides a Work request on an item: the reader's pick for it,
-    /// else config's for its repository.
-    fn approvals_for(&self, item_id: &str, repo: Option<&RepoKey>) -> perch_core::Approvals {
-        let approvals = self.work_approvals();
-        approvals.items.get(item_id).copied().unwrap_or_else(|| {
-            repo.map_or(approvals.config.default, |r| approvals.config.for_repo(r))
-        })
     }
 
     /// How long a request asked now waits: `[work] approval_timeout_mins`,
@@ -23465,14 +23471,10 @@ async fn ask_as(
     .await;
 }
 
-/// A Work run asks. An item set to Allow all (`approvals = "never"`, or
-/// the reader's pick), or a grant of its repository's that covers the
-/// request, answers it at once; otherwise the reader is asked, and the
-/// request is denied if they have not answered in `approval_timeout`.
-/// The setting is read now, not when the run started, so turning it on
-/// or off holds for the next request. `nested` is the worktree and the
-/// `.git`s below its top as the run started, and `sandboxed` whether
-/// Claude Code's sandbox was on for it.
+/// Permission changes and requests arrive on the same stream. Check this
+/// run's level, then repository grants, before asking the reader.
+/// `nested` is the worktree and its nested repositories at startup.
+/// `sandboxed` says whether Claude Code's sandbox was on for this run.
 #[allow(clippy::too_many_arguments)]
 async fn on_approval(
     ctx: &Ctx,
@@ -23485,13 +23487,8 @@ async fn on_approval(
     nested: Option<(&Path, &crate::nested_git::Nested)>,
     sandboxed: bool,
 ) {
-    let repo = ctx.item(item_id).map(|item| item.repo);
-    let grants = repo
-        .as_ref()
-        .and_then(|repo| ctx.with_cache(|c| c.grants_for(repo)).and_then(Result::ok))
-        .unwrap_or_default();
     let line = crate::approvals::one_line(request);
-    if ctx.approvals_for(item_id, repo.as_ref()) == perch_core::Approvals::Never {
+    if run.approvals == Some(perch_core::Approvals::Never) {
         handle.answer(id, perch_agent::Decision::Allow);
         record_approval_step(
             ctx,
@@ -23502,6 +23499,11 @@ async fn on_approval(
         );
         return;
     }
+    let repo = ctx.item(item_id).map(|item| item.repo);
+    let grants = repo
+        .as_ref()
+        .and_then(|repo| ctx.with_cache(|c| c.grants_for(repo)).and_then(Result::ok))
+        .unwrap_or_default();
     let covered = crate::approvals::covering(&grants, request).is_some();
     let git_write = matches!(request.kind, perch_agent::ApprovalKind::Command)
         && crate::approvals::is_git_write(&request.subject);
@@ -23642,6 +23644,30 @@ async fn nested_since(nested: Option<(&Path, &crate::nested_git::Nested)>) -> Op
     .unwrap_or_else(|_| Some(NOT_LOOKED.to_string()))
 }
 
+/// Settle the cards of this run only. Its event loop won't publish another
+/// one until this returns. A concurrent answer or timeout can win once.
+async fn settle_run_approvals(ctx: &Ctx, run_id: &str, how: Settle) -> bool {
+    let mut waiting: Vec<_> = ctx
+        .approvals
+        .lock()
+        .map(|pending| {
+            pending
+                .values()
+                .filter(|p| p.view.run_id == run_id)
+                .map(|p| (p.asking, p.view.id.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if waiting.is_empty() {
+        return false;
+    }
+    waiting.sort_unstable();
+    for (asking, id) in waiting {
+        settle(ctx, run_id, &id, how, Some(asking)).await;
+    }
+    true
+}
+
 /// Answer a request, once: by the reader, by a timeout, or because its
 /// run ended. A request already settled is left alone.
 async fn settle_approval(ctx: &Ctx, run_id: &str, id: &str, how: Settle) {
@@ -23674,6 +23700,11 @@ async fn settle(ctx: &Ctx, run_id: &str, id: &str, how: Settle, only: Option<u64
         settled
     };
     let (decision, ok, summary) = match how {
+        Settle::AllowAll => (
+            Some(perch_agent::Decision::Allow),
+            true,
+            "Allowed for this run".to_string(),
+        ),
         Settle::Answered(ApprovalAnswer::Once) => (
             Some(perch_agent::Decision::Allow),
             true,
@@ -23962,7 +23993,7 @@ fn work_setup(
         .with_cache(|c| c.grants_for(&item.repo))
         .and_then(Result::ok)
         .unwrap_or_default();
-    let approvals = ctx.approvals_for(&item.id, Some(&item.repo));
+    let approvals = ctx.work_approvals().for_item(&item.id, &item.repo);
     let grant = perch_agent::WorkGrant {
         write: repo.map(|r| r.work.write_paths()).unwrap_or_default(),
         network: repo.map(|r| r.work.network.clone()).unwrap_or_default(),
@@ -24703,6 +24734,22 @@ async fn execute_question(
     let mut persistence_error = None;
     while let Some(event) = rx.recv().await {
         event_index += 1;
+        if let perch_agent::RunEvent::ApprovalsChanged(result) = &event {
+            match result {
+                Err(message) => {
+                    let views = ctx.views_for(&item_id);
+                    if views.is_empty() {
+                        ctx.notice(message.clone());
+                    }
+                    for view in views {
+                        view.notice(message.clone());
+                    }
+                    continue;
+                }
+                Ok(level) if run.mode != RunMode::Work || run.approvals == Some(*level) => continue,
+                Ok(_) => {}
+            }
+        }
         if let perch_agent::RunEvent::Approval { id, request } = &event {
             if persistence_error.is_none() {
                 let nested = nested_before
@@ -24753,11 +24800,23 @@ async fn execute_question(
                     let _ = ctx.events.send(Event::AgentRunUpdated {
                         run: Box::new(run.clone()),
                     });
+                    let allow_all = matches!(
+                        event,
+                        perch_agent::RunEvent::ApprovalsChanged(Ok(perch_core::Approvals::Never))
+                    );
                     let _ = ctx.events.send(Event::AgentStep {
                         run_id: run.id.clone(),
                         thread_id: thread.id.clone(),
                         event,
                     });
+                    if allow_all
+                        && run.status == RunStatus::Running
+                        && settle_run_approvals(ctx, &run.id, Settle::AllowAll).await
+                    {
+                        // Reopened threads can already show the pending
+                        // approval steps. Replace them with the settled ones.
+                        ctx.send_threads(&item_id);
+                    }
                 }
                 Err(error) => {
                     let message = format!("Could not save agent activity: {error}");
@@ -24775,20 +24834,7 @@ async fn execute_question(
         follow.abort();
     }
     // A request still waiting has nobody left to answer.
-    let waiting: Vec<String> = ctx
-        .approvals
-        .lock()
-        .map(|pending| {
-            pending
-                .keys()
-                .filter(|(owner, _)| owner == &run.id)
-                .map(|(_, id)| id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    for id in waiting {
-        settle_approval(ctx, &run.id, &id, Settle::RunEnded).await;
-    }
+    settle_run_approvals(ctx, &run.id, Settle::RunEnded).await;
     // And as it leaves it, however it ended.
     if run.mode == RunMode::Work {
         record_work(ctx, &run, WorkSide::After).await;
@@ -35919,8 +35965,8 @@ read eof || true
             _ => None,
         })
         .await;
-        assert_eq!(view.title, "Connect to example.com");
-        assert_eq!(view.always, "Always allow example.com here");
+        assert_eq!(view.title, "Connect to example.com?");
+        assert_eq!(view.always, "Allow connections to this host");
         assert_eq!(view.item_id, item.id);
         settle_approval(
             &ctx,
@@ -35973,6 +36019,158 @@ read eof || true
         ] {
             assert!(steps.iter().any(|s| s == want), "{want} in {steps:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn changing_gemini_permissions_settles_this_run_and_can_be_reversed() {
+        use perch_core::Approvals;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let agy = dir.path().join("agy");
+        // Two requests already waiting, one more after they're allowed,
+        // and a fourth on the reader's steer, all in the same ACP session.
+        std::fs::write(&agy, r#"#!/bin/sh
+set -e
+read -r init
+echo '{"id":1,"result":{}}'
+read -r session
+echo '{"id":2,"result":{"sessionId":"s"}}'
+read -r model
+echo '{"id":3,"result":{"configOptions":[]}}'
+read -r mode
+echo '{"id":5,"result":{}}'
+read -r prompt
+ask_perch() {
+    printf '{"id":"%s","method":"session/request_permission","params":{"toolCall":{"kind":"execute","name":"run_command","rawInput":{"CommandLine":"git log -%s"}},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}\n' "$1" "$1"
+}
+expect_allow() {
+    read -r answer
+    case "$answer" in *'"optionId":"yes"'*) ;; *) exit 1 ;; esac
+}
+ask_perch 1
+ask_perch 2
+expect_allow
+expect_allow
+ask_perch 3
+expect_allow
+read -r steer
+ask_perch 4
+expect_allow
+echo '{"id":101,"result":{"stopReason":"end_turn"}}'
+echo '{"id":100,"result":{"stopReason":"end_turn"}}'
+"#).unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = Config::default();
+        config.agent.gemini.binary = agy.to_string_lossy().into_owned();
+        config.agent.gemini.models = vec!["neon".into()];
+        ctx.config = Arc::new(std::sync::RwLock::new(Arc::new(config)));
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        let item = work_branch(&ctx, &worktree);
+        let running = tokio::spawn({
+            let (ctx, id) = (ctx.clone(), item.id.clone());
+            async move {
+                ask(
+                    &ctx,
+                    id,
+                    None,
+                    None,
+                    "Check it".into(),
+                    perch_agent::Backend::Gemini,
+                    "neon".into(),
+                    perch_agent::Effort::Medium,
+                    RunMode::Work,
+                )
+                .await
+            }
+        });
+        let request = |e| match e {
+            Event::ApprovalRequested(view) => Some(view),
+            _ => None,
+        };
+        let first = next_event(&received, request).await;
+        let second = next_event(&received, request).await;
+        let id = &first.run_id;
+        assert_eq!(second.run_id, *id);
+        ctx.runs.set_approvals("other", Approvals::Never);
+        assert_eq!(ctx.approvals.lock().unwrap().len(), 2);
+        ctx.runs.set_approvals(id, Approvals::Never);
+        let mut settled = Vec::new();
+        let mut refreshed = false;
+        next_event(&received, |e| match e {
+            Event::ApprovalSettled { approval_id, .. } => {
+                settled.push(approval_id);
+                None
+            }
+            Event::ApprovalRequested(view) => panic!("asked under Allow all: {view:?}"),
+            Event::CommentThreads { threads, .. } => {
+                refreshed = threads
+                    .iter()
+                    .flat_map(|t| &t.messages)
+                    .filter_map(|m| m.run.as_ref())
+                    .any(|run| {
+                        run.id == *id
+                            && run.approvals == Some(Approvals::Never)
+                            && !run
+                                .steps
+                                .iter()
+                                .any(|s| s.pending && s.summary.starts_with("Asked:"))
+                    });
+                None
+            }
+            Event::AgentRunUpdated { run }
+                if run
+                    .steps
+                    .iter()
+                    .any(|s| s.summary.starts_with("Allowed without asking")) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(settled, ["1", "2"]);
+        assert!(refreshed, "open threads no longer show waiting steps");
+        assert_eq!(ctx.runs.load(id).unwrap().approvals, Some(Approvals::Never));
+        assert_eq!(
+            ctx.work_approvals().for_item(&item.id, &item.repo),
+            Approvals::Auto
+        );
+        assert!(ctx.approvals.lock().unwrap().is_empty());
+        // Even a new Allow all default for the item must not override Ask me.
+        ctx.approval_picks
+            .lock()
+            .unwrap()
+            .insert(item.id.clone(), Approvals::Never);
+        ctx.runs.set_approvals(id, Approvals::Ask);
+        steer_run(&ctx, id, "Again".into());
+        let last = next_event(&received, request).await;
+        assert_eq!(last.id, "4");
+        assert_eq!(last.run_id, *id);
+        settle_approval(&ctx, id, &last.id, Settle::Answered(ApprovalAnswer::Once)).await;
+        running.await.unwrap();
+        ctx.runs.set_approvals(id, Approvals::Never);
+        let run = ctx.runs.load(id).unwrap();
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+        assert_eq!(run.approvals, Some(Approvals::Ask));
+        assert!(run
+            .steps
+            .contains(&perch_core::RunStep::approvals_changed(Approvals::Never)));
+        assert_eq!(
+            run.steps
+                .iter()
+                .filter(|s| s.summary.starts_with("Allowed for this run"))
+                .count(),
+            2
+        );
+        assert!(!run.steps.iter().any(|s| s.pending));
+        assert!(ctx
+            .with_cache(|c| c.grants_for(&item.repo))
+            .unwrap()
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -36307,7 +36505,7 @@ read eof || true
         let item = work_branch(&ctx, &worktree);
         let ab: RepoKey = "a/b".parse().unwrap();
         assert_eq!(
-            ctx.approvals_for(&item.id, Some(&ab)),
+            ctx.work_approvals().for_item(&item.id, &ab),
             perch_core::Approvals::Never
         );
 
@@ -36350,7 +36548,7 @@ read eof || true
 
         // Another item in the repository keeps config's level.
         assert_eq!(
-            ctx.approvals_for("another", Some(&ab)),
+            ctx.work_approvals().for_item("another", &ab),
             perch_core::Approvals::Never
         );
     }

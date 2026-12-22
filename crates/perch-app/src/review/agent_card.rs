@@ -10,29 +10,23 @@ use floem::AnyView;
 use perch_core::RunRecord;
 
 use crate::icons::SidebarIcon;
-use crate::review::model::ReviewState;
 use crate::review::threads::{
-    agent_avatar, live_permission, model_name, reported_or_requested, run_backend, LiveRun,
+    agent_avatar, model_name, reported_or_requested, run_backend, run_permission, LiveRun,
     RunPermission,
 };
-use crate::state::AppState;
 use crate::theme;
 use crate::ui::profile_card::{card_line, card_names, card_text, with_card};
 
 const FACE: f64 = 40.0;
 
 /// `view` with the card of the agent `run` that wrote the message.
-pub fn with_agent_card<V: IntoView + 'static>(
-    view: V,
-    app: AppState,
-    state: ReviewState,
-    run: LiveRun,
-) -> impl IntoView {
-    with_card(view, move || body(app, state, run.clone()))
+pub fn with_agent_card<V: IntoView + 'static>(view: V, run: LiveRun) -> impl IntoView {
+    with_card(view, move || body(run.clone()))
 }
 
-fn body(app: AppState, state: ReviewState, run: LiveRun) -> AnyView {
-    let permission = live_permission(app, state, run.clone());
+fn body(run: LiveRun) -> AnyView {
+    let permission_run = run.clone();
+    let permission = Memo::new(move |_| permission_run.with(run_permission));
     let (backend, name, model, effort) = run.with_untracked(|run| {
         let model = reported_or_requested(&run.model, &run.requested_model)
             .trim()
@@ -200,7 +194,7 @@ mod tests {
                 ..RunRecord::default()
             };
             let live = LiveRun::Fixed(std::sync::Arc::new(run));
-            let view = body(AppState::new(), ReviewState::new(), live);
+            let view = body(live);
             let mut harness = HeadlessHarness::new_with_size(root, view, 300.0, 200.0);
             harness.rebuild();
             harness.paint();

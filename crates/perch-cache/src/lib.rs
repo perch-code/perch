@@ -2250,7 +2250,7 @@ fn update_run_row(conn: &Connection, run: &RunRecord) -> Result<(), CacheError> 
          prompt_snapshot=?5, status=?6, terminal_reason=?7, cost_usd=?8, duration_ms=?9,
          usage_json=?10, error=?11, started_at=?12, ended_at=?13, final_result=?14,
          final_result_truncated=?15, latest_activity=?16, last_event_sequence=?17,
-         work_before=?18, work_after=?19 WHERE id=?1",
+         work_before=?18, work_after=?19, approvals=?20 WHERE id=?1",
     )?;
     stmt.execute(params![
         run.id,
@@ -2272,6 +2272,7 @@ fn update_run_row(conn: &Connection, run: &RunRecord) -> Result<(), CacheError> 
         run.last_event_sequence as i64,
         run.work_before,
         run.work_after,
+        run.approvals.map(perch_core::Approvals::name),
     ])?;
     Ok(())
 }
@@ -2390,7 +2391,7 @@ fn load_event_by_id(
 fn load_steps_on(conn: &Connection, run_id: &str) -> Result<Vec<RunStep>, CacheError> {
     let mut stmt = conn.prepare_cached(
         "SELECT payload_json FROM run_events
-         WHERE run_id=?1 AND kind IN ('text','tool_call','tool_result','legacy_step','steer','steer_landed')
+         WHERE run_id=?1 AND kind IN ('text','tool_call','tool_result','legacy_step','steer','steer_landed','approvals_changed')
          ORDER BY sequence",
     )?;
     let rows = stmt.query_map(params![run_id], |row| row.get::<_, String>(0))?;
@@ -2408,6 +2409,9 @@ fn load_steps_on(conn: &Connection, run_id: &str) -> Result<Vec<RunStep>, CacheE
                 user: false,
             }),
             RunEvent::Steer { text } => unread.push(text),
+            RunEvent::ApprovalsChanged { approvals } => {
+                steps.push(RunStep::approvals_changed(approvals));
+            }
             RunEvent::SteerLanded { text } => {
                 if let Some(at) = unread.iter().position(|t| *t == text) {
                     unread.remove(at);
@@ -2549,6 +2553,7 @@ fn apply_event_to_run(
         RunEvent::ToolCall { summary, .. } => run.latest_activity = Some(summary.clone()),
         // What the reader said is theirs, not what the agent is doing.
         RunEvent::Steer { .. } | RunEvent::SteerLanded { .. } => {}
+        RunEvent::ApprovalsChanged { approvals } => run.approvals = Some(*approvals),
         RunEvent::ToolResult { summary, .. } if !summary.is_empty() => {
             run.latest_activity = Some(summary.clone())
         }
@@ -2729,7 +2734,7 @@ fn serialize_and_truncate_event(event: &mut NewRunEvent) -> Result<String, Cache
 
 fn truncate_event_strings(event: &mut RunEvent, max: usize) {
     match event {
-        RunEvent::State { .. } | RunEvent::Usage { .. } => {}
+        RunEvent::State { .. } | RunEvent::Usage { .. } | RunEvent::ApprovalsChanged { .. } => {}
         RunEvent::Started { session_id, model } => {
             truncate_string(session_id, max);
             if let Some(model) = model {
@@ -2792,7 +2797,7 @@ fn truncate_event_strings(event: &mut RunEvent, max: usize) {
 fn sync_legacy_steps(conn: &Connection, run: &RunRecord) -> Result<(), CacheError> {
     let evented: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM run_events
-         WHERE run_id=?1 AND kind IN ('tool_call','steer','steer_landed'))",
+         WHERE run_id=?1 AND kind IN ('tool_call','steer','steer_landed','approvals_changed'))",
         params![run.id],
         |row| row.get(0),
     )?;
@@ -7089,6 +7094,7 @@ mod tests {
         let work = RunRecord {
             mode: RunMode::Work,
             approvals: Some(perch_core::Approvals::Never),
+            steps: Vec::new(),
             ..run("r-work", "t1", RunStatus::Running)
         };
         c.insert_run(&work).unwrap();
@@ -7096,6 +7102,24 @@ mod tests {
         assert_eq!(
             c.load_run("r-work").unwrap().unwrap().approvals,
             Some(perch_core::Approvals::Never)
+        );
+        c.append_run_event(
+            "r-work",
+            &event(
+                "change",
+                "2026-09-20T09:00:00Z",
+                RunEvent::ApprovalsChanged {
+                    approvals: perch_core::Approvals::Ask,
+                },
+            ),
+        )
+        .unwrap();
+        let changed = c.load_run("r-work").unwrap().unwrap();
+        assert_eq!(changed.approvals, Some(perch_core::Approvals::Ask));
+        c.update_run(&changed).unwrap();
+        assert_eq!(
+            c.load_run("r-work").unwrap().unwrap().steps,
+            [RunStep::approvals_changed(perch_core::Approvals::Ask)]
         );
         c.insert_run(&run("r-ask", "t1", RunStatus::Completed))
             .unwrap();

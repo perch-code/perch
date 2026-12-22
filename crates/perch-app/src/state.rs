@@ -2026,6 +2026,12 @@ impl AppState {
             perch_agent::RunEvent::Steered(text) => {
                 perch_core::RunEvent::SteerLanded { text: text.clone() }
             }
+            perch_agent::RunEvent::ApprovalsChanged(Ok(approvals)) => {
+                perch_core::RunEvent::ApprovalsChanged {
+                    approvals: *approvals,
+                }
+            }
+            perch_agent::RunEvent::ApprovalsChanged(Err(_)) => return,
             perch_agent::RunEvent::ToolCall {
                 id,
                 name,

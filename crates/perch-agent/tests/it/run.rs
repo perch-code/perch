@@ -741,6 +741,10 @@ read eof || true
     let binary = fake_agent(dir.path(), &body);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let run = Run::spawn(spec(binary, dir.path().to_path_buf()), tx).unwrap();
+    assert!(
+        !run.set_approvals(perch_core::Approvals::Never),
+        "a read-only question stays read-only"
+    );
 
     let events = steer_at(
         &run,

@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use perch_core::Approvals;
 use serde_json::{json, Value};
 
 use crate::codex::{command_call, failed_step, human_message, last_line, strip_shell};
@@ -85,6 +86,76 @@ pub(crate) struct Reply {
     pub more: bool,
 }
 
+impl Reply {
+    fn approvals(result: Result<Approvals, String>) -> Self {
+        Self {
+            events: vec![RunEvent::ApprovalsChanged(result)],
+            ..Self::default()
+        }
+    }
+}
+
+/// Ask me and Allow all both send requests to Perch. Only crossing the
+/// Auto-review boundary needs the CLI. Keep one change in flight, with the
+/// last choice made while it was in flight, so replies cannot race.
+struct Reviewer {
+    auto: bool,
+    pending: Option<(String, Approvals)>,
+}
+
+impl Reviewer {
+    fn new(auto: bool) -> Self {
+        Self {
+            auto,
+            pending: None,
+        }
+    }
+
+    fn change(&mut self, want: Approvals, write: impl FnOnce(&str, bool) -> String) -> Reply {
+        if let Some((_, latest)) = &mut self.pending {
+            *latest = want;
+            return Reply::default();
+        }
+        let auto = want == Approvals::Auto;
+        if auto == self.auto {
+            return Reply::approvals(Ok(want));
+        }
+        let id = perch_core::comments::new_id();
+        let line = write(&id, auto);
+        self.pending = Some((id, want));
+        // While waiting, report the confirmed reviewer and stop Allow all.
+        // This also covers a second change while the first was in flight.
+        let current = if self.auto {
+            Approvals::Auto
+        } else {
+            Approvals::Ask
+        };
+        let mut reply = Reply::approvals(Ok(current));
+        reply.writes.push(line);
+        reply
+    }
+
+    /// On success ask for the latest choice again. This either confirms
+    /// it locally or switches the CLI back if the reader changed their mind.
+    fn answered(&mut self, id: &str, applied: bool) -> Option<Result<Approvals, String>> {
+        let (pending, want) = self.pending.as_ref()?;
+        if pending != id {
+            return None;
+        }
+        let want = *want;
+        self.pending = None;
+        if applied {
+            self.auto = !self.auto;
+        } else if self.auto != (want == Approvals::Auto) {
+            return Some(Err(format!(
+                "The agent could not switch this run to {}",
+                want.label()
+            )));
+        }
+        Some(Ok(want))
+    }
+}
+
 pub(crate) enum Conversation {
     Claude(ClaudeHost),
     ClaudeReview(Box<crate::claude_review::ClaudeReview>),
@@ -129,6 +200,17 @@ impl Conversation {
         }
     }
 
+    pub fn set_approvals(&mut self, approvals: Approvals) -> Reply {
+        match self {
+            Self::Claude(c) => c.set_approvals(approvals),
+            Self::Codex(c) => c.set_approvals(approvals),
+            // Perch answers ACP requests itself. Keep the CLI in its
+            // default mode so protected edits still reach the path checks.
+            Self::Acp(_) => Reply::approvals(Ok(approvals)),
+            Self::ClaudeReview(_) | Self::Gemini(_) => Reply::default(),
+        }
+    }
+
     /// The lines that give the agent a message from the reader while it
     /// works. It lands as a `RunEvent::Steered` when the agent reads it.
     pub fn steer(&mut self, text: &str) -> Vec<String> {
@@ -159,6 +241,7 @@ impl Conversation {
 /// stdin after the last result so the process exits.
 pub(crate) struct ClaudeHost {
     prompt: String,
+    reviewer: Reviewer,
     /// Each pending request's input, sent back as `updatedInput` when
     /// it is allowed, since the CLI takes the input to run from the
     /// answer.
@@ -169,12 +252,27 @@ pub(crate) struct ClaudeHost {
 }
 
 impl ClaudeHost {
-    pub fn new(prompt: String) -> Self {
+    pub fn new(prompt: String, auto_review: bool) -> Self {
         Self {
             prompt,
+            reviewer: Reviewer::new(auto_review),
             pending: HashMap::new(),
             steers: VecDeque::new(),
         }
+    }
+
+    fn set_approvals(&mut self, approvals: Approvals) -> Reply {
+        self.reviewer.change(approvals, |id, auto| {
+            json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {
+                    "subtype": "set_permission_mode",
+                    "mode": if auto { "auto" } else { "default" }
+                },
+            })
+            .to_string()
+        })
     }
 
     fn steer(&mut self, text: &str) -> Vec<String> {
@@ -196,6 +294,22 @@ impl ClaudeHost {
 
     fn after_line(&mut self, v: &Value) -> Reply {
         match v.get("type").and_then(Value::as_str) {
+            Some("control_response") => {
+                let response = &v["response"];
+                let id = response["request_id"].as_str().unwrap_or_default();
+                let expected = if self.reviewer.auto {
+                    "default"
+                } else {
+                    "auto"
+                };
+                let applied =
+                    response["subtype"] == "success" && response["response"]["mode"] == expected;
+                match self.reviewer.answered(id, applied) {
+                    Some(Ok(want)) => self.set_approvals(want),
+                    Some(Err(error)) => Reply::approvals(Err(error)),
+                    None => Reply::default(),
+                }
+            }
             Some("control_request") => {
                 let id = str_of(v, "request_id");
                 let request = v.get("request").cloned().unwrap_or(Value::Null);
@@ -385,6 +499,9 @@ const LATER: u64 = 100;
 /// not resume an archived thread.
 pub(crate) struct CodexServer {
     thread: CodexThread,
+    reviewer: Reviewer,
+    /// The last choice made before Codex named the active turn.
+    next_approvals: Option<Approvals>,
     thread_id: String,
     /// The turn going now, once Codex has named it. A steer names it.
     turn: Option<String>,
@@ -410,6 +527,8 @@ pub(crate) struct CodexServer {
 impl CodexServer {
     pub fn new(thread: CodexThread) -> Self {
         Self {
+            reviewer: Reviewer::new(thread.reviewer.as_deref() == Some("auto_review")),
+            next_approvals: None,
             thread,
             thread_id: String::new(),
             turn: None,
@@ -429,6 +548,40 @@ impl CodexServer {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    fn set_approvals(&mut self, approvals: Approvals) -> Reply {
+        let Some(turn) = &self.turn else {
+            self.next_approvals = Some(approvals);
+            return Reply::default();
+        };
+        self.reviewer.change(approvals, |id, auto| {
+            request(
+                id,
+                "turn/settings/update",
+                json!({
+                    "threadId": self.thread_id,
+                    "turnId": turn,
+                    "approvalsReviewer": codex_reviewer(auto),
+                }),
+            )
+        })
+    }
+
+    /// Either the turn/start response or the turn/started notification
+    /// can arrive first. Flush pending input just once.
+    fn turn_started(&mut self, params: &Value) -> Reply {
+        let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) else {
+            return Reply::default();
+        };
+        self.turn = Some(id.to_string());
+        let mut reply = self
+            .next_approvals
+            .take()
+            .map(|approvals| self.set_approvals(approvals))
+            .unwrap_or_default();
+        reply.writes.extend(self.send_steers());
+        reply
     }
 
     fn steer(&mut self, text: &str) -> Vec<String> {
@@ -471,6 +624,11 @@ impl CodexServer {
         });
         if let Some(effort) = &self.thread.effort {
             params["effort"] = json!(effort);
+        }
+        // A steer can start another turn in the same run. A turn update
+        // doesn't change the thread's default or a later resumed run.
+        if id != TURN && self.thread.reviewer.is_some() {
+            params["approvalsReviewer"] = json!(codex_reviewer(self.reviewer.auto));
         }
         request(id, "turn/start", params)
     }
@@ -520,11 +678,13 @@ impl CodexServer {
     }
 
     fn opening(&mut self) -> Vec<String> {
-        vec![request(
-            INITIALIZE,
-            "initialize",
-            json!({"clientInfo": {"name": "perch", "version": env!("CARGO_PKG_VERSION")}}),
-        )]
+        let mut params =
+            json!({"clientInfo": {"name": "perch", "version": env!("CARGO_PKG_VERSION")}});
+        if self.thread.reviewer.is_some() {
+            // Required by turn/settings/update.
+            params["capabilities"] = json!({"experimentalApi": true});
+        }
+        vec![request(INITIALIZE, "initialize", params)]
     }
 
     fn thread_params(&self) -> Value {
@@ -565,6 +725,16 @@ impl CodexServer {
             return Reply::default();
         }
         // A response to one of Perch's requests.
+        if v.get("method").is_none() {
+            if let Some(id) = v["id"].as_str() {
+                let applied = v["result"]["status"] == "applied" && v.get("error").is_none();
+                return match self.reviewer.answered(id, applied) {
+                    Some(Ok(want)) => self.set_approvals(want),
+                    Some(Err(error)) => Reply::approvals(Err(error)),
+                    None => Reply::default(),
+                };
+            }
+        }
         if let Some(id) = response {
             // A thread that was never archived refuses to be unarchived;
             // the resume goes ahead either way.
@@ -624,16 +794,7 @@ impl CodexServer {
                         ..Reply::default()
                     }
                 }
-                id if id == TURN || self.later_turns.contains(&id) => {
-                    self.turn = result
-                        .pointer("/turn/id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    Reply {
-                        writes: self.send_steers(),
-                        ..Reply::default()
-                    }
-                }
+                id if id == TURN || self.later_turns.contains(&id) => self.turn_started(&result),
                 _ => Reply::default(),
             };
         }
@@ -644,15 +805,7 @@ impl CodexServer {
             return self.server_request(id, method, params);
         }
         match method {
-            "turn/started" => {
-                if let Some(turn) = params.pointer("/turn/id").and_then(Value::as_str) {
-                    self.turn = Some(turn.to_string());
-                }
-                Reply {
-                    writes: self.send_steers(),
-                    ..Reply::default()
-                }
-            }
+            "turn/started" => self.turn_started(&params),
             "item/started" => self.item_started(params.get("item").unwrap_or(&Value::Null)),
             "item/completed" => self.item_completed(params.get("item").unwrap_or(&Value::Null)),
             "thread/tokenUsage/updated" => {
@@ -706,6 +859,11 @@ impl CodexServer {
                     let id = self.later_id();
                     self.later_turns.insert(id);
                     self.sent = 1;
+                    // Ignore late acknowledgements for the old turn. The
+                    // reader's choice still applies to this run.
+                    if let Some((_, want)) = self.reviewer.pending.take() {
+                        self.next_approvals = Some(want);
+                    }
                     return Reply {
                         writes: vec![self.start_turn(id, &text)],
                         ..Reply::default()
@@ -973,7 +1131,15 @@ fn auto_review_step(params: &Value) -> Vec<RunEvent> {
     ]
 }
 
-fn request(id: u64, method: &str, params: Value) -> String {
+pub(crate) fn codex_reviewer(auto: bool) -> &'static str {
+    if auto {
+        "auto_review"
+    } else {
+        "user"
+    }
+}
+
+fn request(id: impl serde::Serialize, method: &str, params: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
 }
 
@@ -1018,7 +1184,7 @@ mod tests {
 
     #[test]
     fn claude_opens_with_initialize_and_the_prompt() {
-        let mut host = ClaudeHost::new("Do it".into());
+        let mut host = ClaudeHost::new("Do it".into(), false);
         let opening = host.opening();
         assert_eq!(opening.len(), 2);
         assert!(opening[0].contains("\"subtype\":\"initialize\""));
@@ -1027,8 +1193,135 @@ mod tests {
     }
 
     #[test]
+    fn claude_changes_the_reviewer_without_bypassing_permissions() {
+        let mut host = ClaudeHost::new("Do it".into(), true);
+        let change = host.set_approvals(Approvals::Never);
+        let request = line(&change.writes[0]);
+        assert_eq!(
+            request["request"],
+            json!({"subtype":"set_permission_mode","mode":"default"})
+        );
+        assert_eq!(
+            change.events,
+            [RunEvent::ApprovalsChanged(Ok(Approvals::Auto))]
+        );
+        let confirm = |id: &Value, mode: &str| {
+            json!({
+                "type":"control_response",
+                "response":{"request_id":id, "subtype":"success", "response":{"mode":mode}}
+            })
+        };
+        assert_eq!(
+            host.after_line(&confirm(&json!("unrelated"), "default")),
+            Reply::default()
+        );
+        let confirmed = host.after_line(&confirm(&request["request_id"], "default"));
+        assert_eq!(confirmed, Reply::approvals(Ok(Approvals::Never)));
+        assert_eq!(
+            host.set_approvals(Approvals::Ask),
+            Reply::approvals(Ok(Approvals::Ask))
+        );
+
+        let change = host.set_approvals(Approvals::Auto);
+        let request = line(&change.writes[0]);
+        assert_eq!(request["request"]["mode"], "auto");
+        // The reader changed their mind. The last pick wins, without
+        // allowing anything while waiting for Claude to switch back.
+        assert_eq!(host.set_approvals(Approvals::Never), Reply::default());
+        assert_eq!(host.set_approvals(Approvals::Ask), Reply::default());
+        let back = host.after_line(&confirm(&request["request_id"], "auto"));
+        let request = line(&back.writes[0]);
+        assert_eq!(request["request"]["mode"], "default");
+        assert_eq!(
+            back.events,
+            [RunEvent::ApprovalsChanged(Ok(Approvals::Auto))]
+        );
+        assert_eq!(
+            host.after_line(&confirm(&request["request_id"], "default")),
+            Reply::approvals(Ok(Approvals::Ask))
+        );
+    }
+
+    #[test]
+    fn codex_waits_for_the_turn_and_ignores_a_previous_turns_reply() {
+        let mut server = CodexServer::new(thread(None));
+        server.after_line(&json!({"id":THREAD,"result":{"thread":{"id":"th"}}}));
+        assert_eq!(server.set_approvals(Approvals::Never), Reply::default());
+        assert_eq!(server.set_approvals(Approvals::Auto), Reply::default());
+        let first =
+            server.after_line(&json!({"method":"turn/started","params":{"turn":{"id":"first"}}}));
+        let old = line(&first.writes[0]);
+        assert_eq!(old["params"]["approvalsReviewer"], "auto_review");
+        assert_eq!(
+            server.after_line(&json!({"id":TURN,"result":{"turn":{"id":"first"}}})),
+            Reply::default()
+        );
+        server.steer("One more thing");
+        let next = server.after_line(
+            &json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}}),
+        );
+        let second = server.after_line(
+            &json!({"id":line(&next.writes[0])["id"],"result":{"turn":{"id":"second"}}}),
+        );
+        let new = line(&second.writes[0]);
+        assert_eq!(new["params"]["turnId"], "second");
+        assert_ne!(new["id"], old["id"]);
+        let applied = |id: &Value| json!({"id":id,"result":{"status":"applied"}});
+        assert_eq!(server.after_line(&applied(&old["id"])), Reply::default());
+        assert_eq!(
+            server.after_line(&applied(&new["id"])),
+            Reply::approvals(Ok(Approvals::Auto))
+        );
+    }
+
+    #[test]
+    fn codex_changes_only_the_current_turn_and_keeps_the_reviewer_for_a_steer() {
+        let mut server = CodexServer::new(thread(None));
+        assert_eq!(
+            line(&server.opening()[0])["params"]["capabilities"]["experimentalApi"],
+            true
+        );
+        server.after_line(&json!({"id":THREAD,"result":{"thread":{"id":"th-1"}}}));
+        server.after_line(&json!({"id":TURN,"result":{"turn":{"id":"tu-1"}}}));
+        let change = server.set_approvals(Approvals::Auto);
+        let request = line(&change.writes[0]);
+        assert_eq!(request["method"], "turn/settings/update");
+        assert_eq!(
+            request["params"],
+            json!({
+                "threadId":"th-1", "turnId":"tu-1", "approvalsReviewer":"auto_review"
+            })
+        );
+        let confirmed = server.after_line(&json!({
+            "id": request["id"], "result":{"status":"applied"}
+        }));
+        assert_eq!(confirmed, Reply::approvals(Ok(Approvals::Auto)));
+        for failed in [
+            json!({"result":{"status":"targetUnavailable"}}),
+            json!({"error":{"code":-32601}}),
+        ] {
+            let request = line(&server.set_approvals(Approvals::Never).writes[0]);
+            assert_eq!(request["params"]["approvalsReviewer"], "user");
+            let mut response = failed;
+            response["id"] = request["id"].clone();
+            assert!(matches!(
+                server.after_line(&response).events.as_slice(),
+                [RunEvent::ApprovalsChanged(Err(_))]
+            ));
+        }
+        server.steer("And the docs");
+        let next = server.after_line(
+            &json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}}),
+        );
+        let turn = line(&next.writes[0]);
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["approvalsReviewer"], "auto_review");
+        assert_eq!(server.thread_params()["approvalsReviewer"], "user");
+    }
+
+    #[test]
     fn claude_requests_are_what_the_card_shows_and_answers_what_the_cli_takes() {
-        let mut host = ClaudeHost::new(String::new());
+        let mut host = ClaudeHost::new(String::new(), false);
         let network = host.after_line(&line(
             r#"{"type":"control_request","request_id":"n1","request":{"subtype":"can_use_tool","tool_name":"SandboxNetworkAccess","input":{"host":"example.com"},"description":"Allow network connection to example.com?"}}"#,
         ));
@@ -1084,7 +1377,7 @@ mod tests {
 
     #[test]
     fn claude_other_control_requests_are_refused_and_the_result_closes_stdin() {
-        let mut host = ClaudeHost::new(String::new());
+        let mut host = ClaudeHost::new(String::new(), false);
         let hook = host.after_line(&line(
             r#"{"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback"}}"#,
         ));
@@ -1314,7 +1607,7 @@ mod tests {
 
     #[test]
     fn claude_steers_land_as_replayed_and_hold_the_result_until_they_do() {
-        let mut host = ClaudeHost::new("Do it".into());
+        let mut host = ClaudeHost::new("Do it".into(), false);
         host.opening();
         let prompt = host.after_line(&line(
             r#"{"type":"user","message":{"role":"user","content":"Do it"},"parent_tool_use_id":null,"isReplay":true}"#,

@@ -568,8 +568,8 @@ pub fn running_mark_any(state: ReviewState, thread_ids: Vec<String>) -> impl Int
 // ---------------------------------------------------------------------
 
 /// What the run is doing and for how long, the tokens it has used under
-/// the pointer, and Stop, or Cancel while it waits for its turn. The
-/// labels follow the run, so the line is built once for it.
+/// the pointer, and its permission and stop controls. A queued run can
+/// only be cancelled. The labels follow the run, so the line is built once.
 pub fn run_header(
     app: AppState,
     backend: Rc<Backend>,
@@ -583,6 +583,7 @@ pub fn run_header(
     let usage_live = live.clone();
     let usage = Memo::new(move |_| usage_live.with(usage_label));
     let run_id = live.with_untracked(|run| run.id.clone());
+    let access = crate::review::threads::run_access_picker(backend.clone(), live.clone());
     let stop = cards::tip_with(
         icon_button(
             || SidebarIcon::Stop,
@@ -624,6 +625,7 @@ pub fn run_header(
             },
         ),
         Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(8.0)),
+        access,
         Container::new(stop).style(move |s| {
             s.flex_shrink(0.0_f32)
                 .apply_if(status.get() == RunStatus::Stopping, |s| s.hide())
@@ -1474,6 +1476,8 @@ mod tests {
         let app = AppState::new();
         let run = RwSignal::new(RunRecord {
             status: RunStatus::Running,
+            mode: perch_core::RunMode::Work,
+            approvals: Some(perch_core::Approvals::Never),
             steps: vec![step(
                 "Asked: Run outside the sandbox: git log -n 5 --oneline && rg -i \"SST_FORMAT_VERSION|format_version|FormatVersion|FullCompaction|compaction\" crates/slatedb/src",
                 true,
@@ -1495,6 +1499,7 @@ mod tests {
             }
             let right = crate::review::header::tests::rect(harness, "page").x1;
             let elapsed = crate::review::header::tests::rect(harness, "run-elapsed");
+            let access = crate::review::header::tests::rect(harness, "run-access");
             let stop = crate::review::header::tests::rect(harness, "run-stop");
             let doing =
                 crate::review::header::tests::named(harness.root_id(), "run-doing").unwrap();
@@ -1519,10 +1524,8 @@ mod tests {
                 elapsed.x0
             );
             assert!(
-                elapsed.x1 <= stop.x0 + 0.5,
-                "{label}: elapsed ends at {}, overlapping stop at {}",
-                elapsed.x1,
-                stop.x0
+                elapsed.x1 <= access.x0 + 0.5 && access.width() > 0.0 && access.x1 <= stop.x0 + 0.5,
+                "{label}: run controls overlap: {elapsed:?} {access:?} {stop:?}"
             );
         };
 

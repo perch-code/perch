@@ -62,29 +62,12 @@ impl RunPermission {
     }
 }
 
-/// A run's [`RunPermission`]: the approvals it was admitted with, while
-/// it goes, under the item's `pick` as `on_approval` reads it. Allow all
-/// reaches a run already going, and a run admitted on Allow all, its
-/// CLI's own reviewer off, asks the reader once the item leaves it.
-/// `None` for a Work run from before runs kept their approvals.
-pub fn run_permission(
-    run: &RunRecord,
-    pick: Option<perch_core::Approvals>,
-) -> Option<RunPermission> {
-    use perch_core::Approvals;
-    if run.mode == perch_core::RunMode::Ask {
-        return Some(RunPermission::ReadOnly);
+/// The level confirmed by this run. Old Work runs may have no record of it.
+pub fn run_permission(run: &RunRecord) -> Option<RunPermission> {
+    match run.mode {
+        perch_core::RunMode::Ask => Some(RunPermission::ReadOnly),
+        perch_core::RunMode::Work => run.approvals.map(RunPermission::Work),
     }
-    let admitted = run.approvals?;
-    let now = match pick {
-        Some(pick) if run.status.is_active() => match (admitted, pick) {
-            (_, Approvals::Never) => Approvals::Never,
-            (Approvals::Never, _) => Approvals::Ask,
-            (admitted, _) => admitted,
-        },
-        _ => admitted,
-    };
-    Some(RunPermission::Work(now))
 }
 
 /// Whether the command a box's keymap resolved a key to is Cmd-Enter
@@ -2028,29 +2011,22 @@ fn access_picker(app: AppState, state: ReviewState, backend: Rc<Backend>) -> imp
         let agent = state
             .composer
             .with_untracked(|c| c.as_ref().and_then(|c| c.destination.agent_choice()));
-        let mut menu = menu;
-        for approvals in Approvals::ALL {
-            let id = id.clone();
-            let backend = backend.clone();
-            let note = approvals_note(approvals, agent.as_ref());
-            menu = menu.item(approvals.label(), move |item| {
-                let item = item
-                    .checked(Some(approvals) == selected)
-                    .note(note)
-                    .action(move || {
-                        state.set_composer_mode(RunMode::Work);
-                        app.work_approvals.update(|a| {
-                            a.items.insert(id.clone(), approvals);
-                        });
-                        backend.set_approvals(&id, approvals);
-                    });
-                if approvals == Approvals::Never {
-                    item.tint(theme::alert_caution)
-                } else {
-                    item
-                }
-            });
-        }
+        let backend = backend.clone();
+        let menu = approval_levels(
+            menu,
+            selected,
+            agent
+                .as_ref()
+                .map(|(backend, model, _)| (*backend, model.as_str())),
+            "Perch allows every request without asking",
+            move |approvals| {
+                state.set_composer_mode(RunMode::Work);
+                app.work_approvals.update(|a| {
+                    a.items.insert(id.clone(), approvals);
+                });
+                backend.set_approvals(&id, approvals);
+            },
+        );
         menu.return_focus(state.composer_box.get_untracked())
     };
     dyn_container(
@@ -2082,27 +2058,104 @@ const READ_ONLY: &str = "Read only";
 /// The access picker's Work on an issue, which is Start work.
 const NEW_BRANCH: &str = "New branch";
 
-/// What an approvals level does, under its name in the picker. Claude
-/// Code's auto mode needs a model that has it, and Haiku does not.
-fn approvals_note(approvals: perch_core::Approvals, agent: Option<&AgentChoice>) -> String {
+/// The composer and a running Work agent offer the same levels. Only
+/// the composer can switch to Read only, which starts a different session.
+fn approval_levels(
+    mut menu: crate::ui::menu::Menu,
+    selected: Option<perch_core::Approvals>,
+    agent: Option<(perch_agent::Backend, &str)>,
+    allow_all_note: &'static str,
+    pick: impl Fn(perch_core::Approvals) + Clone + 'static,
+) -> crate::ui::menu::Menu {
     use perch_core::Approvals;
-    let haiku = agent.is_some_and(|(backend, model, _)| {
-        *backend == perch_agent::Backend::ClaudeCode && model.to_ascii_lowercase().contains("haiku")
-    });
-    let gemini = agent.is_some_and(|(backend, _, _)| *backend == perch_agent::Backend::Gemini);
-    match approvals {
-        Approvals::Ask => "Every request to leave the sandbox comes to you",
-        Approvals::Auto if haiku => "Haiku has no auto mode, so every request comes to you",
-        Approvals::Auto
-            if agent.is_some_and(|(backend, _, _)| *backend == perch_agent::Backend::OpenCode) =>
-        {
-            "OpenCode sends approval requests to you"
-        }
-        Approvals::Auto if gemini => "Gemini has no auto mode, so every request comes to you",
-        Approvals::Auto => "The agent's reviewer decides; what it won't comes to you",
-        Approvals::Never => "Perch allows every request without asking",
+    for approvals in Approvals::ALL {
+        let pick = pick.clone();
+        menu = menu.item(approvals.label(), |item| {
+            let item = item
+                .checked(Some(approvals) == selected)
+                .action(move || pick(approvals));
+            match approvals {
+                Approvals::Ask => item.note("Requests that need approval come to you"),
+                Approvals::Auto => item.note(auto_review_note(agent)),
+                Approvals::Never => item.note(allow_all_note).tint(theme::alert_caution),
+            }
+        });
     }
-    .to_string()
+    menu
+}
+
+fn auto_review_note(agent: Option<(perch_agent::Backend, &str)>) -> &'static str {
+    use perch_agent::Backend;
+    match agent {
+        Some((Backend::ClaudeCode, model)) if model.to_ascii_lowercase().contains("haiku") => {
+            "Haiku has no auto mode, so every request comes to you"
+        }
+        Some((Backend::Gemini, _)) => "Gemini has no auto mode, so every request comes to you",
+        Some((Backend::OpenCode, _)) => "OpenCode sends approval requests to you",
+        _ => "The agent reviews requests first and sends the rest to you",
+    }
+}
+
+/// The shield beside Stop controls the whole run. Read the run again
+/// when the menu opens so another window's changes are checked here too.
+pub(super) fn run_access_picker(backend: Rc<Backend>, live: LiveRun) -> impl IntoView {
+    use perch_core::{Approvals, RunMode};
+
+    let level_run = live.clone();
+    let level = Memo::new(move |_| {
+        level_run.with(|run| {
+            if run.mode == RunMode::Work && run.status == RunStatus::Running {
+                run.approvals
+            } else {
+                None
+            }
+        })
+    });
+    let tint = move || {
+        if level.get() == Some(Approvals::Never) {
+            theme::alert_caution()
+        } else {
+            theme::fg_muted()
+        }
+    };
+    let button = Stack::horizontal((
+        sidebar_glyph(SidebarIcon::Shield, tint)
+            .style(|s| s.size(14.0, 14.0).pointer_events_none()),
+        sidebar_glyph(SidebarIcon::ChevronDown, tint)
+            .style(|s| s.size(10.0, 10.0).pointer_events_none()),
+    ))
+    .debug_name("run-access")
+    .dropdown(move || {
+        live.with_untracked(|run| {
+            let id = run.id.clone();
+            let backend = backend.clone();
+            let model = reported_or_requested(&run.model, &run.requested_model);
+            approval_levels(
+                crate::ui::menu::Menu::new(),
+                run.approvals,
+                run_backend(run).map(|backend| (backend, model)),
+                "Allow all pending and future requests for this run only",
+                move |approvals| backend.set_run_approvals(&id, approvals),
+            )
+        })
+    })
+    .style(|s| {
+        clickable(s)
+            .items_center()
+            .gap(2.0)
+            .height(26.0)
+            .padding_horiz(5.0)
+            .border_radius(theme::RADIUS)
+            .hover(|s| s.background(theme::badge_bg()))
+    });
+    cards::tip_with(button, move || {
+        let label = level.get().map(Approvals::label).unwrap_or_default();
+        format!("Permissions for this run · {label}")
+    })
+    .style(move |s| {
+        s.flex_shrink(0.0_f32)
+            .apply_if(level.get().is_none(), |s| s.hide())
+    })
 }
 
 /// A pop-up button under the composer's box: its face and a chevron in
@@ -3848,25 +3901,6 @@ pub(crate) fn perch_only_label() -> impl IntoView {
     )
 }
 
-/// The [`run_permission`] of `run` as it changes, under the approvals the
-/// reader has picked for the item.
-pub(crate) fn live_permission(
-    app: AppState,
-    state: ReviewState,
-    run: LiveRun,
-) -> Memo<Option<RunPermission>> {
-    Memo::new(move |_| {
-        let pick = state.item.with(|item| {
-            let item = item.as_ref()?;
-            Some(
-                app.work_approvals
-                    .with(|a| a.for_item(&item.id, &item.repo)),
-            )
-        });
-        run.with(|run| run_permission(run, pick))
-    })
-}
-
 /// After Review #N, in the byline of a message said after the past review
 /// the item shows had ended. A mark rather than words in the text, so an
 /// edit never carries it into the message.
@@ -3992,8 +4026,8 @@ fn local_message_view(
     .into_any();
     let (avatar, name) = match agent_run {
         Some(run) => (
-            with_agent_card(avatar, app, state, run.clone()).into_any(),
-            with_agent_card(name, app, state, run).into_any(),
+            with_agent_card(avatar, run.clone()).into_any(),
+            with_agent_card(name, run).into_any(),
         ),
         None => (avatar, name),
     };
@@ -4042,8 +4076,6 @@ fn pending_answer_view(
     let byline = byline_row(
         with_agent_card(
             name_label(model, move |s| name_style(s, face)),
-            app,
-            state,
             live.clone(),
         )
         .into_any(),
@@ -4053,13 +4085,7 @@ fn pending_answer_view(
     let frame = comment_frame(
         face,
         place,
-        with_agent_card(
-            agent_avatar(run_backend(&run), face.avatar()),
-            app,
-            state,
-            live,
-        )
-        .into_any(),
+        with_agent_card(agent_avatar(run_backend(&run), face.avatar()), live).into_any(),
         byline,
         run_block(app, state, backend, run).into_any(),
     );
@@ -4682,9 +4708,8 @@ pub(crate) fn live_run(state: ReviewState, initial: RunRecord) -> LiveRun {
     }))
 }
 
-/// What a Work run is waiting on the reader for, a card each, with the
-/// three answers. The card goes as soon as it is answered; the run's
-/// steps say what was asked and what was said.
+/// One card for each pending request. The run's steps keep the question
+/// and decision after the card goes away.
 fn approval_cards(state: ReviewState, backend: Rc<Backend>, run_id: String) -> impl IntoView {
     let pending = floem::reactive::Memo::new(move |_| {
         state.approvals.with(|all| {
@@ -4714,10 +4739,105 @@ fn approval_card(
     backend: Rc<Backend>,
     view: crate::backend::ApprovalView,
 ) -> impl IntoView {
+    use floem::style::TextOverflow;
+    use floem::text::{OverflowWrap, WordBreakStrength};
+
+    // Commands, paths and hosts can contain strings with no natural
+    // break. Keep the whole request visible even in a narrow code pane.
+    const WRAP: TextOverflow = TextOverflow::Wrap {
+        overflow_wrap: OverflowWrap::Anywhere,
+        word_break: WordBreakStrength::Normal,
+    };
+
+    let actions = approval_actions(state, backend, &view);
+    let shield = Container::new(
+        sidebar_glyph(SidebarIcon::Shield, theme::alert_warning).style(|s| s.size(15.0, 15.0)),
+    )
+    .style(|s| {
+        s.size(24.0, 24.0)
+            .items_center()
+            .justify_center()
+            .flex_shrink(0.0_f32)
+            .border_radius(12.0)
+            .background(theme::draft_yellow().with_alpha(0.13))
+    });
+    let heading = Stack::horizontal((
+        shield,
+        Label::new(view.title).style(|s| {
+            s.font_size(theme::TEXT_TITLE)
+                .font_weight(theme::weight_strong())
+                .color(theme::fg())
+                .min_width(0.0)
+                .padding_top(3.0)
+                .text_overflow(WRAP)
+        }),
+    ))
+    .style(|s| s.width_full().items_start().gap(8.0));
+    let detail = match view.detail.filter(|text| !text.trim().is_empty()) {
+        Some(text) => Label::new(text)
+            .style(|s| {
+                s.font_size(theme::TEXT_META)
+                    .color(theme::fg_muted())
+                    .text_overflow(WRAP)
+                    .width_full()
+            })
+            .into_any(),
+        None => Empty::new().style(|s| s.hide()).into_any(),
+    };
+    let command = match view.command {
+        Some(text) => Stack::horizontal((
+            sidebar_glyph(SidebarIcon::Terminal, theme::fg_muted)
+                .style(|s| s.size(14.0, 14.0).margin_top(2.0).flex_shrink(0.0_f32)),
+            Label::new(text).debug_name("approval-command").style(|s| {
+                s.font_family(theme::CODE_FONT_STACK.to_string())
+                    .font_size(theme::TEXT_META)
+                    .line_height(theme::PROSE_LINE_HEIGHT)
+                    .color(theme::fg())
+                    .text_overflow(WRAP)
+                    .min_width(0.0)
+                    .flex_grow(1.0_f32)
+            }),
+        ))
+        .style(|s| {
+            s.width_full()
+                .items_start()
+                .gap(8.0)
+                .padding_horiz(10.0)
+                .padding_vert(8.0)
+                .background(theme::canvas_subtle())
+                .border_radius(theme::RADIUS)
+        })
+        .into_any(),
+        None => Empty::new().style(|s| s.hide()).into_any(),
+    };
+    Stack::vertical((heading, detail, command, actions))
+        .debug_name("approval-card")
+        .style(|s| {
+            s.flex_col()
+                .gap(10.0)
+                .width_full()
+                .padding(12.0)
+                .background(theme::canvas())
+                .border(1.0)
+                .border_color(theme::border())
+                .border_radius(theme::CARD_RADIUS)
+        })
+}
+
+/// Only the two choices in this menu go beyond a single decision.
+/// A saved permission answers the current request. Changing the whole
+/// run goes through the same confirmation as the shield beside Stop.
+fn approval_actions(
+    state: ReviewState,
+    backend: Rc<Backend>,
+    view: &crate::backend::ApprovalView,
+) -> impl IntoView {
     use crate::backend::ApprovalAnswer;
-    use crate::review::review_launch::action_button;
+    use crate::ui::menu::Menu;
+    use floem::style::{FlexWrap, LengthAuto};
 
     let answer = {
+        let backend = backend.clone();
         let (run_id, id) = (view.run_id.clone(), view.id.clone());
         Rc::new(move |how: ApprovalAnswer| {
             // Gone from the card at once, so a second click has nothing
@@ -4728,89 +4848,96 @@ fn approval_card(
             backend.answer_approval(&run_id, &id, how);
         })
     };
-    let title = view.title.clone();
-    let command = view.command.clone();
-    let detail = view.detail.clone();
+    let saved_label = view.always.clone();
+    let run_id = view.run_id.clone();
+    let id = view.id.clone();
+    let allow_all = move || {
+        // Another window can settle the request while this menu is up.
+        if state
+            .approvals
+            .with_untracked(|all| all.iter().any(|p| p.run_id == run_id && p.id == id))
+        {
+            backend.set_run_approvals(&run_id, perch_core::Approvals::Never);
+        }
+    };
     let (once, always, deny) = (answer.clone(), answer.clone(), answer);
-    Stack::vertical((
-        Stack::horizontal((
-            sidebar_glyph(SidebarIcon::Warning, theme::draft_yellow)
-                .style(|s| s.size(14.0, 14.0).margin_right(6.0).flex_shrink(0.0_f32)),
-            Label::derived(move || title.clone()).style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .font_weight(theme::weight_emphasis())
-                    .color(theme::fg())
-                    .min_width(0.0)
-                    .text_wrap()
-            }),
-        ))
-        .style(|s| s.items_center()),
-        match command {
-            Some(command) => Label::derived(move || command.clone())
-                .style(|s| {
-                    s.font_family(theme::CODE_FONT_STACK.to_string())
-                        .font_size(theme::TEXT_BADGE)
-                        .color(theme::fg())
-                        .text_wrap()
-                        .width_full()
-                        .padding(6.0)
-                        .background(theme::canvas())
-                        .border_radius(theme::RADIUS)
+    let open = Rc::new(std::cell::Cell::new(false));
+    let menu_open = open.clone();
+    let options = quiet_menu_button(
+        Label::new("More options").style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .font_weight(theme::weight_emphasis())
+                .color(theme::fg())
+                .pointer_events_none()
+        }),
+        move || {
+            open.set(true);
+            let open = open.clone();
+            let always = always.clone();
+            Menu::new()
+                .on_close(move || open.set(false))
+                .item(&saved_label, |item| {
+                    item.icon(SidebarIcon::Repository)
+                        .note("For every run in this repo")
+                        .action(move || always(ApprovalAnswer::Always))
                 })
-                .debug_name("approval-command")
-                .into_any(),
-            None => Empty::new().into_any(),
-        },
-        match detail {
-            Some(detail) => Label::derived(move || detail.clone())
-                .style(|s| {
-                    s.font_size(theme::TEXT_BADGE)
-                        .color(theme::fg_muted())
-                        .text_wrap()
-                        .width_full()
+                .item("Allow all requests", |item| {
+                    item.icon(SidebarIcon::Shield)
+                        .icon_tint(theme::alert_caution)
+                        .tint(theme::alert_caution)
+                        .note("For this run only")
+                        .action(allow_all.clone())
                 })
-                .into_any(),
-            None => Empty::new().into_any(),
         },
-        Stack::horizontal((
-            action_button(
-                "Allow once",
-                "approval-once",
-                true,
-                || true,
-                move || once(ApprovalAnswer::Once),
-            ),
-            action_button(
-                &view.always,
-                "approval-always",
-                false,
-                || true,
-                move || always(ApprovalAnswer::Always),
-            ),
-            action_button(
-                "Deny",
-                "approval-deny",
-                false,
-                || true,
-                move || deny(ApprovalAnswer::Deny),
-            ),
-        ))
+    )
+    .debug_name("approval-options")
+    .style(|s| {
+        s.border_radius(theme::RADIUS)
+            .keyboard_navigable()
+            .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
+    })
+    .on_cleanup(move || {
+        if menu_open.get() {
+            crate::ui::menu::close();
+        }
+    });
+    // Keep the secondary actions together when they wrap in an inline thread.
+    let secondary = Stack::horizontal((
+        options,
+        action_button(
+            || "Deny".into(),
+            "approval-deny",
+            false,
+            || true,
+            move || deny(ApprovalAnswer::Deny),
+        )
         .style(|s| {
-            s.items_center()
-                .gap(6.0)
-                .flex_wrap(floem::style::FlexWrap::Wrap)
+            s.margin_left(LengthAuto::Auto)
+                .padding_horiz(8.0)
+                .border(0.0)
         }),
     ))
-    .debug_name("approval-card")
     .style(|s| {
-        s.flex_col()
-            .gap(6.0)
-            .width_full()
-            .padding(10.0)
-            .background(theme::notice_bg())
-            .border(1.0)
-            .border_color(theme::notice_border())
-            .border_radius(theme::RADIUS)
+        s.flex_grow(1.0_f32)
+            .items_center()
+            .gap(8.0)
+            .flex_wrap(FlexWrap::Wrap)
+    });
+    Stack::horizontal((
+        action_button(
+            || "Allow once".into(),
+            "approval-once",
+            true,
+            || true,
+            move || once(ApprovalAnswer::Once),
+        ),
+        secondary,
+    ))
+    .style(|s| {
+        s.width_full()
+            .items_center()
+            .gap(8.0)
+            .flex_wrap(FlexWrap::Wrap)
     })
 }
 
@@ -5078,6 +5205,124 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_and_dismissing_approval_options_grants_nothing() {
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        state.approvals.set(vec![crate::backend::ApprovalView {
+            run_id: "neon".into(),
+            id: "a1".into(),
+            item_id: "item".into(),
+            thread_id: "thread".into(),
+            title: "Run this command outside the sandbox?".into(),
+            command: Some("cargo test -p slatedb".into()),
+            detail: None,
+            always: "Allow this exact command".into(),
+        }]);
+        let (backend, mut commands) = Backend::recording();
+        let view = approval_cards(state, Rc::new(backend), "neon".into());
+        let mut harness = HeadlessHarness::new_with_size(root, view, 700.0, 440.0);
+        harness.rebuild();
+        harness.paint();
+        click(&mut harness, "approval-options");
+        let saved = find(harness.root_id(), "menu-row:Allow this exact command").unwrap();
+        let run = find(harness.root_id(), "menu-row:Allow all requests").unwrap();
+        assert!(find(saved, "For every run in this repo").is_some());
+        assert!(find(run, "For this run only").is_some());
+        harness.click(650.0, 400.0);
+        harness.rebuild();
+        harness.paint();
+        assert!(!crate::ui::menu::is_open());
+        assert!(shown(&harness, "approval-card"));
+        assert!(commands.try_recv().is_err());
+
+        click(&mut harness, "approval-options");
+        click(&mut harness, "menu-row:Allow all requests");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SetRunApprovals { run_id, approvals: perch_core::Approvals::Never })
+                if run_id == "neon"
+        ));
+        assert!(commands.try_recv().is_err());
+        assert!(
+            shown(&harness, "approval-card"),
+            "wait for the agent to confirm the change"
+        );
+
+        // When the engine settles the request, an open menu goes with it.
+        click(&mut harness, "approval-options");
+        assert!(crate::ui::menu::is_open());
+        state.approvals.set(Vec::new());
+        harness.rebuild();
+        harness.paint();
+        assert!(!crate::ui::menu::is_open());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn long_commands_wrap_and_approval_actions_stay_inside_the_card() {
+        use crate::backend::{ApprovalAnswer, ApprovalView};
+        use perch_agent::{ApprovalKind, ApprovalRequest};
+
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        let (backend, mut commands) = Backend::recording();
+        let request = ApprovalRequest {
+            kind: ApprovalKind::Command,
+            subject: format!("git show {}", "a".repeat(64)),
+            detail: Some("Check the revision under review.".into()),
+            suggestion: None,
+        };
+        let card = ApprovalView {
+            run_id: "neon".into(),
+            id: "a1".into(),
+            item_id: "item".into(),
+            thread_id: "thread".into(),
+            title: perch_engine::approvals::title(&request),
+            always: perch_engine::approvals::always_button(&request),
+            command: Some(request.subject),
+            detail: request.detail,
+        };
+        let view = approval_cards(state, Rc::new(backend), "neon".into());
+        let mut harness = HeadlessHarness::new_with_size(root, view, 700.0, 440.0);
+        let root_id = harness.root_id();
+        let rect = |name: &str| find(root_id, name).unwrap().get_visual_rect_no_clip();
+
+        for (width, button, expected) in [
+            (700.0, "approval-once", ApprovalAnswer::Once),
+            (260.0, "approval-deny", ApprovalAnswer::Deny),
+        ] {
+            harness.set_size(width, 440.0);
+            state.approvals.set(vec![card.clone()]);
+            harness.rebuild();
+            harness.paint();
+            assert!(shown(&harness, "More options"));
+            let command = rect("approval-command");
+            let once = rect("approval-once");
+            let options = rect("approval-options");
+            let deny = rect("approval-deny");
+            for bounds in [command, once, options, deny] {
+                assert!(bounds.x0 >= 0.0 && bounds.x1 <= width, "{bounds:?}");
+            }
+            assert!(command.y1 < once.y0 && options.x1 < deny.x0);
+            assert_eq!(options.y0, deny.y0);
+            if width == 260.0 {
+                assert!(command.height() > 30.0);
+                assert!(once.y1 < options.y0);
+            } else {
+                assert_eq!(once.y0, options.y0);
+            }
+            click(&mut harness, button);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::AnswerApproval { run_id, approval_id, answer })
+                    if run_id == "neon" && approval_id == "a1" && answer == expected
+            ));
+            assert!(commands.try_recv().is_err());
+            assert!(state.approvals.with(Vec::is_empty));
+        }
+    }
+
+    #[test]
     fn a_work_run_s_request_has_a_card_whose_buttons_answer_it() {
         use floem::headless::{HeadlessHarness, TestRoot};
 
@@ -5087,10 +5332,10 @@ mod tests {
             id: "a1".into(),
             item_id: "i".into(),
             thread_id: "t".into(),
-            title: "Run outside the sandbox".into(),
+            title: "Run this command outside the sandbox?".into(),
             command: Some("git commit -m x".into()),
             detail: Some("The sandbox blocked .git/index.lock".into()),
-            always: "Always let Work commit here".into(),
+            always: "Allow git add, commit and tag".into(),
         }]);
         let run = perch_core::RunRecord {
             id: "run-1".into(),
@@ -5104,51 +5349,26 @@ mod tests {
         let mut harness = HeadlessHarness::new_with_size(root, view, 700.0, 400.0);
         harness.rebuild();
         harness.paint();
-        let find = |harness: &HeadlessHarness, name: &str| {
-            fn walk(id: floem::ViewId, name: &str) -> Option<floem::ViewId> {
-                if id.debug_name().split_whitespace().any(|part| part == name) {
-                    return Some(id);
-                }
-                id.children()
-                    .into_iter()
-                    .find_map(|child| walk(child, name))
-            }
-            walk(harness.root_id(), name)
-        };
-        assert!(find(&harness, "approval-card").is_some());
-        assert!(find(&harness, "approval-command").is_some());
-        let always = find(&harness, "approval-always")
-            .unwrap()
-            .get_visual_rect_no_clip()
-            .center();
-        harness.click(always.x, always.y);
-        harness.rebuild();
-        harness.paint();
-        let mut answered = Vec::new();
-        while let Ok(command) = commands.try_recv() {
-            if let crate::backend::Command::AnswerApproval {
+        assert!(shown(&harness, "approval-card"));
+        assert!(shown(&harness, "approval-command"));
+        click(&mut harness, "approval-options");
+        assert!(commands.try_recv().is_err());
+        assert!(shown(&harness, "menu-row:Allow git add, commit and tag"));
+        assert!(shown(&harness, "For every run in this repo"));
+        click(&mut harness, "menu-row:Allow git add, commit and tag");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::AnswerApproval {
                 run_id,
                 approval_id,
-                answer,
-            } = command
-            {
-                answered.push((run_id, approval_id, answer));
-            }
-        }
-        assert_eq!(
-            answered,
-            [(
-                "run-1".to_string(),
-                "a1".to_string(),
-                crate::backend::ApprovalAnswer::Always
-            )]
-        );
+                answer: crate::backend::ApprovalAnswer::Always,
+            }) if run_id == "run-1" && approval_id == "a1"
+        ));
+        assert!(commands.try_recv().is_err());
         assert!(state.approvals.with(Vec::is_empty));
-        assert!(
-            find(&harness, "approval-card").is_none(),
-            "answered, the card goes"
-        );
+        assert!(!shown(&harness, "approval-card"));
     }
+
     use crate::backend::Command;
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::prelude::{Code, Key, KeyState, KeyboardEvent, NamedKey};
@@ -5234,48 +5454,95 @@ mod tests {
     }
 
     #[test]
-    fn a_run_s_permission_follows_allow_all_while_it_goes() {
+    fn a_runs_permission_tracks_its_own_changes_and_keeps_the_last_level() {
         use perch_core::{Approvals, RunMode};
-        let ask = RunRecord::default();
+        let mut run = RunRecord::default();
+        assert_eq!(run_permission(&run), Some(RunPermission::ReadOnly));
+        run.mode = RunMode::Work;
+        assert_eq!(run_permission(&run), None, "old Work run");
+        run.status = RunStatus::Running;
+        run.approvals = Some(Approvals::Auto);
+        for level in [Approvals::Never, Approvals::Ask] {
+            crate::ask::apply_run_event(
+                &mut run,
+                &perch_agent::RunEvent::ApprovalsChanged(Ok(level)),
+            );
+            assert_eq!(run_permission(&run), Some(RunPermission::Work(level)));
+        }
+        run.status = RunStatus::Completed;
         assert_eq!(
-            run_permission(&ask, Some(Approvals::Never)),
-            Some(RunPermission::ReadOnly)
+            run_permission(&run),
+            Some(RunPermission::Work(Approvals::Ask))
         );
-        let work = |approvals, status| RunRecord {
+    }
+
+    #[test]
+    fn a_running_work_agent_has_its_own_permission_picker() {
+        use perch_core::{Approvals, RunMode};
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_item();
+        let run = RunRecord {
+            id: "neon".into(),
             mode: RunMode::Work,
-            approvals,
-            status,
+            backend: "gemini".into(),
+            status: RunStatus::Running,
+            approvals: Some(Approvals::Auto),
             ..RunRecord::default()
         };
-        let going = |admitted, pick| {
-            run_permission(&work(Some(admitted), RunStatus::Running), Some(pick))
-                .map(RunPermission::label)
+        let mut thread = github_thread_with_private_messages();
+        thread.messages[1].run = Some(Box::new(run.clone()));
+        state.comment_threads.set(Arc::new(vec![thread]));
+        let (backend, mut commands) = Backend::recording();
+        let view = run_block(app, state, Rc::new(backend), run);
+        let mut harness = HeadlessHarness::new_with_size(root, view, 700.0, 400.0);
+        let draw = |h: &mut HeadlessHarness| {
+            h.rebuild();
+            h.paint();
         };
-        assert_eq!(going(Approvals::Auto, Approvals::Auto), Some("Auto-review"));
-        assert_eq!(
-            going(Approvals::Auto, Approvals::Ask),
-            Some("Auto-review"),
-            "the CLI's reviewer stays on until the next run"
-        );
-        assert_eq!(going(Approvals::Ask, Approvals::Never), Some("Allow all"));
-        assert_eq!(
-            going(Approvals::Never, Approvals::Auto),
-            Some("Ask me"),
-            "admitted with no reviewer of its own"
-        );
-        assert_eq!(
-            run_permission(
-                &work(Some(Approvals::Ask), RunStatus::Completed),
-                Some(Approvals::Never)
-            ),
-            Some(RunPermission::Work(Approvals::Ask)),
-            "a finished run keeps what it ran with"
-        );
-        assert_eq!(
-            run_permission(&work(None, RunStatus::Completed), None),
-            None,
-            "from before runs kept it"
-        );
+        let rect = |h: &HeadlessHarness, name: &str| {
+            find(h.root_id(), name).unwrap().get_visual_rect_no_clip()
+        };
+        draw(&mut harness);
+        let button = rect(&harness, "run-access");
+        assert!(button.width() > 0.0 && button.x1 <= rect(&harness, "run-stop").x0);
+        for level in [Approvals::Never, Approvals::Ask, Approvals::Auto] {
+            let at = rect(&harness, "run-access").center();
+            harness.pointer_down(at.x, at.y);
+            draw(&mut harness);
+            assert!(find(harness.root_id(), "menu-row:Read only").is_none());
+            assert!(find(harness.root_id(), "Gemini has no auto mode").is_some());
+            assert!(find(
+                harness.root_id(),
+                "pending and future requests for this run only"
+            )
+            .is_some());
+            let at = rect(&harness, &format!("menu-row:{}", level.label())).center();
+            harness.click(at.x, at.y);
+            draw(&mut harness);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::SetRunApprovals { run_id, approvals })
+                    if run_id == "neon" && approvals == level
+            ));
+            assert!(commands.try_recv().is_err());
+            assert!(state.composer.get().is_none());
+            assert!(app.work_approvals.get().items.is_empty());
+            state.apply_run_event("neon", &perch_agent::RunEvent::ApprovalsChanged(Ok(level)));
+            draw(&mut harness);
+            assert!(find(
+                harness.root_id(),
+                &format!("Changed permissions to {}", level.label())
+            )
+            .is_some());
+        }
+        state.apply_stopping(&RunRecord {
+            id: "neon".into(),
+            status: RunStatus::Stopping,
+            ..RunRecord::default()
+        });
+        draw(&mut harness);
+        assert_eq!(rect(&harness, "run-access").width(), 0.0);
     }
 
     fn enter(modifiers: Modifiers) -> floem::event::Event {
@@ -5596,17 +5863,11 @@ mod tests {
     }
 
     #[test]
-    fn haiku_is_told_it_has_no_auto_mode() {
-        use perch_core::Approvals;
-        let haiku = (
-            perch_agent::Backend::ClaudeCode,
-            "haiku".to_string(),
-            perch_agent::Effort::Medium,
-        );
-        let sonnet = (haiku.0, "sonnet".to_string(), haiku.2);
-        assert!(approvals_note(Approvals::Auto, Some(&haiku)).contains("no auto mode"));
-        assert!(!approvals_note(Approvals::Auto, Some(&sonnet)).contains("no auto mode"));
-        assert!(!approvals_note(Approvals::Ask, Some(&haiku)).contains("no auto mode"));
+    fn the_auto_review_note_matches_the_model() {
+        use perch_agent::Backend;
+        assert!(auto_review_note(Some((Backend::ClaudeCode, "haiku"))).contains("no auto mode"));
+        assert!(!auto_review_note(Some((Backend::ClaudeCode, "sonnet"))).contains("no auto mode"));
+        assert!(auto_review_note(Some((Backend::Gemini, "neon"))).contains("no auto mode"));
     }
 
     /// The first view whose debug name contains `text`.

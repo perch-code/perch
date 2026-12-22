@@ -2487,6 +2487,14 @@ pub(super) fn stored_process_event(event: &perch_agent::RunEvent) -> Option<Stor
         perch_agent::RunEvent::Steered(text) => {
             Some(StoredRunEvent::SteerLanded { text: text.clone() })
         }
+        perch_agent::RunEvent::ApprovalsChanged(result) => {
+            result
+                .as_ref()
+                .ok()
+                .map(|approvals| StoredRunEvent::ApprovalsChanged {
+                    approvals: *approvals,
+                })
+        }
         perch_agent::RunEvent::ToolCall {
             id,
             name,

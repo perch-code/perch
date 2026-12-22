@@ -314,6 +314,7 @@ async fn ask(
             perch_agent::RunEvent::Started { .. }
             | perch_agent::RunEvent::Progress { .. }
             | perch_agent::RunEvent::Steered(_)
+            | perch_agent::RunEvent::ApprovalsChanged(_)
             | perch_agent::RunEvent::ToolCall { .. }
             | perch_agent::RunEvent::ToolResult { .. }
             | perch_agent::RunEvent::PermissionDenied { .. }

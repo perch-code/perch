@@ -692,6 +692,29 @@ impl RunManager {
         }
     }
 
+    /// Only an attached Work process can change its permissions. A stale
+    /// menu cannot affect a queued retry or a different run in the thread.
+    pub(crate) fn set_approvals(&self, id: &str, approvals: perch_core::Approvals) {
+        let Some(entry) = self
+            .inner
+            .entries
+            .lock()
+            .ok()
+            .and_then(|entries| entries.get(id).cloned())
+        else {
+            return;
+        };
+        if entry.worktree.is_none() || entry.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(slot) = entry.process.lock() else {
+            return;
+        };
+        if let Some(process) = slot.as_ref() {
+            process.set_approvals(approvals);
+        }
+    }
+
     /// Stop or cancel one live run. Terminal history is immutable.
     pub(crate) fn cancel(&self, id: &str) {
         self.cancel_with_reason(id, TerminalReason::UserStopped);

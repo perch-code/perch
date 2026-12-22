@@ -1614,8 +1614,8 @@ by your account.
     subcommand (`git diff --output ...`) but cannot block `--output=<path>` or
     `--output` after other flags — so as with Claude Code, there is no OS write
     or network boundary beneath the allowed commands.
-  - Gemini Work runs always use ACP without a sandbox and ask before every
-    command.
+  - Gemini Work runs always use ACP without a sandbox. Gemini sends every
+    command to Perch for approval.
 - **Codex (`[agent.codex] sandbox = false`):**
   - Ask runs, native reviews, and verifiers use `danger-full-access`. Because
     Codex has no shell command allowlist, read-only runs (`approval_policy =
@@ -1632,7 +1632,8 @@ decide requests first. Claude uses auto permission mode and Codex uses
 `auto_review`. The run’s activity shows the decision or which command ran
 outside the sandbox. If the reviewer defers, you get a request. Claude models
 with auto-review include Fable, Opus, and Sonnet (checked with Claude Code
-2.1.280). With Haiku, requests come to you.
+2.1.280). With Haiku, Gemini, and OpenCode, **Auto-review** works like
+**Ask me**.
 
 Set `approvals = "ask"` to decide each request yourself. A repository’s
 `[repo.work] approvals` overrides the global setting. Only the repository
@@ -1640,26 +1641,34 @@ setting accepts `"never"`, which approves requests without asking and records
 each one in the run. The run still starts with its normal sandbox and protected
 paths.
 
-The access picker offers **Read only**, **Ask me**, **Auto-review**, and **Allow
-all**. It starts with your configured level. A change applies to this item until
-you quit. Choosing **Read only** preserves your previous Work level for next
-time.
+The access picker beside the model sets the default for new runs on this item
+until you quit. It starts with your configured level. Choosing **Read only**
+preserves your previous Work level for next time.
 
-Changing **Allow all** affects the next request, including one from an active
-run. Switching between **Ask me** and **Auto-review** takes effect on the next
-run. The agent’s byline shows its run’s level.
+To change a running Work agent’s permissions, open the shield beside **Stop**
+and choose **Ask me**, **Auto-review**, or **Allow all**. The change lasts for
+that run only. **Allow all** approves every waiting request for the run and
+answers new ones until you switch back or the run ends. It saves no repository
+grant. The run’s activity records each change.
 
-When a run needs your decision, a card in the thread shows the command or path,
-the agent’s reason, and the host if known. For example, you might see **Connect
-to example.com** or **Run outside the sandbox**. Choose how to handle it.
+Switching the automatic reviewer on or off in Claude Code or Codex requires
+a CLI that supports live changes. Perch shows a notice if the CLI rejects
+the change. Switching to or from **Read only** requires a new run.
 
-- **Allow once** allows this request.
-- The **Always** button allows it now, and keeps a grant on the repository
-  that answers the same request again without asking: **Always allow
-  example.com here**, **Always allow this command here** for that command
-  exactly, **Always allow this here** for a tool or a path, and for a git
-  command that writes the repository, **Always let Work commit here**.
-- **Deny** says no. The agent is told "The reader said no." and goes on.
+When a run needs your decision, a card in the thread shows what the agent
+wants to do and its reason, if supplied. **Allow once** approves just this
+request. **Deny** tells the agent "The reader said no." The run continues.
+
+Open **More options** to see two other choices. Opening or dismissing the
+menu leaves the request pending.
+
+- **Allow this exact command** approves the command now and remembers it
+  for every run in this repository. The entire command must match, including
+  its arguments. For other requests, the menu names the permission you can
+  save for a host, path, or tool.
+- **Allow all requests** applies to this run only. It approves every pending
+  request and any new ones until you switch back or the run ends. It saves
+  no repository permission.
 
 An unanswered request expires after 15 minutes in the app or eight hours under
 `perchd`. Change the limit with `[work] approval_timeout_mins`. The engine
@@ -1667,14 +1676,15 @@ keeps the request even if a window closes. Answer from any connected window.
 The first answer settles it for all windows. Ending the run clears pending
 requests. The activity log records the request and decision.
 
-**Always** saves a permission for the repository in Perch’s database. To revoke
-it, open **Work may** in the item’s summary and click × beside the permission.
+To revoke a saved permission, open **Work may** in the item’s summary and
+click × beside the permission.
 The change applies to the next request. Perch keeps these permissions separate
 from the agent CLI’s own settings.
 
 **Commit permission.** By default, Perch tells Work to commit only when you
-ask. Choose **Always let Work commit here** to allow plain Git commits for this
-repository. Commands with options that change configuration, run another
+ask. For plain `git add`, `git commit`, and `git tag` commands, the menu
+offers **Allow git add, commit and tag**. This permission covers all three
+in this repository. Commands with options that change configuration, run another
 program, or sign a commit need a separate decision. Examples include `-c`,
 `-C`, `-S`, `--exec`, and `--template`. The grant does not allow pushing.
 

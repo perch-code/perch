@@ -964,8 +964,8 @@ pub struct RunRecord {
     /// and as it ended; `None` until then, and for Ask.
     pub work_before: Option<String>,
     pub work_after: Option<String>,
-    /// Who approved a Work run's requests as it was admitted; `None` for
-    /// Ask, and for Work runs from before Perch kept it.
+    /// The Work run's current approval level, initially the item's default.
+    /// `None` for Ask and for Work runs from before Perch kept it.
     pub approvals: Option<crate::Approvals>,
 }
 
@@ -1039,6 +1039,18 @@ pub struct RunStep {
     pub user: bool,
 }
 
+impl RunStep {
+    pub fn approvals_changed(approvals: crate::Approvals) -> Self {
+        Self {
+            summary: format!("Changed permissions to {}", approvals.label()),
+            ok: true,
+            note: false,
+            pending: false,
+            user: false,
+        }
+    }
+}
+
 /// One durable, ordered observation from a process or the scheduler.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1066,6 +1078,10 @@ pub enum RunEvent {
     /// The agent read the oldest unread steer with this text.
     SteerLanded {
         text: String,
+    },
+    /// A permission change confirmed by this run.
+    ApprovalsChanged {
+        approvals: crate::Approvals,
     },
     ToolCall {
         id: String,
@@ -1119,6 +1135,7 @@ impl RunEvent {
             Self::Progress { .. } => "progress",
             Self::Steer { .. } => "steer",
             Self::SteerLanded { .. } => "steer_landed",
+            Self::ApprovalsChanged { .. } => "approvals_changed",
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
             Self::PermissionDenied { .. } => "permission_denied",

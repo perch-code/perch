@@ -1682,7 +1682,10 @@ impl RunSpec {
 
     fn conversation_with_env(&self, env: &ResolvedAgentEnv) -> Conversation {
         match self.backend {
-            Backend::ClaudeCode => Conversation::Claude(ClaudeHost::new(self.prompt.clone())),
+            Backend::ClaudeCode => Conversation::Claude(ClaudeHost::new(
+                self.prompt.clone(),
+                matches!(&self.mode, Mode::Work(grant) if grant.auto_review),
+            )),
             Backend::Codex => {
                 Conversation::Codex(Box::new(CodexServer::new(self.codex_thread_with_env(env))))
             }
@@ -1833,7 +1836,7 @@ impl RunSpec {
             developer_instructions: self.system.clone(),
             resume: self.resume.clone(),
             approval_policy: approval_policy.to_string(),
-            reviewer: grant.map(|g| if g.auto_review { "auto_review" } else { "user" }.to_string()),
+            reviewer: grant.map(|g| interactive::codex_reviewer(g.auto_review).to_string()),
             sandbox,
             config,
         }
@@ -2152,6 +2155,9 @@ pub enum RunEvent {
     /// `Run::steer`, as it was sent. It comes where the message landed
     /// among the steps.
     Steered(String),
+    /// A live Work permission change, in order with the requests it affects.
+    /// An error leaves the previous level in effect.
+    ApprovalsChanged(Result<perch_core::Approvals, String>),
     ToolCall {
         id: String,
         name: String,
@@ -2503,6 +2509,8 @@ unsafe fn watchdog_fork_child(
 pub struct Run {
     cancel: Arc<Cancellation>,
     outcome: watch::Receiver<Option<RunOutcome>>,
+    /// Only Work runs may change how requests are approved.
+    work: bool,
     /// Where answers to approval requests and the reader's steers go,
     /// for a run on stdin.
     inputs: Option<UnboundedSender<Input>>,
@@ -2513,6 +2521,7 @@ pub struct Run {
 enum Input {
     Answer(String, Decision),
     Steer(String),
+    SetApprovals(perch_core::Approvals),
 }
 
 impl Run {
@@ -2545,7 +2554,7 @@ impl Run {
         };
         let args = spec.args_with_env(env_cfg);
         let conversation = Some(spec.conversation_with_env(env_cfg));
-        Self::spawn_process(
+        let mut run = Self::spawn_process(
             spec.backend,
             spec.binary,
             spec.cwd,
@@ -2555,13 +2564,21 @@ impl Run {
             external_reads,
             env_cfg,
             events,
-        )
+        )?;
+        run.work = matches!(spec.mode, Mode::Work(_));
+        Ok(run)
     }
 
     /// Answer approval request `id`. False when the run cannot ask, or
     /// has already ended.
     pub fn answer(&self, id: &str, decision: Decision) -> bool {
         self.send(Input::Answer(id.to_string(), decision))
+    }
+
+    /// Switch this Work run's reviewer. The change takes effect when the
+    /// run emits `RunEvent::ApprovalsChanged`.
+    pub fn set_approvals(&self, approvals: perch_core::Approvals) -> bool {
+        self.work && self.send(Input::SetApprovals(approvals))
     }
 
     /// Tell the agent something more while it works. It reads it once its
@@ -2778,6 +2795,7 @@ impl Run {
         let run = Run {
             cancel: cancel.clone(),
             outcome,
+            work: false,
             inputs: conversation.is_some().then_some(inputs_tx),
         };
 
@@ -2980,6 +2998,18 @@ async fn drive_until_exit(
                 Some(Input::Steer(text)) => {
                     parser.steer(&text);
                     io.flush(parser).await;
+                }
+                Some(Input::SetApprovals(approvals)) => {
+                    if terminal.is_none() {
+                        if let Some(conversation) = parser.conversation.as_mut() {
+                            let reply = conversation.set_approvals(approvals);
+                            parser.outbox.extend(reply.writes);
+                            for event in reply.events {
+                                let _ = events.send(event);
+                            }
+                            io.flush(parser).await;
+                        }
+                    }
                 }
                 None => io.inputs = None,
             },

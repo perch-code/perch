@@ -503,6 +503,10 @@ fn log_rows(
         .filter_map(|(index, record)| {
             let (text, ok) = match &record.event {
                 RunEvent::State { status } => (status.name().to_string(), true),
+                RunEvent::ApprovalsChanged { approvals } => (
+                    perch_core::RunStep::approvals_changed(*approvals).summary,
+                    true,
+                ),
                 RunEvent::Started { model, .. } => (
                     model
                         .as_ref()
