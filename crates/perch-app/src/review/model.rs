@@ -668,6 +668,39 @@ impl Destination {
     }
 }
 
+/// What sending to the forge does. A reply goes straight to the existing
+/// thread even when that thread has a line anchor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostKind {
+    IssueComment,
+    Reply,
+    ReviewDraft,
+}
+
+impl PostKind {
+    fn for_target(thread: Option<&CommentThread>, anchor: Option<&Anchor>) -> Self {
+        if thread.is_some_and(CommentThread::on_github) {
+            Self::Reply
+        } else if anchor.is_some() || thread.is_some_and(|t| t.anchor.is_some()) {
+            Self::ReviewDraft
+        } else {
+            Self::IssueComment
+        }
+    }
+
+    /// Only a draft needs an open pull request to submit a review.
+    fn offered(self, state: &ReviewState) -> bool {
+        state.pull_request.with(|pull| match pull {
+            Some(pull) => self != Self::ReviewDraft || pull.is_open(),
+            None => self == Self::IssueComment && state.issue.with(Option::is_some),
+        })
+    }
+
+    fn offered_untracked(self, state: &ReviewState) -> bool {
+        floem::reactive::Effect::untrack(|| self.offered(state))
+    }
+}
+
 /// A message to GitHub that has not been posted: what the review form
 /// lists, the button counts and the gutter marks. `in_reply_to` is the
 /// thread's root comment on GitHub, when it has one; `reply` says the
@@ -5902,8 +5935,7 @@ impl ReviewState {
         self.open_composer_with(thread_id, anchor, draft, destination, None);
     }
 
-    /// Where a new composer about `thread_id` or `anchor` sends: the rules'
-    /// pick, with GitHub only where a draft could go.
+    /// Where a new composer about `thread_id` or `anchor` sends.
     fn destination_for(
         &self,
         thread_id: Option<&str>,
@@ -5926,9 +5958,9 @@ impl ReviewState {
                 agent,
             )
         });
-        // The rules say GitHub where a draft could go; where none can, on
-        // a branch or a pull request no longer open, the last agent.
-        if destination.is_github() && !self.github_offered_for(thread_id, anchor) {
+        if destination.is_github()
+            && !PostKind::for_target(thread.as_ref(), anchor).offered_untracked(self)
+        {
             Destination::agent(self.agent_last.get_untracked().unwrap_or(defaults))
         } else {
             destination
@@ -6387,44 +6419,31 @@ impl ReviewState {
         }
     }
 
-    /// Whether the composer's text, sent to GitHub, posts at once as an
-    /// issue comment: it is about the item as a whole, Conversation's own
-    /// over the timeline or one under a thread that has neither lines nor a place
-    /// on GitHub, so there is nothing to reply under and nothing to draft
-    /// for the review. Untracked.
-    pub fn posts_issue_comment(&self, composer: &Composer) -> bool {
-        self.posts_issue_comment_about(composer.thread_id.as_deref(), composer.anchor.as_ref())
-    }
-
-    /// `posts_issue_comment` for a composer about `thread_id` or `anchor`.
-    fn posts_issue_comment_about(&self, thread_id: Option<&str>, anchor: Option<&Anchor>) -> bool {
-        if anchor.is_some() {
-            return false;
-        }
-        match thread_id {
-            None => true,
-            Some(id) => self.comment_threads.with_untracked(|t| {
-                t.iter()
-                    .find(|t| t.id == id)
-                    .is_some_and(|t| t.anchor.is_none() && t.remote.is_none())
-            }),
-        }
-    }
-
-    /// Whether the composer's text, sent to GitHub, posts at once as a
-    /// reply: it answers a thread that is on GitHub, as github.com's
-    /// Reply does, rather than waiting in a draft for the review. A draft
-    /// being edited stays one. Untracked.
-    pub fn posts_reply(&self, composer: &Composer) -> bool {
+    /// Use the same target for the destination picker and the send action.
+    /// A missing thread must never turn a reply into a top-level comment.
+    fn post_kind(&self, composer: &Composer) -> Option<PostKind> {
+        let anchor = composer.anchor.as_ref();
         let Some(id) = composer.thread_id.as_deref() else {
-            return false;
+            return Some(PostKind::for_target(None, anchor));
         };
-        composer.editing.is_none()
-            && self.comment_threads.with_untracked(|t| {
-                t.iter()
-                    .find(|t| t.id == id)
-                    .is_some_and(|t| t.remote.is_some())
+        self.comment_threads.with_untracked(|threads| {
+            let thread = threads.iter().find(|t| t.id == id)?;
+            let kind = PostKind::for_target(Some(thread), anchor);
+            Some(match kind {
+                PostKind::Reply if composer.editing.is_some() => PostKind::ReviewDraft,
+                _ => kind,
             })
+        })
+    }
+
+    /// A comment about the item as a whole posts at once. Untracked.
+    pub fn posts_issue_comment(&self, composer: &Composer) -> bool {
+        self.post_kind(composer) == Some(PostKind::IssueComment)
+    }
+
+    /// A reply posts at once. A draft being edited stays a draft. Untracked.
+    pub fn posts_reply(&self, composer: &Composer) -> bool {
+        self.post_kind(composer) == Some(PostKind::Reply)
     }
 
     /// The backend complained about something, which may be the send
@@ -6441,57 +6460,17 @@ impl ReviewState {
         });
     }
 
-    /// Whether GitHub is a destination for `composer`: it has lines to
-    /// land on or its thread is on GitHub, and the pull request is open
-    /// to take the review the draft would ride in; or it is about a pull
-    /// request or an issue as a whole, where it posts as an issue
-    /// comment. About lines of a branch there is nowhere to go.
-    /// Untracked.
+    /// Whether GitHub is a destination for `composer`. Untracked.
     pub fn github_offered(&self, composer: &Composer) -> bool {
-        self.github_offered_for(composer.thread_id.as_deref(), composer.anchor.as_ref())
+        self.post_kind(composer)
+            .is_some_and(|kind| kind.offered_untracked(self))
     }
 
-    /// `github_offered` for a composer about `thread_id` or `anchor`.
-    fn github_offered_for(&self, thread_id: Option<&str>, anchor: Option<&Anchor>) -> bool {
-        let open_pull = self
-            .pull_request
-            .with_untracked(|pull| pull.as_ref().is_some_and(|pull| pull.is_open()));
-        if anchor.is_some() {
-            return open_pull;
-        }
-        let on_github = thread_id.is_some_and(|id| {
-            self.comment_threads
-                .with_untracked(|t| t.iter().any(|t| t.id == id && t.remote.is_some()))
-        });
-        if on_github {
-            return open_pull;
-        }
-        let subject = self.pull_request.with_untracked(Option::is_some)
-            || self.issue.with_untracked(Option::is_some);
-        subject && self.posts_issue_comment_about(thread_id, anchor)
-    }
-
-    /// Whether a message from `thread` has anywhere on GitHub to go, as
-    /// `github_offered` asks it of a composer. A thread with lines or a
-    /// place on GitHub takes a draft, which rides in a review, so the
-    /// pull request has to be open to take one. A thread of Perch's own
-    /// with neither has nowhere to reply, so it posts as an issue
-    /// comment about the pull request instead, which a closed one takes
-    /// as well. An issue takes only the comment. What Post to GitHub on
-    /// an agent's message is offered on, and Reply on a reviewer's. A
-    /// tracked read of the pull request and the issue, which land after
-    /// the threads do.
-    #[cfg(test)]
-    pub fn github_offered_on(&self, thread: &CommentThread) -> bool {
-        self.github_offered_for_draft(thread.anchor.is_some() || thread.remote.is_some())
-    }
-
-    pub fn github_offered_for_draft(&self, takes_draft: bool) -> bool {
-        let on_issue = self.issue.with(Option::is_some);
-        self.pull_request.with(|pull| match pull.as_ref() {
-            None => on_issue && !takes_draft,
-            Some(pull) => !takes_draft || pull.is_open(),
-        })
+    /// Quote Reply and Post to GitHub track the pull request or issue,
+    /// which may load after the thread.
+    pub(super) fn github_offered_on(self, thread: &CommentThread) -> impl Fn() -> bool + 'static {
+        let kind = PostKind::for_target(Some(thread), None);
+        move || kind.offered(&self)
     }
 
     /// Every draft in the open item, in thread order and time order within

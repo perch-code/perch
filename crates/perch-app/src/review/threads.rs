@@ -1533,12 +1533,9 @@ pub fn subject_word(state: ReviewState) -> &'static str {
 /// another, then GitHub under a line. The face is the model with the effort in grey
 /// after it, `Sol 6.1 High`, or `GitHub`. A model carries its backend,
 /// so picking one sets both, and keeps the effort where the model takes
-/// it. GitHub can be picked where a draft has somewhere to land, a
-/// composer on lines or under a thread that is on GitHub, and where the
-/// text posts at once as an issue comment: Conversation's own, over a
-/// pull request's or an issue's timeline, or under a thread with neither
-/// lines nor a place on GitHub. A draft being edited stays a draft: the
-/// makers are greyed out, since sending would replace its body, not ask.
+/// it. GitHub can be picked for a review draft on an open pull request
+/// or for an immediate reply or issue comment. While editing a draft
+/// the agent choices are disabled because sending replaces its body.
 fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
     use perch_core::ForgeKind;
 
@@ -4326,9 +4323,9 @@ fn unsettled_actions(
 /// thread has somewhere on GitHub to go, Copy, and Edit. Quote reply opens
 /// the Follow up box with what is selected in `scope`, the answer's text, or else all of it,
 /// quoted, bound for the agent. Post opens the composer under the
-/// thread's last message, bound for GitHub, with the answer as the text:
-/// a follow-up the reader edits and sends as their own, a draft where the
-/// thread takes one and an issue comment where it has no reply to make.
+/// thread's last message, bound for GitHub, with the answer as the text.
+/// The reader can edit it and send it as their own reply, review draft
+/// or issue comment.
 /// Nothing remembers where it came from. A reviewer's message, `editable`,
 /// also has Edit, which opens the composer in its place, for the reader
 /// to trim a finding before posting it.
@@ -4341,7 +4338,6 @@ fn agent_actions(
     scope: floem::ViewId,
     hovered: RwSignal<bool>,
 ) -> floem::AnyView {
-    let takes_draft = thread.anchor.is_some() || thread.remote.is_some();
     let thread_id: Arc<str> = Arc::from(thread.id.as_str());
     let anchor: Option<Arc<perch_core::Anchor>> = thread.anchor.clone().map(Arc::new);
     let edit = editable.map(|id| {
@@ -4383,10 +4379,7 @@ fn agent_actions(
     // threads, so this follows it rather than the message's own rebuild.
     let more = cards::More {
         quote: Some(cards::Quote::new(scope, || true, quote)),
-        post: Some(cards::edit_action(
-            move || state.github_offered_for_draft(takes_draft),
-            post,
-        )),
+        post: Some(cards::edit_action(state.github_offered_on(thread), post)),
         copy: Some(copy),
         edit,
         ..cards::More::default()
@@ -4454,7 +4447,6 @@ fn quote_reply_action(
     // To GitHub, whatever the thread's last message was: an answer to
     // the comment, under the agent's take on it if there is one. Absent
     // where it has nowhere to go, as Post to GitHub is.
-    let takes_draft = thread.anchor.is_some() || thread.remote.is_some();
     let (thread_id, anchor) = (thread.id.clone(), thread.anchor.clone());
     let reply_to: Rc<dyn Fn(Option<String>)> = Rc::new(move |selected| {
         let quote = crate::ask::quote_reply(selected.as_deref().unwrap_or(&body));
@@ -4483,11 +4475,7 @@ fn quote_reply_action(
             None,
         );
     });
-    cards::Quote::new(
-        scope,
-        move || state.github_offered_for_draft(takes_draft),
-        reply_to,
-    )
+    cards::Quote::new(scope, state.github_offered_on(thread), reply_to)
 }
 
 /// A comment from GitHub in a thread, under its author's face and
@@ -7893,8 +7881,49 @@ mod tests {
         state.open_composer(Some("gh-31".into()), None, String::new(), sonnet_medium());
         assert!(
             !state.github_offered(&state.composer.get().unwrap()),
-            "nor a reply on its thread"
+            "a missing thread has no reply target"
         );
+    }
+
+    #[test]
+    fn a_merged_pull_request_still_takes_inline_replies() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_item();
+        let mut merged = pull();
+        merged.state = "closed".into();
+        merged.merged = true;
+        state.pull_request.set(Some(Arc::new(merged)));
+        let thread = resolvable_thread(false);
+        state.comment_threads.set(Arc::new(vec![thread.clone()]));
+        state.open_composer(
+            Some(thread.id.clone()),
+            thread.anchor.clone(),
+            "I'll follow up".into(),
+            sonnet_medium(),
+        );
+        assert_eq!(
+            state.composer.get().unwrap().destination,
+            Destination::GitHub
+        );
+
+        // The picker can also switch back to GitHub from an agent.
+        state.set_destination(Destination::agent(sonnet_medium()));
+        let (backend, mut commands) = Backend::recording();
+        let composer = state.composer.get().unwrap();
+        let view = composer_view(app, state, Rc::new(backend), composer, ThreadFace::Inline);
+        let mut ui = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+        ui.rebuild();
+        ui.paint();
+        click(&mut ui, "composer-destination");
+        click(&mut ui, "menu-row:GitHub");
+        assert!(shown(&ui, "Label: \"Reply\""));
+        click(&mut ui, "composer-send");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::ReplyToThread { thread_id, body, .. })
+                if thread_id == thread.id && body == "I'll follow up"
+        ));
     }
 
     #[test]
@@ -8830,8 +8859,7 @@ mod tests {
     /// Quote reply on a GitHub user's comment opens the composer under the
     /// thread bound for GitHub with the comment quoted, whatever the thread
     /// ends in: here the agent's answer, under which Follow up would open
-    /// on the agent. Only while the pull request is open; on a closed one
-    /// it is absent.
+    /// on the agent. Closing the pull request still leaves the reply.
     #[test]
     fn quote_reply_on_a_github_comment_goes_to_github_under_the_agents_answer() {
         let root = TestRoot::new();
@@ -8879,10 +8907,10 @@ mod tests {
         state.pull_request.set(Some(Arc::new(closed)));
         harness.rebuild();
         harness.paint();
-        assert!(
-            !cards::more::rows(&mut harness, root).contains(&"Quote Reply".to_string()),
-            "nowhere for a draft to go"
-        );
+        cards::more::pick(&mut harness, root, "Quote Reply");
+        let reply = state.composer.get().unwrap();
+        assert_eq!(reply.destination, Destination::GitHub);
+        assert!(state.posts_reply(&reply));
     }
 
     /// A follow-up follows the thread's last message: under rohan's
@@ -9019,7 +9047,7 @@ mod tests {
         assert_eq!(composer.thread_id.as_deref(), Some("gh-31"));
         assert_eq!(composer.destination, Destination::GitHub);
         assert_eq!(composer.anchor, thread.anchor);
-        assert_eq!(composer.editing, None, "a new draft, not an edit");
+        assert_eq!(composer.editing, None, "a new reply");
         assert_eq!(state.composer_draft.get(), "because");
     }
 
@@ -9156,52 +9184,37 @@ mod tests {
         assert_eq!(state.composer_draft.get(), thread.messages[0].body);
     }
 
-    /// Where a message from a thread can go on a pull request. Lines or
-    /// a place on GitHub, either alone, take a draft, which needs the
-    /// pull request open to ride in a review. Neither takes an issue
-    /// comment instead, which a closed pull request still accepts, so
-    /// what closing takes away is the draft and not the comment.
+    /// Only a new line comment needs a review. An existing thread can
+    /// take a reply even when it has no line on the diff.
     #[test]
-    fn a_thread_with_lines_or_a_place_on_github_takes_a_draft_and_one_with_neither_comments() {
+    fn closing_a_pull_request_keeps_replies_and_comments_but_rules_out_new_drafts() {
         let state = state_with_pull_request();
         let mut lines = github_thread_with_private_messages();
         lines.origin = ThreadOrigin::Local;
         lines.remote = None;
-        assert!(state.github_offered_on(&lines), "lines alone");
+        let draft = state.github_offered_on(&lines);
         let mut place = github_thread_with_private_messages();
         place.anchor = None;
-        assert!(state.github_offered_on(&place), "a place on GitHub alone");
+        let reply = state.github_offered_on(&place);
         let mut neither = lines.clone();
         neither.anchor = None;
-        assert!(
-            state.github_offered_on(&neither),
-            "neither, so an issue comment"
-        );
+        let comment = state.github_offered_on(&neither);
+        assert!(draft() && reply() && comment());
 
         let mut closed = pull();
         closed.state = "closed".into();
         state.pull_request.set(Some(Arc::new(closed)));
-        assert!(
-            !state.github_offered_on(&lines),
-            "no review to take the draft"
-        );
-        assert!(!state.github_offered_on(&place), "nor a reply for one");
-        assert!(
-            state.github_offered_on(&neither),
-            "a closed pull request still takes a comment"
-        );
+        assert!(!draft(), "no review to take the draft");
+        assert!(reply(), "a reply on a file");
+        assert!(comment(), "a closed pull request still takes a comment");
 
         state.pull_request.set(None);
-        assert!(
-            !state.github_offered_on(&neither),
-            "a branch has nowhere to post"
-        );
+        assert!(!reply(), "no pull request to reply on");
+        assert!(!comment(), "a branch has nowhere to post");
         state.issue.set(Some(Arc::new(issue())));
-        assert!(
-            state.github_offered_on(&neither),
-            "an issue takes the comment"
-        );
-        assert!(!state.github_offered_on(&lines), "but no draft");
+        assert!(comment(), "an issue takes a comment");
+        assert!(!draft(), "but no draft");
+        assert!(!reply(), "nor a pull request reply");
     }
 
     fn record_finding(app: AppState) {
@@ -9390,9 +9403,8 @@ mod tests {
         );
     }
 
-    /// Post to GitHub is offered only on an open pull request, and the
-    /// pull request lands after the threads, so the action follows it:
-    /// absent until it arrives, gone again when it closes.
+    /// Post to GitHub in an existing thread waits for the pull request
+    /// to load and remains available when it closes.
     #[test]
     fn post_to_github_follows_the_pull_request() {
         let root = TestRoot::new();
@@ -9429,7 +9441,7 @@ mod tests {
         state.pull_request.set(Some(Arc::new(closed)));
         harness.rebuild();
         harness.paint();
-        assert!(!offers_post(&mut harness), "closed takes no review");
+        assert!(offers_post(&mut harness), "a reply needs no review");
     }
 
     /// The draft the reader leaves in `thread`, bound for GitHub.
@@ -10841,6 +10853,11 @@ mod tests {
             .update(|c| c.as_mut().unwrap().editing = Some("draft-1".into()));
         let editing = state.composer.get().unwrap();
         assert!(!state.posts_reply(&editing), "an edited draft stays one");
+        assert!(state.github_offered(&editing));
+        let mut closed = pull();
+        closed.state = "closed".into();
+        state.pull_request.set(Some(Arc::new(closed)));
+        assert!(!state.github_offered(&editing), "the draft needs a review");
     }
 
     /// Close with comment sits beside Comment for the pull request's
