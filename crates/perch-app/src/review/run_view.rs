@@ -15,6 +15,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use floem::context::PaintCx;
+use floem::event::EventPropagation;
 use floem::kurbo::{Affine, BezPath, Circle, Point, Stroke, Vec2};
 use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
@@ -590,8 +591,9 @@ impl RunLayout {
     }
 }
 
-/// The activity and elapsed time toggle the timeline. Keep Stop independent
-/// so folding the steps never hides or triggers it.
+/// The activity and elapsed time toggle the timeline once the run has
+/// steps to fold. Keep Stop independent so folding the steps never hides
+/// or triggers it.
 pub(super) fn run_header(
     app: AppState,
     backend: Rc<Backend>,
@@ -602,6 +604,8 @@ pub(super) fn run_header(
     let doing = Memo::new(move |_| doing_live.with(doing_now));
     let status_live = live.clone();
     let status = Memo::new(move |_| status_live.with(|run| run.status));
+    let steps_live = live.clone();
+    let has_steps = Memo::new(move |_| steps_live.with(|run| !run.steps.is_empty()));
     let run_id = live.with_untracked(|run| run.id.clone());
     let access = crate::review::threads::run_access_picker(backend.clone(), live.clone());
     let stop_word = move || {
@@ -673,20 +677,29 @@ pub(super) fn run_header(
             },
             theme::activity_muted,
         )
+        .debug_name("run-chevron")
         .style(move |s| {
             s.size(11.0, 11.0)
                 .margin_left(4.0)
                 .flex_shrink(0.0_f32)
-                .apply_if(layout.width.get() < 290.0, |s| s.hide())
+                .apply_if(!has_steps.get() || layout.width.get() < 290.0, |s| s.hide())
         }),
     ))
     .debug_name("run-toggle")
-    .action(move || layout.expanded.update(|open| *open = !*open))
-    .style(|s| {
-        timeline_action(s)
-            .height(24.0)
+    .on_event(el::Click, move |_, _| {
+        if has_steps.get_untracked() {
+            layout.expanded.update(|open| *open = !*open);
+            EventPropagation::Stop
+        } else {
+            EventPropagation::Continue
+        }
+    })
+    .style(move |s| {
+        s.height(24.0)
             .items_center()
             .min_width(0.0)
+            .selectable(false)
+            .apply_if(has_steps.get(), timeline_action)
     });
     // Token counts and long commands belong in the tip so hovering never
     // displaces a stop button or a model name.
@@ -732,6 +745,7 @@ pub fn doing_row(doing: Memo<(String, String, bool)>) -> impl IntoView {
             .apply_if(code, |s| s.font_family(theme::CODE_FONT_STACK.to_string()))
             .color(theme::fg_muted())
             .margin_left(5.0)
+            .selectable(false)
             .text_ellipsis()
             .min_width(0.0)
             .apply_if(arg.is_empty(), |s| s.hide())
@@ -1283,17 +1297,30 @@ fn step_path(state: ReviewState, path: String) -> floem::AnyView {
 // ---------------------------------------------------------------------
 
 /// The line over a run that is over, "Worked for 4m 12s · read 11 files,
-/// ran 4 commands", which opens its words and calls beneath it.
+/// ran 4 commands", which opens its words and calls beneath it. When the
+/// run has no steps to open, the line stays plain text without a toggle.
 pub fn run_fold(state: ReviewState, run: &RunRecord, mut steps: Vec<RunStep>) -> impl IntoView {
     // A run that finished with the reader's words unread asked them as
     // the next question, which the thread shows.
     if run.status == RunStatus::Completed {
         steps.retain(|step| !(step.user && step.pending));
     }
-    let run_id = run.id.clone();
-    let open = Memo::new(move |_| state.expanded_runs.with(|e| e.contains(&run_id)));
     let (main, detail) = fold_words(run, &steps);
     let alone = detail.is_empty();
+    if steps.is_empty() {
+        return Stack::horizontal((Label::derived(move || main.clone()).style(|s| {
+            s.font_size(theme::TEXT_META)
+                .color(theme::activity_muted())
+                .selectable(false)
+                .text_ellipsis()
+                .min_width(0.0)
+        }),))
+        .debug_name("run-fold")
+        .style(|s| s.items_center().width_full().min_width(0.0).height(24.0))
+        .into_any();
+    }
+    let run_id = run.id.clone();
+    let open = Memo::new(move |_| state.expanded_runs.with(|e| e.contains(&run_id)));
     let toggle_id = run.id.clone();
     let steps = Rc::new(steps);
     Stack::vertical((
@@ -1364,6 +1391,7 @@ pub fn run_fold(state: ReviewState, run: &RunRecord, mut steps: Vec<RunStep>) ->
         .style(|s| s.width_full()),
     ))
     .style(|s| s.flex_col().width_full())
+    .into_any()
 }
 
 /// The fold's words: how long the run worked, and, after a dot, what it
@@ -1881,5 +1909,157 @@ mod tests {
             hit + id.children().into_iter().map(count_steps).sum::<usize>()
         }
         assert_eq!(count_steps(steps_after), 2);
+    }
+
+    #[test]
+    fn a_run_header_without_steps_is_not_a_toggle() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        use floem::style::{Cursor, CursorStyle};
+
+        let is_tab_stop = |id: ViewId| {
+            id.focus_nav_meta_for_element(id.get_element_id())
+                .is_some_and(|meta| meta.is_keyboard_navigable())
+        };
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let run = RwSignal::new(RunRecord {
+            status: RunStatus::Queued,
+            latest_activity: Some("Waiting for a Gemini execution slot".into()),
+            ..RunRecord::default()
+        });
+        let live = crate::review::threads::LiveRun::Streaming(Memo::new(move |_| {
+            std::sync::Arc::new(run.get())
+        }));
+        let layout = RunLayout::new();
+        layout.width.set(600.0);
+        let view = Container::new(run_header(app, Rc::new(Backend::detached()), live, layout))
+            .debug_name("page")
+            .style(|s| s.width(500.0).height_full());
+        let mut harness = HeadlessHarness::new_with_size(root, view, 600.0, 120.0);
+        for _ in 0..2 {
+            harness.rebuild();
+            harness.paint();
+        }
+
+        let toggle = crate::review::header::tests::named(harness.root_id(), "run-toggle").unwrap();
+        let chevron =
+            crate::review::header::tests::named(harness.root_id(), "run-chevron").unwrap();
+        assert_eq!(chevron.get_visual_rect_no_clip().width(), 0.0);
+        assert!(!is_tab_stop(toggle));
+
+        let center = toggle.get_visual_rect_no_clip().center();
+        harness.pointer_move(center.x, center.y);
+        harness.recompute_styles();
+        assert_ne!(
+            harness.get_computed_style(toggle).get(Cursor),
+            Some(CursorStyle::Pointer)
+        );
+        let arg = crate::review::header::tests::named(
+            harness.root_id(),
+            "Label: \"for a Gemini execution slot\"",
+        )
+        .unwrap();
+        assert_eq!(harness.get_computed_style(arg).get(Cursor), None);
+
+        harness.click(center.x, center.y);
+        harness.rebuild();
+        assert!(
+            layout.expanded.get_untracked(),
+            "clicking a header with no steps does not flip expanded"
+        );
+
+        // Once the run gets a slot and records a step, the header becomes a toggle.
+        run.update(|r| {
+            r.status = RunStatus::Running;
+            r.steps = vec![step("Read src/lib.rs", true)];
+        });
+        for _ in 0..2 {
+            harness.rebuild();
+            harness.paint();
+        }
+        assert!(chevron.get_visual_rect_no_clip().width() > 0.0);
+        assert!(is_tab_stop(toggle));
+        let center = toggle.get_visual_rect_no_clip().center();
+        harness.pointer_move(center.x, center.y);
+        harness.recompute_styles();
+        assert_eq!(
+            harness.get_computed_style(toggle).get(Cursor),
+            Some(CursorStyle::Pointer)
+        );
+        harness.click(center.x, center.y);
+        harness.rebuild();
+        assert!(!layout.expanded.get_untracked());
+        harness.click(center.x, center.y);
+        harness.rebuild();
+        assert!(layout.expanded.get_untracked());
+    }
+
+    #[test]
+    fn a_finished_run_without_steps_is_not_a_toggle() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        use floem::style::{Cursor, CursorStyle};
+
+        let is_tab_stop = |id: ViewId| {
+            id.focus_nav_meta_for_element(id.get_element_id())
+                .is_some_and(|meta| meta.is_keyboard_navigable())
+        };
+
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        let empty = RunRecord {
+            id: "empty-run".into(),
+            status: RunStatus::Completed,
+            duration_ms: Some(14_000),
+            ..RunRecord::default()
+        };
+        let with_steps = RunRecord {
+            id: "stepped-run".into(),
+            status: RunStatus::Completed,
+            duration_ms: Some(25_000),
+            ..RunRecord::default()
+        };
+        let view = Stack::vertical((
+            Container::new(run_fold(state, &empty, Vec::new())).debug_name("empty-box"),
+            Container::new(run_fold(state, &with_steps, vec![step("Read a.rs", false)]))
+                .debug_name("stepped-box"),
+        ))
+        .style(|s| s.flex_col().width(400.0));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 500.0, 300.0);
+        for _ in 0..2 {
+            harness.rebuild();
+            harness.paint();
+        }
+
+        let empty_box =
+            crate::review::header::tests::named(harness.root_id(), "empty-box").unwrap();
+        let empty_fold = crate::review::header::tests::named(empty_box, "run-fold").unwrap();
+        assert_eq!(empty_fold.children().len(), 1, "label only, no chevron");
+        assert!(!is_tab_stop(empty_fold));
+        let at = empty_fold.get_visual_rect_no_clip().center();
+        harness.pointer_move(at.x, at.y);
+        harness.recompute_styles();
+        assert_ne!(
+            harness.get_computed_style(empty_fold).get(Cursor),
+            Some(CursorStyle::Pointer)
+        );
+        harness.click(at.x, at.y);
+        harness.rebuild();
+        assert!(state.expanded_runs.get_untracked().is_empty());
+
+        let stepped_box =
+            crate::review::header::tests::named(harness.root_id(), "stepped-box").unwrap();
+        let stepped_fold = crate::review::header::tests::named(stepped_box, "run-fold").unwrap();
+        assert!(is_tab_stop(stepped_fold));
+        let at = stepped_fold.get_visual_rect_no_clip().center();
+        harness.pointer_move(at.x, at.y);
+        harness.recompute_styles();
+        assert_eq!(
+            harness.get_computed_style(stepped_fold).get(Cursor),
+            Some(CursorStyle::Pointer)
+        );
+        harness.click(at.x, at.y);
+        harness.rebuild();
+        assert!(state.expanded_runs.get_untracked().contains("stepped-run"));
     }
 }

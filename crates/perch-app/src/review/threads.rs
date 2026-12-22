@@ -6307,6 +6307,17 @@ mod tests {
             "Label: \"for the Work run in this worktree\""
         )
         .is_some());
+        // With no steps yet, the activity line is not a toggle: no chevron,
+        // no pointer cursor, and clicking it does nothing.
+        assert!(!shown(&harness, "run-chevron"));
+        let toggle = find(harness.root_id(), "run-toggle").unwrap();
+        let at = toggle.get_visual_rect_no_clip().center();
+        harness.pointer_move(at.x, at.y);
+        harness.recompute_styles();
+        assert_ne!(
+            harness.get_computed_style(toggle).get(floem::style::Cursor),
+            Some(CursorStyle::Pointer)
+        );
     }
 
     /// Stop shows at once on the run's line: the scheduler's word that
@@ -6430,6 +6441,7 @@ mod tests {
         let model = rect(&harness, "Label: \"Claude Opus\"");
         let activity = rect(&harness, "run-toggle");
         let stop = rect(&harness, "run-stop");
+        assert!(shown(&harness, "run-chevron"));
         assert!(model.x1 <= activity.x0 && activity.x1 <= stop.x0);
         assert!((model.center().y - activity.center().y).abs() < 2.0);
         assert!((model.center().y - stop.center().y).abs() < 2.0);
