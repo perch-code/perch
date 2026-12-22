@@ -36,10 +36,10 @@
 //! The views of one [`passage`], a comment's body, select together as a
 //! browser's paragraphs do: a drag that leaves the view it began in for
 //! another takes the rest of its own text, all of each view between, and
-//! the other's up to the pointer, and Cmd-C copies those runs joined by
-//! line breaks, or tabs between the cells of a row. The view the drag
-//! began in keeps the focus and so owns the selection; each view paints
-//! what that one has taken of it while it has the focus.
+//! the other's up to the pointer. Copy and Cmd-C use the passage's
+//! Markdown when available. Quote Reply takes the visible words. The
+//! view the drag began in keeps the focus and owns the selection. Each
+//! view paints what the focused view has taken of it.
 //!
 //! Cmd-F on Conversation looks through the linked text shown on the page,
 //! which is its prose, and each view tints what was found in it, under
@@ -57,7 +57,7 @@
 //! bytes of the text, so a selection takes it when it takes the place
 //! the box sits at, and a copy puts it back as `$TeX$`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::{Rc, Weak};
@@ -322,12 +322,30 @@ enum Unit {
     Whole,
 }
 
+/// The bytes selected in one run, possibly part of a longer passage.
+pub(super) struct SelectedRun<'a> {
+    pub text: &'a str,
+    pub range: Range<usize>,
+    pub across_runs: bool,
+}
+
+/// Append the selected range, including any Markdown separating it from
+/// the preceding run.
+type CopyRange = Box<dyn Fn(&mut String, SelectedRun<'_>)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionFor {
+    Clipboard,
+    Quote,
+}
+
 /// What a view shares with the rest of its passage: its text, the layout
 /// of it for hit-testing, and what a drag begun in another view has
 /// taken of it.
 struct Leaf {
     id: ViewId,
     text: String,
+    copy_range: OnceCell<CopyRange>,
     /// The text's attributes and its strikes, as the appearance has them.
     attrs: RefCell<AttrsList>,
     strikes: RefCell<Vec<Strike>>,
@@ -553,6 +571,9 @@ struct Released;
 /// Told to a view whose selection is to go: see [`clear`].
 struct Cleared;
 
+/// The menu can open on any paragraph. Ask the selection owner to copy it.
+struct CopySelection;
+
 /// Told to a view to select all text in its passage (or itself).
 struct SelectAll;
 
@@ -611,14 +632,14 @@ fn text_menu(
         } else {
             passage_of(anchor).unwrap_or(anchor)
         };
-        if let Some((_, text)) = selection_under(scope) {
+        if let Some((owner, _)) = selection_under(scope) {
             menu = menu.item("Copy", |item| {
                 let item = item.icon(SidebarIcon::Copy);
                 let item = match Shortcut::parse("super+KeyC") {
                     Some(shortcut) => item.accelerator(shortcut),
                     None => item,
                 };
-                item.action(move || copy_to_clipboard(text.clone()))
+                item.action(move || owner.update_state(CopySelection))
             });
         }
         if let Some(hook) = quote_of(anchor) {
@@ -829,7 +850,7 @@ pub fn linked_text(
     text: String,
     links: Vec<(Range<usize>, Target)>,
     styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
-) -> impl IntoView {
+) -> LinkedText {
     linked_text_with(text, links, Vec::new(), styled)
 }
 
@@ -840,7 +861,7 @@ pub fn linked_text_with(
     links: Vec<(Range<usize>, Target)>,
     formulas: Vec<Inline>,
     styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
-) -> impl IntoView {
+) -> LinkedText {
     linked(text, links, formulas, Vec::new(), None, false, styled)
 }
 
@@ -854,7 +875,7 @@ pub fn linked_text_citing(
     citations: Vec<Citation>,
     shared_citation: Option<RwSignal<Option<usize>>>,
     styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
-) -> impl IntoView {
+) -> LinkedText {
     linked(
         text,
         links,
@@ -884,7 +905,7 @@ fn linked(
     shared_citation: Option<RwSignal<Option<usize>>>,
     one_line: bool,
     styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
-) -> impl IntoView {
+) -> LinkedText {
     let id = ViewId::new();
     let (attrs, strikes) = if one_line {
         (AttrsList::new(Attrs::new()), Vec::new())
@@ -898,6 +919,7 @@ fn linked(
     let leaf = Rc::new(Leaf {
         id,
         text,
+        copy_range: OnceCell::new(),
         attrs: RefCell::new(attrs),
         strikes: RefCell::new(strikes),
         shadow: RefCell::new(None),
@@ -1254,6 +1276,13 @@ fn byte_of(layout: &TextLayout, cursor: Cursor) -> usize {
 }
 
 impl LinkedText {
+    /// Supply the Markdown for a selection without changing the displayed
+    /// text used for finding, highlighting and quoting.
+    pub(super) fn with_copy(self, copy: impl Fn(&mut String, SelectedRun<'_>) + 'static) -> Self {
+        assert!(self.leaf.copy_range.set(Box::new(copy)).is_ok());
+        self
+    }
+
     fn with_shadow<T>(&self, with: impl FnOnce(&TextLayout, Point) -> T) -> Option<T> {
         self.leaf.with_shadow(with)
     }
@@ -1518,45 +1547,67 @@ impl LinkedText {
             .reduce(|a, b| a.union(b))
     }
 
-    /// The selected text. What a drag took of several views is their
-    /// runs joined: by a tab beside one another, as a row's cells, a line
-    /// break one straight under the other, as a list's items, and a blank
-    /// line with any room between, as paragraphs.
-    fn selected_text(&self) -> Option<String> {
-        if !self.spread.is_empty() {
-            let mut out = String::new();
-            let mut above: Option<Rect> = None;
-            for leaf in self.spread.iter().filter_map(|id| leaf(*id)) {
-                let taken = leaf.taken.borrow().clone();
-                let Some((owner, range)) = taken else {
-                    continue;
-                };
-                if owner != self.id || range.is_empty() {
-                    continue;
-                }
-                let rect = leaf.id.get_visual_rect_no_clip();
-                if let Some(above) = above {
-                    out.push_str(if rect.y0 < above.y1 && rect.x0 >= above.x1 {
-                        "\t"
-                    } else if rect.y0 - above.y1 > 1.0 {
-                        "\n\n"
-                    } else {
-                        "\n"
-                    });
-                }
-                out.push_str(&leaf.copied(range));
-                above = Some(rect);
+    /// Copy lets Markdown runs supply their own formatting. For quoting
+    /// and plain text infer tabs and line breaks from the layout.
+    fn selected_text(&self, purpose: SelectionFor) -> Option<String> {
+        let mut out = String::new();
+        let mut above: Option<Rect> = None;
+        let mut append = |leaf: &Leaf, range: Range<usize>| {
+            if let (SelectionFor::Clipboard, Some(copy)) = (purpose, leaf.copy_range.get()) {
+                copy(
+                    &mut out,
+                    SelectedRun {
+                        text: &leaf.text,
+                        range,
+                        across_runs: !self.spread.is_empty(),
+                    },
+                );
+                return;
             }
-            return (!out.is_empty()).then_some(out);
+            let rect = leaf.id.get_visual_rect_no_clip();
+            if let Some(above) = above {
+                out.push_str(if rect.y0 < above.y1 && rect.x0 >= above.x1 {
+                    "\t"
+                } else if rect.y0 - above.y1 > 1.0 {
+                    "\n\n"
+                } else {
+                    "\n"
+                });
+            }
+            out.push_str(&leaf.copied(range));
+            above = Some(rect);
+        };
+        if self.spread.is_empty() {
+            append(&self.leaf, self.selected_range()?);
+        } else {
+            for leaf in self.spread.iter().filter_map(|id| leaf(*id)) {
+                if let Some((owner, range)) = leaf.taken.borrow().as_ref() {
+                    // Empty table cells still contribute column separators.
+                    if *owner == self.id
+                        && (!range.is_empty()
+                            || (purpose == SelectionFor::Clipboard && leaf.text.is_empty()))
+                    {
+                        append(&leaf, range.clone());
+                    }
+                }
+            }
         }
-        Some(self.leaf.copied(self.selected_range()?))
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn copy_selection(&self) -> bool {
+        let Some(text) = self.selected_text(SelectionFor::Clipboard) else {
+            return false;
+        };
+        copy_to_clipboard(text);
+        true
     }
 
     /// Tells [`selected_under`] what this view has selected now: its text,
     /// or nothing where the selection it had is gone.
     fn publish(&self) {
         self.leaf.dismiss_quote_button();
-        let text = self.selected_text();
+        let text = self.selected_text(SelectionFor::Quote);
         let button = text
             .as_deref()
             .filter(|text| !text.trim().is_empty())
@@ -2176,6 +2227,10 @@ impl View for LinkedText {
             }
             return;
         }
+        if state.is::<CopySelection>() {
+            self.copy_selection();
+            return;
+        }
         if state.is::<SelectAll>() {
             if self.select_all() {
                 cx.window_state.request_paint(self.id);
@@ -2306,8 +2361,7 @@ impl View for LinkedText {
                 return EventPropagation::Stop;
             }
             Event::Key(key) if cx.phase == Phase::Target && is_copy(key) => {
-                if let Some(text) = self.selected_text() {
-                    copy_to_clipboard(text);
+                if self.copy_selection() {
                     return EventPropagation::Stop;
                 }
             }
@@ -3493,6 +3547,7 @@ mod tests {
             let leaf = Leaf {
                 id: ViewId::new(),
                 text: "x is ".into(),
+                copy_range: OnceCell::new(),
                 attrs: RefCell::new(prose(15.0)),
                 strikes: RefCell::new(Vec::new()),
                 shadow: RefCell::new(None),

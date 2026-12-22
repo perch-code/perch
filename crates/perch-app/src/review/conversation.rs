@@ -4725,7 +4725,7 @@ mod tests {
         }
 
         let mut discussion = discussion();
-        discussion.comments[0].body = "Thanks @rodesai for the fix".into();
+        discussion.comments[0].body = "**Thanks** @rodesai for the fix".into();
         let (mut harness, _, state) =
             app_harness_on(crate::backend::Backend::detached(), discussion);
         copied();
@@ -4742,7 +4742,7 @@ mod tests {
         pick_row(&mut harness, "Quote Reply");
         assert_eq!(
             state.composer_draft.get(),
-            "> Thanks @rodesai for the fix\n\n"
+            "> **Thanks** @rodesai for the fix\n\n"
         );
         state.close_composer();
 
@@ -4759,7 +4759,7 @@ mod tests {
             vec!["Copy", "Quote Reply", "Select All"]
         );
         pick_row(&mut harness, "Copy");
-        assert_eq!(copied(), vec!["Thanks".to_string()]);
+        assert_eq!(copied(), ["**Thanks**"]);
         assert_eq!(selected_under(comment).as_deref(), Some("Thanks"));
 
         // Right-clicking a link (@rodesai) in the comment keeps link items alongside Copy and Quote Reply.
@@ -4803,17 +4803,28 @@ mod tests {
         pick_row(&mut harness, "Quote Reply");
         assert_eq!(
             state.composer_draft.get(),
-            "> Thanks @rodesai for the fix\n\n"
+            "> **Thanks** @rodesai for the fix\n\n"
         );
         state.close_composer();
 
-        // Right-clicking selected text in an agent answer quotes to the agent.
+        // Select All on the answer's paragraph and Copy from its heading.
+        let answer = "### Why\n\nbecause the `lock`";
         let mut thread = thread();
-        thread.messages[1].body = "because the lock".into();
+        thread.messages[1].body = answer.into();
         state.set_comment_threads(Arc::new(vec![thread]));
         harness.rebuild();
         harness.paint();
         let card = find(harness.root_id(), "card:thread").unwrap();
+        for (text, action) in [("because the lock", "Select All"), ("Why", "Copy")] {
+            let rect = leaf_of(&mut harness, card, text).get_visual_rect_no_clip();
+            harness.secondary_pointer_down(rect.x0 + 6.0, rect.y0 + 8.0);
+            harness.rebuild();
+            harness.paint();
+            pick_row(&mut harness, action);
+        }
+        assert_eq!(copied(), [answer]);
+
+        // Right-clicking selected text in an agent answer quotes to the agent.
         select_first_word(&mut harness, card, "because the lock");
         let leaf = leaf_of(&mut harness, card, "because the lock");
         let rect = leaf.get_visual_rect_no_clip();

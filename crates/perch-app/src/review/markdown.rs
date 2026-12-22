@@ -48,6 +48,7 @@
 //! alt text or file name, other raw HTML by its text, code in a fence is
 //! not coloured, and a cell's wrapped lines all start at the left.
 
+mod copy;
 mod links;
 pub(super) use links::Links;
 use perch_forge::WebUrlTarget;
@@ -116,6 +117,8 @@ pub struct Span {
     pub code: bool,
     /// The destination, when the run is a link.
     pub link: Option<String>,
+    /// A bare address, issue, mention or SHA that needs no link markup.
+    pub inferred: bool,
     pub strike: bool,
     /// A footnote's mark: its number, raised.
     pub footnote: bool,
@@ -593,6 +596,7 @@ fn push_text(spans: &mut Vec<Span>, style: &Span, text: &str) {
                 && last.italic == style.italic
                 && last.code == style.code
                 && last.link == style.link
+                && last.inferred == style.inferred
                 && last.strike == style.strike
                 && last.footnote == style.footnote =>
         {
@@ -802,6 +806,7 @@ impl<'a> Builder<'a> {
                         push_text(
                             spans,
                             &Span {
+                                inferred: link.is_some(),
                                 link,
                                 ..style.span()
                             },
@@ -814,6 +819,7 @@ impl<'a> Builder<'a> {
                             push_text(
                                 spans,
                                 &Span {
+                                    inferred: true,
                                     link,
                                     ..style.span()
                                 },
@@ -826,6 +832,7 @@ impl<'a> Builder<'a> {
                         for (piece, sha) in commit_refs(piece, self.commits) {
                             let s = match sha {
                                 Some(sha) => Span {
+                                    inferred: true,
                                     code: true,
                                     link: self.links.target(WebUrlTarget::Commit {
                                         repo: repo.clone(),
@@ -846,11 +853,13 @@ impl<'a> Builder<'a> {
                 Some(_) => format!("http://{run}"),
                 None => run.to_string(),
             };
+            let short = self.links.address(run);
             let s = Span {
                 link: Some(link),
+                inferred: short.is_none(),
                 ..style.span()
             };
-            push_text(spans, &s, self.links.address(run).as_deref().unwrap_or(run));
+            push_text(spans, &s, short.as_deref().unwrap_or(run));
         }
     }
 
@@ -2692,6 +2701,7 @@ fn linked_body(text: &str, state: ReviewState, kind: BodyKind) -> AnyView {
         size: theme::TEXT_BODY,
         color: theme::fg,
         depth: 0,
+        prefix: copy::Prefix::default(),
         refs: Refs::of(state),
         routing: state.forge_routing,
         foot: None,
@@ -2778,6 +2788,7 @@ pub fn render_marked(
         size: theme::TEXT_BODY,
         color: theme::fg,
         depth: 0,
+        prefix: copy::Prefix::default(),
         refs: Refs::of(state),
         routing: state.forge_routing,
         foot: None,
@@ -2893,6 +2904,7 @@ pub(super) fn render_suggesting(
         size: theme::TEXT_BODY,
         color: theme::fg,
         depth: 0,
+        prefix: copy::Prefix::default(),
         refs: Refs::of(state),
         routing: state.forge_routing,
         foot,
@@ -3026,6 +3038,7 @@ fn render_blocks_for(
             size,
             color: theme::fg,
             depth: 0,
+            prefix: copy::Prefix::default(),
             refs: None,
             routing,
             foot: None,
@@ -3042,6 +3055,7 @@ struct Ctx {
     size: f32,
     color: fn() -> Color,
     depth: usize,
+    prefix: copy::Prefix,
     refs: Option<Refs>,
     routing: Option<crate::state::ForgeRouting>,
     /// What a suggested change has under it.
@@ -3112,7 +3126,7 @@ fn codex_gap(prev: &Block, block: &Block) -> f64 {
     }
 }
 
-fn stack(blocks: Vec<Block>, ctx: Ctx) -> AnyView {
+fn stack(blocks: Vec<Block>, mut ctx: Ctx) -> AnyView {
     let unit = space(ctx.size);
     let gaps: Vec<f64> = std::iter::once(0.0)
         .chain(
@@ -3138,6 +3152,7 @@ fn stack(blocks: Vec<Block>, ctx: Ctx) -> AnyView {
             block_view(block, ctx.clone())
         };
         children.push(view.style(move |s| s.margin_top(gap)).into_any());
+        ctx.prefix.next_block();
     }
     Stack::vertical_from_iter(children)
         .style(move |s| s.flex_col().width_full())
@@ -3146,15 +3161,7 @@ fn stack(blocks: Vec<Block>, ctx: Ctx) -> AnyView {
 
 fn block_view(block: Block, ctx: Ctx) -> AnyView {
     match block {
-        Block::Paragraph(spans) => text_view(
-            spans,
-            ctx.size,
-            theme::weight_body(),
-            ctx.color,
-            prose_leading(),
-            ctx.refs,
-            ctx.hovered_citation,
-        ),
+        Block::Paragraph(spans) => text_view(spans, theme::weight_body(), prose_leading(), ctx),
         Block::Image(image) => image_view(images::origin(&image.src), vec![(image, 0.0)], ctx),
         Block::Math(formula) => {
             math::display(formula, f64::from(ctx.size * math::SCALE), ctx.color).into_any()
@@ -3167,6 +3174,7 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
             blocks,
             Ctx {
                 color: theme::fg_muted,
+                prefix: ctx.prefix.quote(),
                 ..ctx
             },
         )
@@ -3180,7 +3188,11 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
             alert: Some(alert),
             blocks,
         } => alert_view(alert, blocks, ctx),
-        Block::List { start, items, .. } => list_view(start, items, ctx),
+        Block::List {
+            start,
+            tight,
+            items,
+        } => list_view(start, tight, items, ctx),
         Block::Code {
             lang: Some(lang),
             text,
@@ -3377,12 +3389,9 @@ fn loaded_image_view(image: Image, ctx: Ctx) -> AnyView {
                     link: Some(image.target().to_owned()),
                     ..Span::default()
                 }],
-                ctx.size,
                 theme::weight_body(),
-                ctx.color,
                 prose_leading(),
-                ctx.refs.clone(),
-                ctx.hovered_citation,
+                ctx.clone(),
             ),
         },
     )
@@ -3445,12 +3454,12 @@ fn details_view(summary: Vec<Span>, blocks: Vec<Block>, ctx: Ctx) -> AnyView {
         chevron,
         prose_view(
             summary,
-            ctx.size,
             theme::weight_body(),
-            ctx.color,
             prose_leading(),
-            None,
-            ctx.hovered_citation,
+            Ctx {
+                refs: None,
+                ..ctx.clone()
+            },
             false,
         )
         .style(|s| s.min_width(0.0).flex_shrink(1.0_f32)),
@@ -3532,18 +3541,19 @@ fn heading_view(level: u8, spans: Vec<Span>, ctx: Ctx) -> AnyView {
     };
     text_view(
         spans,
-        size,
         theme::weight_strong(),
-        ctx.color,
         leading,
-        ctx.refs,
-        ctx.hovered_citation,
+        Ctx {
+            size,
+            prefix: ctx.prefix.heading(level),
+            ..ctx
+        },
     )
     .debug_name(format!("heading:{level}"))
     .into_any()
 }
 
-fn alert_view(alert: Alert, blocks: Vec<Block>, ctx: Ctx) -> AnyView {
+fn alert_view(alert: Alert, blocks: Vec<Block>, mut ctx: Ctx) -> AnyView {
     let (title, icon, color): (_, _, fn() -> Color) = match alert {
         Alert::Note => ("Note", SidebarIcon::Note, theme::alert_note),
         Alert::Tip => ("Tip", SidebarIcon::Tip, theme::alert_tip),
@@ -3562,6 +3572,7 @@ fn alert_view(alert: Alert, blocks: Vec<Block>, ctx: Ctx) -> AnyView {
         }),
     ))
     .style(|s| s.items_center());
+    ctx.prefix = ctx.prefix.alert(title);
     Stack::vertical((header, stack(blocks, ctx)))
         .style(move |s| {
             s.flex_col()
@@ -3584,7 +3595,7 @@ fn bullet(depth: usize) -> &'static str {
     }
 }
 
-fn list_view(start: Option<u64>, items: Vec<Item>, ctx: Ctx) -> AnyView {
+fn list_view(start: Option<u64>, tight: bool, items: Vec<Item>, ctx: Ctx) -> AnyView {
     let size = ctx.size;
     let depth = ctx.depth;
     let inner = Ctx {
@@ -3630,9 +3641,18 @@ fn list_view(start: Option<u64>, items: Vec<Item>, ctx: Ctx) -> AnyView {
                     .into_any()
                 }
             };
+            let mut item_ctx = inner.clone();
+            if i > 0 {
+                item_ctx.prefix.next_block();
+            }
+            item_ctx.prefix.item(
+                start.map(|n| n + i as u64),
+                item.checked,
+                if i == 0 { depth > 0 } else { tight },
+            );
             Stack::horizontal((
                 marker,
-                stack(item.blocks, inner.clone())
+                stack(item.blocks, item_ctx)
                     .style(|s| s.min_width(0.0).flex_grow(1.0_f32))
                     .debug_name(format!("item-body:{depth}")),
             ))
@@ -3714,9 +3734,12 @@ fn code_view(text: String, lang: Option<String>, ctx: Ctx) -> AnyView {
     let run_text = whole.clone();
     let run = linked_run(plan, ctx.refs, move |links| {
         let styled_links: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+        let prefix = ctx.prefix.clone();
+        let lang = lang.clone();
         linked_text(run_text.to_string(), links, move || {
             (code_attrs(code_size, &styled_links), Vec::new())
         })
+        .with_copy(move |out, run| prefix.code(out, run, lang.as_deref()))
         .style(|s| s.width_full())
         .into_any()
     });
@@ -3856,14 +3879,21 @@ fn table_view(
     ctx: Ctx,
 ) -> AnyView {
     let columns = align.len().max(head.len()).max(1);
-    let align_of = |col: usize| align.get(col).copied().unwrap_or(Align::Left);
+    let mut align = align;
+    align.resize(columns, Align::Left);
+    let align: Rc<[Align]> = align.into();
+    let cell = |spans, column, kind| {
+        let mut ctx = ctx.clone();
+        ctx.prefix.cell(column, kind == Cell::Head, align.clone());
+        cell_view(spans, align[column], ctx, kind)
+    };
     let quiet = ctx.quiet;
     let mut cells: Vec<AnyView> = Vec::new();
     let mut head = head;
     head.resize(columns, Vec::new());
     for (col, spans) in head.into_iter().enumerate() {
         cells.push(
-            cell_view(spans, align_of(col), ctx.clone(), Cell::Head)
+            cell(spans, col, Cell::Head)
                 .debug_name(format!("cell:0:{col}"))
                 .into_any(),
         );
@@ -3878,7 +3908,7 @@ fn table_view(
         };
         for (col, spans) in row.into_iter().enumerate() {
             cells.push(
-                cell_view(spans, align_of(col), ctx.clone(), kind)
+                cell(spans, col, kind)
                     .style(move |s| {
                         // GitHub stripes every other row; a document's
                         // rows have only their rules.
@@ -3937,17 +3967,14 @@ fn cell_view(spans: Vec<Span>, align: Align, ctx: Ctx, kind: Cell) -> AnyView {
     // a width of its own, even a percentage, would throw the column's
     // measure off. A table is set a step under the prose, as Codex sets it.
     let size = small_size(ctx.size);
+    let quiet = ctx.quiet;
     let text = prose_view(
         spans,
-        size,
         weight,
-        color,
         prose_leading(),
-        ctx.refs,
-        ctx.hovered_citation,
+        Ctx { size, color, ..ctx },
         false,
     );
-    let quiet = ctx.quiet;
     Container::new(text)
         .style(move |s| {
             // With no box, a document's first column starts where its
@@ -3989,7 +4016,7 @@ fn footnotes_view(notes: Vec<Vec<Block>>, ctx: Ctx) -> AnyView {
         .collect();
     Stack::vertical((
         Empty::new().style(|s| s.width_full().height(1.0).background(theme::border())),
-        list_view(Some(1), items, small),
+        list_view(Some(1), true, items, small),
     ))
     .style(|s| s.flex_col().width_full().gap(8.0).margin_top(8.0))
     .into_any()
@@ -4258,44 +4285,30 @@ fn reference_meta_for(
 }
 
 /// One wrapped run of text with inline styles, across its container.
-fn text_view(
-    spans: Vec<Span>,
-    size: f32,
-    weight: FontWeight,
-    color: fn() -> Color,
-    leading: LineHeightValue,
-    refs: Option<Refs>,
-    hovered_citation: Option<RwSignal<Option<usize>>>,
-) -> AnyView {
-    prose_view(
-        spans,
-        size,
-        weight,
-        color,
-        leading,
-        refs,
-        hovered_citation,
-        true,
-    )
-    .style(|s| s.width_full())
-    .into_any()
+fn text_view(spans: Vec<Span>, weight: FontWeight, leading: LineHeightValue, ctx: Ctx) -> AnyView {
+    prose_view(spans, weight, leading, ctx, true)
+        .style(|s| s.width_full())
+        .into_any()
 }
 
 /// The run, sized by whoever places it, or across its container when
-/// `fill` is set: rich text wrapped so that it can be dragged over and
-/// copied, its links followed and its struck spans ruled through, none of
-/// which floem's own view does.
-#[allow(clippy::too_many_arguments)]
+/// `fill` is set. Styling and Copy share the same spans.
 fn prose_view(
     spans: Vec<Span>,
-    size: f32,
     weight: FontWeight,
-    color: fn() -> Color,
     leading: LineHeightValue,
-    refs: Option<Refs>,
-    hovered_citation: Option<RwSignal<Option<usize>>>,
+    ctx: Ctx,
     fill: bool,
 ) -> AnyView {
+    let Ctx {
+        size,
+        color,
+        refs,
+        hovered_citation,
+        prefix,
+        ..
+    } = ctx;
+    let spans: Rc<[Span]> = spans.into();
     let plan = plan(&spans, refs.as_ref());
     let draw_refs = refs.clone();
     linked_run(plan, refs, move |links| {
@@ -4308,6 +4321,8 @@ fn prose_view(
             links,
             draw_refs.as_ref(),
         );
+        let copy_spans = spans.clone();
+        let prefix = prefix.clone();
         let spans = spans.clone();
         let link_ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
         // Reuse the initial `(attrs, strikes)` computed above on mount instead
@@ -4326,6 +4341,7 @@ fn prose_view(
                 layout_attrs(&spans, size, weight, color, leading, &link_ranges)
             },
         )
+        .with_copy(move |out, run| prefix.prose(out, run, &copy_spans))
         .style(move |s| if fill { s.width_full() } else { s })
         .into_any()
     })
@@ -5223,9 +5239,9 @@ mod tests {
             parse("see https://example.com/a_(b), then www.example.org. Not [https://x.y](https://x.y) twice."),
             vec![Block::Paragraph(vec![
                 plain("see "),
-                Span { text: "https://example.com/a_(b)".into(), link: Some("https://example.com/a_(b)".into()), ..Default::default() },
+                Span { text: "https://example.com/a_(b)".into(), inferred: true, link: Some("https://example.com/a_(b)".into()), ..Default::default() },
                 plain(", then "),
-                Span { text: "www.example.org".into(), link: Some("http://www.example.org".into()), ..Default::default() },
+                Span { text: "www.example.org".into(), inferred: true, link: Some("http://www.example.org".into()), ..Default::default() },
                 plain(". Not "),
                 Span { text: "https://x.y".into(), link: Some("https://x.y".into()), ..Default::default() },
                 plain(" twice."),
@@ -5257,6 +5273,7 @@ mod tests {
     #[test]
     fn issue_references_link_to_github_as_github_links_them() {
         let issue = |text: &str, url: &str| Span {
+            inferred: true,
             text: text.into(),
             link: Some(url.into()),
             ..Default::default()
@@ -5326,6 +5343,7 @@ mod tests {
                 plain(" "),
                 Span {
                     text: "https://x.y/#3".into(),
+                    inferred: true,
                     link: Some("https://x.y/#3".into()),
                     ..Default::default()
                 },
@@ -5356,6 +5374,7 @@ mod tests {
                 plain(" "),
                 Span {
                     text: "https://x.y/:fire:/a".into(),
+                    inferred: true,
                     link: Some("https://x.y/:fire:/a".into()),
                     ..Default::default()
                 },
@@ -5366,6 +5385,7 @@ mod tests {
     #[test]
     fn mentions_link_to_the_person_as_github_links_them() {
         let person = |text: &str, url: &str| Span {
+            inferred: true,
             text: text.into(),
             link: Some(url.into()),
             ..Default::default()
@@ -5429,6 +5449,7 @@ mod tests {
     fn a_commit_the_review_knows_links_by_its_sha_as_github_links_one() {
         let fix = format!("89af92ef{}", "0".repeat(32));
         let commit = |text: &str, sha: &str| Span {
+            inferred: true,
             text: text.into(),
             code: true,
             link: Some(format!("https://github.com/o/r/commit/{sha}")),
@@ -5476,6 +5497,7 @@ mod tests {
                 plain(" "),
                 Span {
                     text: "https://x.y/89af92e".into(),
+                    inferred: true,
                     link: Some("https://x.y/89af92e".into()),
                     ..Default::default()
                 },
@@ -7001,34 +7023,30 @@ mod tests {
             assert!(outer[1].y0 >= inner[0].y1, "{outer:?} {inner:?}");
         }
 
-        /// A paragraph's runs are one text to the pointer: a drag across
-        /// it copies the words as read, whatever their styles.
         #[test]
-        fn a_paragraph_can_be_dragged_over_and_copied_as_read() {
-            use crate::ui::widgets::copied;
-            use crate::ui::OS_MOD;
-            use floem::ui_events::keyboard::{Code, Key, KeyState, KeyboardEvent};
-            let mut h = harness("Some **bold** words, `code` and a [link](https://example.com).");
-            copied();
+        fn copying_a_paragraph_keeps_its_inline_markdown() {
+            let markdown = "Some **bold** words, `code` and a [link](https://example.com).";
+            let mut h = harness(markdown);
+            crate::ui::widgets::copied();
             let run = rect(&h, "LinkedText");
             let y = run.y0 + 10.0;
-            h.pointer_down(run.x0 + 1.0, y);
-            h.pointer_move(run.x0 + 6.0, y);
-            h.pointer_move(run.x1 - 1.0, y);
-            h.pointer_up(run.x1 - 1.0, y);
-            h.dispatch_event(floem::event::Event::Key(KeyboardEvent {
-                state: KeyState::Down,
-                key: Key::Character("c".into()),
-                code: Code::KeyC,
-                location: Default::default(),
-                modifiers: OS_MOD,
-                repeat: false,
-                is_composing: false,
-            }));
-            assert_eq!(
-                copied(),
-                vec!["Some bold words, code and a link.".to_string()]
-            );
+            drag(&mut h, (run.x0 + 1.0, y).into(), (run.x1 - 1.0, y).into());
+            assert_eq!(copy(&mut h), [markdown]);
+        }
+
+        #[test]
+        fn copying_a_section_leaves_out_the_surrounding_text() {
+            let section =
+                "### Cleaner alternative\n\nTrack `tick` in [snapshot.rs](src/snapshot.rs).";
+            let mut h = harness(&format!("Before.\n\n{section}\n\nAfter."));
+            crate::ui::widgets::copied();
+            let runs = runs(&h);
+            let start = (runs[1].x0 + 1.0, runs[1].y0 + 8.0).into();
+            let end = (runs[2].x1 - 1.0, runs[2].y0 + 8.0).into();
+            drag(&mut h, start, end);
+            assert_eq!(copy(&mut h), [section]);
+            drag(&mut h, end, start);
+            assert_eq!(copy(&mut h), [section]);
         }
 
         /// A point on each link of the run of text with `index` among the
@@ -7325,7 +7343,7 @@ mod tests {
             let start = floem::kurbo::Point::new(runs[0].x0 + 1.0, runs[0].y0 + 8.0);
             let end = floem::kurbo::Point::new(WIDTH - 1.0, runs[2].y0 + 8.0);
             drag(&mut h, start, end);
-            let all = "First words here.\n\nQuoted words.\n\nLast words end.".to_string();
+            let all = "First words here.\n\n> Quoted words.\n\nLast words end.".to_string();
             assert_eq!(copy(&mut h), vec![all.clone()]);
             drag(&mut h, end, start);
             assert_eq!(copy(&mut h), vec![all]);
@@ -7334,7 +7352,7 @@ mod tests {
             drag(&mut h, start, quoted);
             assert_eq!(
                 copy(&mut h),
-                vec!["First words here.\n\nQuoted words.".to_string()]
+                vec!["First words here.\n\n> Quoted words.".to_string()]
             );
             // A click clears it all, wherever it lands.
             h.click(runs[2].x0 + 2.0, runs[2].y0 + 8.0);
@@ -7345,19 +7363,44 @@ mod tests {
         /// the passage too.
         #[test]
         fn a_drag_takes_list_items_and_a_fenced_block() {
-            let mut h = harness("- one\n- two\n\n```\nlet x = 1;\n```");
+            let markdown = "- one\n- two\n\n```rust\nlet x = 1;\n```";
+            let mut h = harness(markdown);
             crate::ui::widgets::copied();
             let runs = runs(&h);
             assert_eq!(runs.len(), 3, "{runs:?}");
             let start = floem::kurbo::Point::new(runs[0].x0 + 1.0, runs[0].y0 + 8.0);
             let end = floem::kurbo::Point::new(runs[2].x1 - 1.0, runs[2].y1 + 40.0);
             drag(&mut h, start, end);
-            let copied = copy(&mut h);
-            assert_eq!(copied.len(), 1, "{copied:?}");
-            assert!(
-                copied[0].starts_with("one\ntwo\n\nlet x = 1;"),
-                "{copied:?}"
-            );
+            assert_eq!(copy(&mut h), [markdown]);
+        }
+
+        #[test]
+        fn copying_lists_and_tables_keeps_their_structure() {
+            for markdown in [
+                "3. one\n   - [x] done\n   - [ ] todo\n4. two",
+                "| Name | Count |\n| --- | ---: |\n| `foo` | 1 |\n|  | 2 |",
+                "> [!NOTE]\n> First\n> second\n>\n> Third",
+            ] {
+                let mut h = harness(markdown);
+                crate::ui::widgets::copied();
+                let runs = runs(&h);
+                let first = runs[0];
+                let last = runs.last().unwrap();
+                let start = (first.x0 + 0.1, first.y0 + 8.0).into();
+                let end = (last.x1 - 0.1, last.y1 + 20.0).into();
+                drag(&mut h, start, end);
+                assert_eq!(copy(&mut h), [markdown]);
+            }
+        }
+
+        #[test]
+        fn copying_one_cell_only_takes_its_inline_markdown() {
+            let mut h = harness("| Name | Count |\n| --- | ---: |\n| `foo` | 1 |");
+            crate::ui::widgets::copied();
+            let run = runs(&h)[2];
+            let y = run.center().y;
+            drag(&mut h, (run.x0 + 0.1, y).into(), (run.x1 - 0.1, y).into());
+            assert_eq!(copy(&mut h), ["`foo`"]);
         }
 
         /// A drag on from a double click grows by words into the next
@@ -7550,6 +7593,7 @@ mod tests {
                 size: theme::TEXT_BODY,
                 color: theme::fg,
                 depth: 0,
+                prefix: copy::Prefix::default(),
                 refs: None,
                 routing: None,
                 foot: None,
