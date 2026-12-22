@@ -77,7 +77,7 @@ pub use pulls::{
     PullRequest, PullRequestOverview, RepositoryPermission, ReviewDecision, Reviewer,
 };
 pub use reactions::{ReactionGroup, ReactionKind, Reactions};
-pub use references::IssueReference;
+pub use references::{IssueReference, ScopedReference};
 pub use reviewers::{RequestedReviewers, MAX_REVIEWERS};
 pub use reviews::{
     format_finding_message, stored_severity_label, AnchorMapping, AnchorMappingMethod,

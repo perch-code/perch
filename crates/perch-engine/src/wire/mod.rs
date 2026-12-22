@@ -95,7 +95,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// from the response.
 /// 36: stop and restart a description summary and report when it is stopped.
 /// 37: `PullRequestOverview` carries `auto_merge_allowed` and `auto_merge_enabled`.
-pub const PROTOCOL: u32 = 37;
+/// 38: Open… palette reference search (`Command::SearchOpenReferences` / `Event::OpenReferences`).
+pub const PROTOCOL: u32 = 38;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

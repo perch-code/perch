@@ -158,6 +158,21 @@ fn commands_cross_the_wire_whole() {
             token: 15,
             query: "qui".into(),
         },
+        Command::SearchOpenReferences {
+            token: 16,
+            repos: vec!["slatedb/slatedb".parse().unwrap()],
+            kind: Some(ItemKind::PullRequest),
+            query: "1147".into(),
+        },
+        Command::SearchOpenReferences {
+            token: 17,
+            repos: vec![
+                "slatedb/slatedb".parse().unwrap(),
+                "criccomini/perch".parse().unwrap(),
+            ],
+            kind: None,
+            query: "durability".into(),
+        },
         Command::SearchFiles {
             token: 14,
             navigation_id: 7,
@@ -293,6 +308,18 @@ fn events_cross_the_wire_whole() {
         }],
     });
     assert!(result.for_one_window());
+    let open_refs = round_trip(&Event::OpenReferences {
+        token: 16,
+        references: vec![perch_core::ScopedReference {
+            repo: "slatedb/slatedb".parse().unwrap(),
+            reference: perch_core::IssueReference {
+                number: 1147,
+                title: "Support `DurabilityLevel::Remote`".into(),
+                state: perch_core::SubjectState::IssueOpen,
+            },
+        }],
+    });
+    assert!(open_refs.for_one_window());
     round_trip(&Event::LspDocumentSymbols {
         path,
         outline: Arc::new(crate::review::model::Outline {

@@ -118,7 +118,11 @@ the two Done views can differ.
 ### Open an item by URL or number
 
 Choose **Open…** (`Cmd-O` on macOS, `Ctrl-O` on Linux) or paste an item URL
-in the **Browse** search box. A full URL identifies the repository, item type,
+in the **Browse** search box. **Open…** shows recently opened items, inbox
+notifications, and local worktrees right away, and searches both local items
+and your forge as you type — by number, `owner/repo#42`, `group/project!42`,
+title text, or URL — with arrow keys or `Ctrl-N`/`Ctrl-P` to pick a result
+and `Enter` to open it. A full URL identifies the repository, item type,
 and number, including on a configured self-hosted forge.
 
 - **GitHub.** Enter `owner/repo#42` for github.com or `host/owner/repo#42`

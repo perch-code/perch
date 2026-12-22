@@ -6,11 +6,25 @@ use serde::Deserialize;
 /// The search for `query` in `repo`: the most recently updated
 /// with nothing typed, and the titles that have the words otherwise.
 pub fn search_terms(repo: &str, query: &str) -> String {
+    let query = query.trim();
     if query.is_empty() {
-        format!("repo:{repo} sort:updated-desc")
-    } else {
-        format!("repo:{repo} in:title {query}")
+        return format!("repo:{repo} sort:updated-desc");
     }
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|word| {
+            let special = word.contains([':', '"', '\\'])
+                || word.starts_with('-')
+                || matches!(word, "OR" | "AND" | "NOT");
+            if special {
+                let escaped = word.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                word.to_string()
+            }
+        })
+        .collect();
+    format!("repo:{repo} in:title {}", words.join(" "))
 }
 
 /// The search, and the issue or pull request with the number when the
@@ -160,5 +174,17 @@ mod tests {
     fn nothing_typed_lists_the_recently_updated() {
         assert_eq!(search_terms("a/b", ""), "repo:a/b sort:updated-desc");
         assert_eq!(search_terms("a/b", "rfc"), "repo:a/b in:title rfc");
+        assert_eq!(
+            search_terms("a/b", "  durability   level "),
+            "repo:a/b in:title durability level"
+        );
+        assert_eq!(
+            search_terms("a/b", "DurabilityLevel::Remote"),
+            r#"repo:a/b in:title "DurabilityLevel::Remote""#
+        );
+        assert_eq!(
+            search_terms("a/b", "repo:other/repo -is:open OR fix"),
+            r#"repo:a/b in:title "repo:other/repo" "-is:open" "OR" fix"#
+        );
     }
 }

@@ -124,7 +124,7 @@ impl ForgeHosts {
     }
 
     /// A project!N reference can omit its host when one merge-request forge is configured.
-    fn merge_repo(&self, path: &str) -> Option<RepoKey> {
+    pub(crate) fn merge_repo(&self, path: &str) -> Option<RepoKey> {
         let path = path.trim();
         let lab_hosts: Vec<HostSpec> = self
             .host_specs()

@@ -356,6 +356,16 @@ pub enum Command {
         repo: RepoKey,
         query: String,
     },
+    /// Search pull requests and issues across one or more repositories for
+    /// Open…'s palette. `OpenReferences` answers with matching subjects for
+    /// `token`.
+    SearchOpenReferences {
+        token: u64,
+        repos: Vec<RepoKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ItemKind>,
+        query: String,
+    },
     /// Leave the reader's reaction on a comment, a review, or the item's
     /// own description, or take it back. `target` is the subject's
     /// `RemoteId`; the backend finds what the forge acts on from it.
@@ -1705,6 +1715,11 @@ pub enum Event {
         query: String,
         references: Vec<perch_core::IssueReference>,
     },
+    /// Matching pull requests and issues for Open…'s palette.
+    OpenReferences {
+        token: u64,
+        references: Vec<perch_core::ScopedReference>,
+    },
     /// The forge took the reader's reaction on `target`, the subject's
     /// `RemoteId`: the subject's reactions as they stand now.
     ReactionsUpdated {
@@ -2136,6 +2151,7 @@ impl Event {
                 | Event::AssignableUsers { .. }
                 | Event::RequestableReviewers { .. }
                 | Event::IssueReferences { .. }
+                | Event::OpenReferences { .. }
                 | Event::Notice(_)
                 | Event::Done(_)
                 | Event::ConfirmLoss(_)
@@ -3746,6 +3762,23 @@ impl Backend {
         });
     }
 
+    /// Search pull requests and issues across `repos` for Open…'s palette.
+    /// `OpenReferences` answers with the matching subjects for `token`.
+    pub fn search_open_references(
+        &self,
+        token: u64,
+        repos: Vec<RepoKey>,
+        kind: Option<ItemKind>,
+        query: String,
+    ) {
+        let _ = self.commands.send(Command::SearchOpenReferences {
+            token,
+            repos,
+            kind,
+            query,
+        });
+    }
+
     /// Leave a reaction on a subject of the open item, or take it back.
     /// The view has already toggled what it shows; `ReactionsUpdated` or
     /// `ReactionFailed` settles it.
@@ -5224,6 +5257,7 @@ async fn run(
         scope_requests: fencing.scopes.clone(),
         search_generation: Default::default(),
         symbol_search_generation: Default::default(),
+        open_reference_generation: Default::default(),
         status_requests: Arc::default(),
         discussion_requests: Arc::default(),
         merge_attempts: Arc::default(),
@@ -5906,6 +5940,21 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
                     issue_references(&ctx, &item_id, &repo, &query, merge_requests).await;
+                });
+            }
+            Command::SearchOpenReferences {
+                token,
+                repos,
+                kind,
+                query,
+            } => {
+                let generation = ctx
+                    .open_reference_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    search_open_references(&ctx, generation, token, repos, kind, query).await;
                 });
             }
             Command::SetReaction {
@@ -7876,6 +7925,8 @@ struct Ctx {
     search_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Rises on each Quick Open workspace symbol query so earlier ones yield.
     symbol_search_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Rises on each Open… palette search so superseded searches yield.
+    open_reference_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Latest live checks/mergeability read for each item.
     status_requests: Arc<PullRequestStatusRequests>,
     /// Latest full discussion read for each item. Review mutations invalidate
@@ -10444,6 +10495,7 @@ impl Ctx {
             scope_requests: view.scope_requests.clone(),
             search_generation: view.search_generation.clone(),
             symbol_search_generation: view.symbol_search_generation.clone(),
+            open_reference_generation: view.open_reference_generation.clone(),
             review_navigation: view.review_navigation.clone(),
             window_key: view.window_key.clone(),
             events: self.events.for_window(view.window),
@@ -15175,6 +15227,178 @@ async fn issue_references(
             references,
         });
     }
+}
+
+/// The most repositories Open… searches remotely in a single request.
+const OPEN_REFERENCES_MAX_REPOS: usize = 4;
+
+/// Search pull requests and issues across `repos` for Open…'s palette.
+/// Each repository is queried concurrently; failures are quiet so partial
+/// results still reach the palette.
+async fn search_open_references(
+    ctx: &Ctx,
+    generation: u64,
+    token: u64,
+    repos: Vec<RepoKey>,
+    kind: Option<ItemKind>,
+    query: String,
+) {
+    let cancelled = || {
+        ctx.open_reference_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != generation
+    };
+    let connections = ctx.forge_connections();
+    let mut targets: Vec<RepoKey> = Vec::new();
+    for repo in repos {
+        if repo.is_local() || targets.contains(&repo) {
+            continue;
+        }
+        targets.push(repo);
+        if targets.len() >= OPEN_REFERENCES_MAX_REPOS {
+            break;
+        }
+    }
+    let limit = if targets.len() > 1 {
+        20
+    } else {
+        ISSUE_REFERENCES
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, repo) in targets.into_iter().enumerate() {
+        let Some(forge) = connections.registry.for_repo(&repo) else {
+            continue;
+        };
+        let query = query.clone();
+        tasks.spawn(async move {
+            let found =
+                search_repo_open_references(forge.as_ref(), &repo, kind, &query, limit).await;
+            (index, repo, found)
+        });
+    }
+    let mut per_repo: Vec<(usize, RepoKey, Vec<perch_core::IssueReference>)> = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        if cancelled() {
+            tasks.abort_all();
+            return;
+        }
+        if let Ok(entry) = joined {
+            per_repo.push(entry);
+        }
+    }
+    if cancelled() || ctx.with_current_forges(&connections, || ()).is_none() {
+        return;
+    }
+    per_repo.sort_by_key(|(index, _, _)| *index);
+    let mut references = Vec::new();
+    for (_, repo, found) in per_repo {
+        for reference in found {
+            references.push(perch_core::ScopedReference {
+                repo: repo.clone(),
+                reference,
+            });
+        }
+    }
+    let _ = ctx.events.send(Event::OpenReferences { token, references });
+}
+
+async fn search_repo_open_references(
+    forge: &dyn perch_forge::Forge,
+    repo: &RepoKey,
+    kind: Option<ItemKind>,
+    query: &str,
+    limit: usize,
+) -> Vec<perch_core::IssueReference> {
+    let query = query.trim();
+    if forge.kind().descriptor().shared_issue_pr_numbers {
+        let mut found = forge
+            .issue_references(repo, query, limit)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::info!(%repo, query, %error, "open references not read");
+                Vec::new()
+            });
+        if let Some(want) = kind {
+            found.retain(|r| r.state.kind() == want);
+        }
+        return found;
+    }
+
+    let want_pr = kind.is_none() || kind == Some(ItemKind::PullRequest);
+    let want_issue = (kind.is_none() || kind == Some(ItemKind::Issue)) && forge.issues().is_some();
+    let number = (!query.is_empty() && query.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| query.parse::<u64>().ok().filter(|n| *n > 0))
+        .flatten();
+    let per_kind = if want_pr && want_issue {
+        (limit / 2).max(1)
+    } else {
+        limit
+    };
+    let browse_text = forge.core_features().browse_text;
+
+    let pr_by_number = async {
+        let number = number.filter(|_| want_pr)?;
+        let key = perch_core::SubjectKey::new(repo.clone(), ItemKind::PullRequest, number);
+        let pr = forge.fetch_change_request(&key).await.ok()?;
+        Some(perch_core::IssueReference {
+            number: pr.number,
+            title: pr.title.clone(),
+            state: pr.subject_state(),
+        })
+    };
+    let issue_by_number = async {
+        let number = number.filter(|_| want_issue)?;
+        let issues = forge.issues()?;
+        let key = perch_core::SubjectKey::new(repo.clone(), ItemKind::Issue, number);
+        let issue = issues.fetch_issue(&key).await.ok()?;
+        Some(perch_core::IssueReference {
+            number: issue.number,
+            title: issue.title.clone(),
+            state: issue.subject_state(),
+        })
+    };
+    let pr_browse = async {
+        if !browse_text || !want_pr {
+            return Vec::new();
+        }
+        forge
+            .browse_references(repo, ItemKind::PullRequest, query, per_kind)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::info!(%repo, query, %error, "open pull request references not read");
+                Vec::new()
+            })
+    };
+    let issue_browse = async {
+        if !browse_text || !want_issue {
+            return Vec::new();
+        }
+        forge
+            .browse_references(repo, ItemKind::Issue, query, per_kind)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::info!(%repo, query, %error, "open issue references not read");
+                Vec::new()
+            })
+    };
+
+    let (exact_pr, exact_issue, prs, issues) =
+        tokio::join!(pr_by_number, issue_by_number, pr_browse, issue_browse);
+
+    let mut out: Vec<perch_core::IssueReference> = Vec::new();
+    for reference in exact_pr
+        .into_iter()
+        .chain(exact_issue)
+        .chain(prs)
+        .chain(issues)
+    {
+        if !out.iter().any(|existing| {
+            existing.number == reference.number && existing.state.kind() == reference.state.kind()
+        }) {
+            out.push(reference);
+        }
+    }
+    out
 }
 
 /// Use the read representation to recover both the mutation target and its
@@ -28237,6 +28461,7 @@ mod tests {
             scope_requests: Arc::default(),
             search_generation: Default::default(),
             symbol_search_generation: Default::default(),
+            open_reference_generation: Default::default(),
             status_requests: Arc::default(),
             discussion_requests: Arc::default(),
             merge_attempts: Arc::default(),

@@ -222,3 +222,163 @@ async fn gitlab_fast_open_shows_the_cached_mr_before_io_then_reopens_offline_and
     .expect("reopening the GitLab checkout did not refetch its MR");
     assert!(subject_requests(&public_requests).is_empty());
 }
+
+#[tokio::test]
+async fn search_open_references_queries_github_and_gitlab_by_number_and_kind() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (public, _gh_requests) = serve_by_body(|_, path, _, body| {
+        if path != "/graphql" {
+            return ("404 Not Found", "{}".into());
+        }
+        if body.contains(r#""number":1147"#) {
+            (
+                "200 OK",
+                serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "issueOrPullRequest": {
+                                "__typename": "Issue",
+                                "number": 1147,
+                                "title": "Support `DurabilityLevel::Remote`",
+                                "state": "OPEN",
+                                "stateReason": null
+                            }
+                        },
+                        "search": {
+                            "nodes": [
+                                {
+                                    "__typename": "PullRequest",
+                                    "number": 2355,
+                                    "title": "Follow up on 1147",
+                                    "state": "OPEN",
+                                    "isDraft": false
+                                }
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+        } else {
+            (
+                "200 OK",
+                r#"{"data":{"repository":null,"search":{"nodes":[]}}}"#.into(),
+            )
+        }
+    });
+    let (lab, _lab_requests) = serve_by_path(|path| {
+        if path == "/projects/team%2Fservice/merge_requests/42?with_labels_details=true" {
+            (
+                "200 OK",
+                serde_json::json!({
+                    "iid": 42,
+                    "title": "GitLab MR 42",
+                    "state": "opened",
+                    "draft": false,
+                    "updated_at": "2026-09-20T12:00:00Z",
+                    "web_url": "https://lab.test/team/service/-/merge_requests/42"
+                })
+                .to_string(),
+            )
+        } else if path == "/projects/team%2Fservice/issues/42" {
+            (
+                "200 OK",
+                serde_json::json!({
+                    "iid": 42,
+                    "title": "GitLab Issue 42",
+                    "state": "opened",
+                    "updated_at": "2026-09-20T12:00:00Z",
+                    "web_url": "https://lab.test/team/service/-/issues/42"
+                })
+                .to_string(),
+            )
+        } else if path.starts_with("/projects/team%2Fservice/merge_requests?")
+            || path.starts_with("/projects/team%2Fservice/issues?")
+        {
+            ("200 OK", "[]".into())
+        } else {
+            ("404 Not Found", "{}".into())
+        }
+    });
+
+    let (ctx, events) = ctx(dir.path(), &public, &[]);
+    ctx.replace_config(gitlab_config(&lab));
+
+    let gh_repo: RepoKey = "slatedb/slatedb".parse().unwrap();
+    let lab_repo = RepoKey::new("lab.test", "team/service").unwrap();
+
+    // GitHub lookup returns both exact issue #1147 and title-matched PR #2355.
+    let gen = ctx.open_reference_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    search_open_references(&ctx, gen, 10, vec![gh_repo.clone()], None, "1147".into()).await;
+    let found = events
+        .try_iter()
+        .find_map(|e| match e {
+            Event::OpenReferences {
+                token: 10,
+                references,
+            } => Some(references),
+            _ => None,
+        })
+        .expect("missing GitHub OpenReferences");
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].repo, gh_repo);
+    assert_eq!(found[0].reference.number, 1147);
+    assert_eq!(
+        found[0].reference.state,
+        perch_core::SubjectState::IssueOpen
+    );
+    assert_eq!(found[1].reference.number, 2355);
+
+    // GitHub lookup with kind = PullRequest filters out issues.
+    let gen = ctx.open_reference_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    search_open_references(
+        &ctx,
+        gen,
+        11,
+        vec![gh_repo.clone()],
+        Some(ItemKind::PullRequest),
+        "1147".into(),
+    )
+    .await;
+    let found = events
+        .try_iter()
+        .find_map(|e| match e {
+            Event::OpenReferences {
+                token: 11,
+                references,
+            } => Some(references),
+            _ => None,
+        })
+        .expect("missing filtered GitHub OpenReferences");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].reference.number, 2355);
+
+    // GitLab bare number lookup fetches BOTH MR !42 and Issue #42.
+    let gen = ctx.open_reference_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    search_open_references(&ctx, gen, 12, vec![lab_repo.clone()], None, "42".into()).await;
+    let found = events
+        .try_iter()
+        .find_map(|e| match e {
+            Event::OpenReferences {
+                token: 12,
+                references,
+            } => Some(references),
+            _ => None,
+        })
+        .expect("missing GitLab OpenReferences");
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].repo, lab_repo);
+    assert_eq!(found[0].reference.title, "GitLab MR 42");
+    assert_eq!(found[0].reference.state.kind(), ItemKind::PullRequest);
+    assert_eq!(found[1].reference.title, "GitLab Issue 42");
+    assert_eq!(found[1].reference.state.kind(), ItemKind::Issue);
+
+    // Superseded generation produces no event.
+    let stale_gen = ctx.open_reference_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    ctx.open_reference_generation.fetch_add(1, Ordering::SeqCst);
+    search_open_references(&ctx, stale_gen, 13, vec![gh_repo], None, "1147".into()).await;
+    assert!(events
+        .try_iter()
+        .all(|e| !matches!(e, Event::OpenReferences { token: 13, .. })));
+}

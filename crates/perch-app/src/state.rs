@@ -4459,6 +4459,9 @@ impl AppState {
                 navigation_id,
                 message,
             } => crate::ui::open_box::failed(*self, navigation_id, message),
+            Event::OpenReferences { token, references } => {
+                crate::ui::open_box::finish_search(*self, token, references)
+            }
             Event::BrowseResults {
                 account_revision,
                 cursor,
@@ -4723,10 +4726,12 @@ impl AppState {
                 });
                 match &link {
                     crate::backend::EngineLink::Down { host, .. } => {
-                        self.drop_lost_open(host, true)
+                        self.drop_lost_open(host, true);
+                        crate::ui::open_box::connection_lost(*self);
                     }
                     crate::backend::EngineLink::Restarting { host, .. } if was_up => {
-                        self.drop_lost_open(host, true)
+                        self.drop_lost_open(host, true);
+                        crate::ui::open_box::connection_lost(*self);
                     }
                     _ => {}
                 }

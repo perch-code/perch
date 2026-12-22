@@ -393,6 +393,19 @@ impl SubjectState {
                 | SubjectState::IssueNotPlanned
         )
     }
+
+    /// Whether this state belongs to a pull/merge request or an issue.
+    pub fn kind(self) -> ItemKind {
+        match self {
+            SubjectState::PrOpen
+            | SubjectState::PrDraft
+            | SubjectState::PrMerged
+            | SubjectState::PrClosed => ItemKind::PullRequest,
+            SubjectState::IssueOpen | SubjectState::IssueClosed | SubjectState::IssueNotPlanned => {
+                ItemKind::Issue
+            }
+        }
+    }
 }
 
 /// GitHub emits RFC 3339 with a `Z` suffix, which `jiff::Timestamp` parses.

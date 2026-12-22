@@ -52,7 +52,7 @@ pub(crate) const OS_MOD: Modifiers = if cfg!(target_os = "macos") {
 pub(crate) fn open_item(
     state: AppState,
     review: ReviewState,
-    backend: &Rc<Backend>,
+    backend: &Backend,
     item: &perch_core::Item,
 ) {
     if !open_item_in_window(state, review, backend, item) {
@@ -430,7 +430,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         // Cmd-P's palette, over everything but a drag's cursor.
         crate::review::go_to::palette(state, review, backend.clone()),
         // Open…'s box, as modal as the palette.
-        open_box::overlay(state),
+        open_box::overlay(state, backend.clone()),
         // Settings, over the whole window but its toasts.
         settings::overlay(state, backend.clone()),
         // Start work's confirmation, as modal.
