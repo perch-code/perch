@@ -13,6 +13,7 @@ pub mod nav_row;
 pub mod new_work;
 pub mod notifications;
 pub mod open_box;
+pub(crate) mod palette;
 pub mod profile_card;
 pub mod settings;
 pub mod sidebar;

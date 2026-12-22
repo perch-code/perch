@@ -18,7 +18,7 @@ const MAX_REMOTE_QUERY: usize = 100;
 /// Maximum configured repositories searched remotely when no repository is active.
 const MAX_MULTI_REPO_SEARCH: usize = 4;
 
-/// The parts of Open…'s list, each named on its first row as Cmd-P names them.
+/// The groups in Open… search results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     /// Direct open action when a typed URL or reference is not yet in the matches.
@@ -37,10 +37,10 @@ impl Section {
     pub fn label(self) -> Option<&'static str> {
         match self {
             Section::Direct => None,
-            Section::Recent => Some("recently opened"),
-            Section::Inbox => Some("inbox"),
-            Section::Worktrees => Some("worktrees"),
-            Section::Results => Some("search results"),
+            Section::Recent => Some("Recently opened"),
+            Section::Inbox => Some("Inbox"),
+            Section::Worktrees => Some("Worktrees"),
+            Section::Results => Some("Search results"),
         }
     }
 }

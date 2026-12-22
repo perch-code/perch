@@ -25,7 +25,7 @@ use floem::style::Position;
 use floem::views::editor::core::cursor::{Cursor, CursorAffinity, CursorMode};
 use floem::views::editor::core::selection::Selection;
 use floem::views::editor::Editor;
-use floem::views::{dyn_container, Container, Decorators, Empty, ScrollExt, Stack};
+use floem::views::{dyn_container, ClipExt, Container, Decorators, Empty, ScrollExt, Stack};
 use perch_core::{AccountIdentity, BitbucketAccount, ForgeKind, IssueReference, MentionableUser};
 
 use crate::backend::Backend;
@@ -34,6 +34,7 @@ use crate::review::go_to::{self, Hit, Pick, Sources};
 use crate::review::model::ReviewState;
 use crate::state::AppState;
 use crate::theme;
+use crate::ui::palette::highlighted;
 use crate::ui::widgets::{avatar, clickable, state_glyph};
 
 /// The most people the list offers, as GitHub's does.
@@ -1421,7 +1422,7 @@ fn row(
             hit.person.mention(),
             person_row(app, hit, disambiguate).into_any(),
         ),
-        Suggestion::File(hit) => (hit.path.clone(), go_to::file_row(hit, None).into_any()),
+        Suggestion::File(hit) => (hit.path.clone(), file_row(hit).into_any()),
         Suggestion::Reference(hit) => (
             hit.label(state.forge_kind()),
             reference_row(hit, state.forge_kind()).into_any(),
@@ -1472,15 +1473,51 @@ fn person_row(app: AppState, hit: &PersonHit, disambiguate: bool) -> impl IntoVi
     Stack::horizontal((
         avatar(app, move || url.clone(), 16.0, hit.person.login.clone())
             .style(|s| s.flex_shrink(0.0_f32).margin_right(8.0)),
-        go_to::highlighted(
+        highlighted(
             hit.person.mention_login(),
             &hit.login_matches,
             theme::TEXT_META,
             theme::fg,
         )
         .style(|s| s.flex_shrink(0.0_f32).font_weight(theme::weight_strong())),
-        go_to::highlighted(&name, &hit.name_matches, theme::TEXT_META, theme::fg_subtle)
+        highlighted(&name, &hit.name_matches, theme::TEXT_META, theme::fg_subtle)
             .style(|s| s.margin_left(6.0).min_width(0.0).flex_shrink(1.0_f32)),
+    ))
+    .style(|s| s.items_center().width_full().min_width(0.0))
+}
+
+/// A file suggestion in a composer has the tabs' language dot and the
+/// directory beside its name.
+fn file_row(hit: &Hit) -> impl IntoView {
+    let language = perch_syntax::Language::from_path(&hit.path);
+    Stack::horizontal((
+        Empty::new().style(move |s| {
+            s.size(7.0, 7.0)
+                .border_radius(4.0)
+                .flex_shrink(0.0_f32)
+                .margin_right(8.0)
+                .background(theme::language_color(language))
+        }),
+        // A name as long as the row gives way before it runs out of the
+        // palette, the directory first.
+        highlighted(&hit.name, &hit.name_matches, theme::TEXT_META, theme::fg)
+            .clip()
+            .style(|s| s.flex_shrink(0.0_f32).max_width_pct(80.0)),
+        highlighted(
+            &hit.directory,
+            &hit.directory_matches,
+            theme::TEXT_BADGE,
+            theme::fg_subtle,
+        )
+        .clip()
+        .style(|s| s.margin_left(6.0).min_width(0.0).flex_shrink(1.0_f32)),
+        Empty::new().style(|s| s.flex_grow(1.0_f32)),
+        match hit.status {
+            Some(status) => crate::review::rail::status_letter(status)
+                .style(|s| s.margin_left(8.0))
+                .into_any(),
+            None => Empty::new().into_any(),
+        },
     ))
     .style(|s| s.items_center().width_full().min_width(0.0))
 }
@@ -1497,7 +1534,7 @@ fn emoji_row(hit: &EmojiHit) -> impl IntoView {
                 .margin_right(8.0)
                 .font_size(theme::TEXT_META)
         }),
-        go_to::highlighted(&shortcode, &matches, theme::TEXT_META, theme::fg)
+        highlighted(&shortcode, &matches, theme::TEXT_META, theme::fg)
             .style(|s| s.min_width(0.0).flex_shrink(1.0_f32)),
     ))
     .style(|s| s.items_center().width_full().min_width(0.0))
@@ -1511,7 +1548,7 @@ pub(crate) fn reference_row(hit: &ReferenceHit, forge: Option<ForgeKind>) -> imp
     Stack::horizontal((
         state_glyph(state, move || crate::icons::state_color(state))
             .style(|s| s.flex_shrink(0.0_f32).margin_right(8.0)),
-        go_to::highlighted(
+        highlighted(
             &hit.reference.title,
             &hit.title_matches,
             theme::TEXT_META,
@@ -1522,7 +1559,7 @@ pub(crate) fn reference_row(hit: &ReferenceHit, forge: Option<ForgeKind>) -> imp
                 .flex_shrink(1.0_f32)
                 .font_weight(theme::weight_strong())
         }),
-        go_to::highlighted(
+        highlighted(
             &number,
             &hit.number_matches,
             theme::TEXT_META,

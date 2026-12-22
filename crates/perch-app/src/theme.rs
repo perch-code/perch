@@ -1243,19 +1243,22 @@ pub const FIND_TICK_HEIGHT: f64 = 2.0;
 pub const FIND_CURRENT_TICK_WIDTH: f64 = 8.0;
 pub const FIND_CURRENT_TICK_HEIGHT: f64 = 3.0;
 pub const FIND_TICK_INSET_Y: f64 = 2.0;
-/// Cmd-P's palette: as wide as VS Code's at most, and hung just under the
-/// bar over the item, across the file tabs, as VS Code's is under its
-/// title bar; the room inside its edge, where its list's bar runs; its
-/// box; a row of its list; and how tall the list grows before it
-/// scrolls, sixteen rows.
-pub const GO_TO_WIDTH: f64 = 600.0;
+/// The Open and Go to File palettes sit just below the title bar.
+pub const GO_TO_WIDTH: f64 = 680.0;
 pub const GO_TO_TOP: f64 = TITLEBAR_HEIGHT + 6.0;
+pub fn palette_scrim() -> Color {
+    pick(rgba(0x14171c, 0x1c), rgba(0x000000, 0x52))
+}
+pub fn palette_selection() -> Color {
+    pick(rgba(0x0969da, 0x19), rgba(0x4493f8, 0x2b))
+}
+
+/// Compact suggestion menus and search fields elsewhere in the app.
 pub const GO_TO_PADDING: f64 = crate::ui::menu::GUTTER;
 pub const GO_TO_BOX_HEIGHT: f64 = 30.0;
 pub const GO_TO_ROW_HEIGHT: f64 = 26.0;
-pub const GO_TO_LIST_HEIGHT: f64 = 16.0 * GO_TO_ROW_HEIGHT;
 /// The list an `@` puts up under a composer's caret: as wide as a path
-/// and a name want, and ten of Cmd-P's rows before it scrolls.
+/// and a name want, and ten rows before it scrolls.
 pub const MENTION_WIDTH: f64 = 440.0;
 pub const MENTION_ROWS: usize = 10;
 /// The letters of a name that a query matched, in Cmd-P's list: blue, as

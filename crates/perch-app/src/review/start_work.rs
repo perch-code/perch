@@ -200,7 +200,7 @@ fn panel(app: AppState, backend: Rc<Backend>) -> impl IntoView {
     .debug_name("start-work-confirm-panel")
     .style(move |s| {
         let (left, width) =
-            crate::review::go_to::placement(app.main_pane.get(), app.window_width.get());
+            crate::ui::palette::placement(app.main_pane.get(), app.window_width.get());
         let panel = CONFIRM_WIDTH.min(width);
         s.position(Position::Absolute)
             .inset_top(theme::GO_TO_TOP)

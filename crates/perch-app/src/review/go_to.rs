@@ -32,35 +32,27 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use floem::event::{Event, EventPropagation, RouteKind};
-use floem::kurbo::Rect;
-use floem::peniko::Brush;
+use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
-use floem::style::Position;
-use floem::views::editor::SelectionColor;
-use floem::views::{
-    dyn_container, virtual_stack, ClipExt, Container, Decorators, Empty, Label,
-    PlaceholderTextClass, ScrollExt, Stack, TextInput, VirtualVector,
-};
+use floem::views::{ClipExt, Decorators, Empty, Label, Stack};
 use perch_git::{ChangeStatus, ChangedFile, TreeEntry};
 
 use crate::backend::Backend;
+use crate::icons::SidebarIcon;
 use crate::keymap::{self, Action};
 use crate::review::model::{ItemTab, Origin, Phase, ReviewState};
 use crate::review::OpenFile;
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::clickable;
+use crate::ui::palette::{self, highlighted};
+use crate::ui::widgets::sidebar_glyph;
 
 mod symbols;
 
 /// The most file or workspace matches to list. The rows are built for every
 /// letter typed, and a query that matches thousands is one to type on.
 const MAX_PICKS: usize = 100;
-
-/// The room kept at either side of the palette in a narrow pane.
-const GUTTER: f64 = 12.0;
 
 // ---------------------------------------------------------------------
 // The query
@@ -696,8 +688,7 @@ fn best(mut found: Vec<Found>, n: usize) -> Vec<Found> {
 // What the palette lists
 // ---------------------------------------------------------------------
 
-/// The parts of the list, each named on its first row as VS Code names
-/// them.
+/// The groups in a file or symbol search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     Recent,
@@ -711,11 +702,11 @@ pub enum Section {
 impl Section {
     pub fn label(self) -> &'static str {
         match self {
-            Section::Recent => "recently opened",
-            Section::Changed => "changed files",
-            Section::Files => "file results",
-            Section::Workspace => "workspace symbols",
-            Section::Document => "symbols in file",
+            Section::Recent => "Recently opened",
+            Section::Changed => "Changed files",
+            Section::Files => "File results",
+            Section::Workspace => "Workspace symbols",
+            Section::Document => "Symbols in file",
             Section::Kind(kind) => kind,
         }
     }
@@ -1010,6 +1001,7 @@ pub struct GoTo {
     workspace_cache: RwSignal<Option<symbols::WorkspaceCache>>,
     /// The row Enter opens: the first, whenever the list changes.
     pub selected: RwSignal<usize>,
+    page: RwSignal<palette::Page>,
     /// What the query lists, made by the palette while it is up.
     pub results: RwSignal<Arc<Results>>,
     /// Whatever had the keyboard when Cmd-P was pressed, for Escape to
@@ -1035,6 +1027,7 @@ impl GoTo {
             workspace_pending: RwSignal::new(None),
             workspace_cache: RwSignal::new(None),
             selected: RwSignal::new(0),
+            page: RwSignal::new(palette::Page::default()),
             results: RwSignal::new(Arc::new(Results::default())),
             opener: RwSignal::new(None),
             text_box: RwSignal::new(None),
@@ -1109,20 +1102,11 @@ fn step(state: ReviewState, by: isize) {
         .set((at + by).rem_euclid(n as isize) as usize);
 }
 
-/// A page up or down the list, stopping at its ends.
 fn page(state: ReviewState, down: bool) {
-    let n = state.go_to.results.with_untracked(|r| r.picks.len());
-    if n == 0 {
-        return;
-    }
-    let rows = (theme::GO_TO_LIST_HEIGHT / theme::GO_TO_ROW_HEIGHT) as usize;
-    let at = state.go_to.selected.get_untracked();
-    let to = if down {
-        (at + rows).min(n - 1)
-    } else {
-        at.saturating_sub(rows)
-    };
-    state.go_to.selected.set(to);
+    let picker = state.go_to;
+    picker
+        .page
+        .with_untracked(|page| page.step(picker.selected, down));
 }
 
 /// Enter, or a click: open the row's file on Code, at the query's line
@@ -1182,23 +1166,6 @@ pub fn accept(state: ReviewState, open_file: &OpenFile, index: usize) {
     }
 }
 
-/// TextInput starts with its caret at zero, even when it already has a
-/// prefix. Put it after the text just as the End key would.
-fn end_of_query(id: floem::ViewId) {
-    id.route_event(
-        Event::Key(KeyboardEvent {
-            state: KeyState::Down,
-            key: Key::Named(NamedKey::End),
-            code: Code::End,
-            location: Default::default(),
-            modifiers: Modifiers::empty(),
-            repeat: false,
-            is_composing: false,
-        }),
-        RouteKind::target(id.get_element_id()),
-    );
-}
-
 /// The palette's keys, from the window while it is up: Escape, Enter,
 /// the arrows, Ctrl-N and Ctrl-P, the page keys, and Cmd-P again, or
 /// whatever key puts the palette up, which walks down the list as VS
@@ -1237,7 +1204,7 @@ pub fn key(state: ReviewState, open_file: &OpenFile, key: &KeyboardEvent) -> Eve
                     .unwrap_or(&query);
                 state.go_to.query.set(format!("{prefix}{filter}"));
                 if let Some(id) = state.go_to.text_box.get_untracked() {
-                    end_of_query(id);
+                    palette::end_of_query(id);
                 }
             }
         }
@@ -1307,388 +1274,140 @@ fn wire(app: AppState, state: ReviewState, backend: Rc<Backend>) {
 // The palette
 // ---------------------------------------------------------------------
 
-/// Where the palette sits across the window, as its left edge and its
-/// width: centred over the main pane, as wide as VS Code's or as the pane
-/// allows with room at its sides. Before the pane has been laid out, over
-/// the window.
-pub(crate) fn placement(pane: (f64, f64), window: f64) -> (f64, f64) {
-    let (left, right) = if pane.1 > pane.0 { pane } else { (0.0, window) };
-    let width = theme::GO_TO_WIDTH.min((right - left - 2.0 * GUTTER).max(0.0));
-    (left + (right - left - width) / 2.0, width)
-}
-
-/// The palette over the window, while it is up. A press anywhere outside
-/// it puts it away and gives the keyboard back, as a click away from VS
-/// Code's does, and goes no further.
 pub fn palette(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let open_file = crate::review::open_file(state, backend.clone());
-    // A memo: a write that leaves it up must not build it again, with an
-    // empty box and no keyboard.
-    let shown = Memo::new(move |_| state.go_to.open.get());
-    dyn_container(
-        move || shown.get(),
-        move |open| {
-            if !open {
-                return Empty::new().into_any();
-            }
+    let go = state.go_to;
+    palette::overlay(
+        app,
+        go.open,
+        "go-to-palette",
+        move || close(state, true),
+        move || {
             wire(app, state, backend.clone());
-            Container::new(panel(app, state, open_file.clone()))
-                .on_event_stop(el::PointerDown, move |_, _| close(state, true))
-                .style(|s| s.size_full())
-                .into_any()
+            let input = palette::input(
+                go.query,
+                go.text_box,
+                "Search files, # symbols, @ outline, : line",
+            )
+            .debug_name("go-to-box");
+            let open_file = open_file.clone();
+            let list = palette::list(
+                app,
+                go.selected,
+                go.page,
+                move || {
+                    go.results
+                        .with(|r| palette::Rows::new(&r.picks, |p| p.section().map(Section::label)))
+                },
+                move || go.results.with(|r| r.note.clone().map(palette::Note::Info)),
+                move |index, pick| {
+                    let (name, content) = row_view(&pick);
+                    let open_file = open_file.clone();
+                    palette::row(content, go.selected, index, move || {
+                        accept(state, &open_file, index)
+                    })
+                    .debug_name(format!("go-to-row:{name}"))
+                    .into_any()
+                },
+            );
+            (input, list)
         },
     )
     .debug_name("go-to")
-    .style(move |s| {
-        s.position(Position::Absolute)
-            .inset(0.0)
-            .z_index(100)
-            .apply_if(!shown.get(), |s| s.hide())
-    })
 }
 
-fn panel(app: AppState, state: ReviewState, open_file: OpenFile) -> impl IntoView {
-    Stack::vertical((query_box(state), list(state, open_file)))
-        // A press on the palette is not one outside it, and gives the
-        // keyboard back to the box, which a press on anything takes.
-        .on_event_stop(el::PointerDown, move |_, _| {
-            if let Some(id) = state.go_to.text_box.get_untracked() {
-                id.request_focus();
-            }
-        })
-        .debug_name("go-to-palette")
-        .style(move |s| {
-            let (left, width) = placement(app.main_pane.get(), app.window_width.get());
-            s.position(Position::Absolute)
-                .inset_top(theme::GO_TO_TOP)
-                .inset_left(left)
-                .width(width)
-                .flex_col()
-                .padding(theme::GO_TO_PADDING)
-                .apply(crate::ui::menu::surface(floem::style::Style::new()))
-        })
-}
-
-fn query_box(state: ReviewState) -> impl IntoView {
-    let input = TextInput::new(state.go_to.query)
-        .placeholder("Search files by name, # workspace symbols, @ file symbols, : line")
-        .debug_name("go-to-box")
-        .style(|s| {
-            s.width_full()
-                .height(theme::GO_TO_BOX_HEIGHT)
-                .font_size(theme::TEXT_BODY)
-                .padding_horiz(8.0)
-                .background(theme::canvas())
-                .hover(|s| s.background(theme::canvas()))
-                .border(1.0)
-                .border_color(theme::border())
-                .border_radius(crate::ui::menu::ROW_RADIUS)
-                .focus(|s| s.border_color(theme::accent()))
-                .set(SelectionColor, Brush::Solid(theme::selection_bg()))
-                .class(PlaceholderTextClass, |s| s.color(theme::fg_subtle()))
-        });
-    let id = input.view_id();
-    state.go_to.text_box.set(Some(id));
-    // The box takes the keyboard once it is in the tree, where a request
-    // can find it.
-    let taken = RwSignal::new(false);
-    input
-        .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-            if !taken.get_untracked() {
-                taken.set(true);
-                id.request_focus();
-                if !state.go_to.query.with_untracked(String::is_empty) {
-                    end_of_query(id);
-                }
-            }
-        })
-        .on_cleanup(move || {
-            if state.go_to.text_box.get_untracked() == Some(id) {
-                state.go_to.text_box.set(None);
-            }
-        })
-}
-
-/// A row as the list draws it: which it is, the section it starts, if
-/// any, and whether a rule sets it off from the section above.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Row {
-    index: usize,
-    heading: Option<Section>,
-    rule: bool,
-    pick: Pick,
-}
-
-fn rows(results: &Results) -> Arc<Vec<Row>> {
-    let mut last = None;
-    Arc::new(
-        results
-            .picks
-            .iter()
-            .enumerate()
-            .map(|(index, pick)| {
-                let section = pick.section();
-                let heading = section.filter(|_| section != last);
-                last = section;
-                Row {
-                    index,
-                    heading,
-                    rule: heading.is_some() && index > 0,
-                    pick: pick.clone(),
-                }
-            })
-            .collect(),
-    )
-}
-
-/// The rows as the virtual stack reads them, a slice at a time.
-struct Rows(Arc<Vec<Row>>);
-
-impl VirtualVector<Row> for Rows {
-    fn total_len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn slice(&self, range: Range<usize>) -> impl Iterator<Item = Row> {
-        self.0[range].iter().cloned()
-    }
-}
-
-/// The rows, or what to say in their place; nothing at all while there
-/// is neither, as before anything is typed in an item with nothing open
-/// and nothing changed. Only the rows in view are built, as VS Code
-/// builds its: every letter typed is a new list, and a hundred rows of
-/// labels are too many to build between two keys.
-fn list(state: ReviewState, open_file: OpenFile) -> impl IntoView {
-    let rows = Memo::new(move |_| state.go_to.results.with(|r| rows(r)));
-    let note = Memo::new(move |_| state.go_to.results.with(|r| r.note.clone()));
-    let empty = move || rows.with(|r| r.is_empty()) && note.with(Option::is_none);
-    Stack::vertical((
-        virtual_stack(
-            move || Rows(rows.get()),
-            |row| row.clone(),
-            move |row| row_view(state, open_file.clone(), row),
-        )
-        .item_size_fixed(|| theme::GO_TO_ROW_HEIGHT)
-        .style(|s| s.flex_col().width_full())
-        .scroll()
-        .ensure_visible(move || {
-            let at = state.go_to.selected.get() as f64 * theme::GO_TO_ROW_HEIGHT;
-            Rect::new(0.0, at, 1.0, at + theme::GO_TO_ROW_HEIGHT)
-        })
-        // floem keeps a bar's width whether or not anything overflows. The
-        // rows never scroll sideways, so there is none under them, and the
-        // scroll reaches into the palette's padding, where its bar runs,
-        // so the rows are as wide as the box, as a card's scroll does.
-        .style(|s| {
-            s.max_height(theme::GO_TO_LIST_HEIGHT)
-                .overflow_x(floem::taffy::Overflow::Hidden)
-                .scrollbar_width(theme::GO_TO_PADDING)
-                .margin_right(-theme::GO_TO_PADDING)
-        }),
-        Label::derived(move || note.get().unwrap_or_default())
-            .debug_name("go-to-note")
-            .style(move |s| {
-                s.height(theme::GO_TO_ROW_HEIGHT)
-                    .items_center()
-                    .padding_horiz(8.0)
-                    .font_size(theme::TEXT_META)
-                    .color(theme::fg_subtle())
-                    .selectable(false)
-                    .apply_if(note.with(Option::is_none), |s| s.hide())
-            }),
-    ))
-    .style(move |s| {
-        s.flex_col()
-            .width_full()
-            .margin_top(theme::GO_TO_PADDING)
-            .apply_if(empty(), |s| s.hide())
-    })
-}
-
-fn row_view(state: ReviewState, open_file: OpenFile, row: Row) -> impl IntoView {
-    let index = row.index;
-    let selected = move || state.go_to.selected.get() == index;
-    let (name, content) = match &row.pick {
-        Pick::File(hit) => (hit.path.clone(), file_row(hit, row.heading).into_any()),
+fn row_view(pick: &Pick) -> (String, floem::AnyView) {
+    match pick {
+        Pick::File(hit) => (hit.path.clone(), hit_row(hit, None).into_any()),
         Pick::Symbol {
             hit,
             kind,
             line,
             column,
             ..
-        } => {
-            let leading = if matches!(hit.section, Section::Kind(_)) {
-                Leading::None
-            } else {
-                Leading::Badge(kind)
-            };
-            (
-                format!("{}:{line}:{column}", hit.path),
-                hit_row(hit, row.heading, leading).into_any(),
-            )
-        }
+        } => (
+            format!("{}:{line}:{column}", hit.path),
+            hit_row(hit, Some(kind)).into_any(),
+        ),
         Pick::Line {
             name, line, column, ..
         } => (
             format!(":{line}"),
             line_row(name, *line, *column).into_any(),
         ),
+    }
+}
+
+fn hit_row(hit: &Hit, kind: Option<&'static str>) -> impl IntoView {
+    let language = perch_syntax::Language::from_path(&hit.path);
+    let icon = if kind.is_some() {
+        sidebar_glyph(SidebarIcon::Source, theme::fg_muted).into_any()
+    } else {
+        sidebar_glyph(SidebarIcon::File, move || theme::language_color(language)).into_any()
     };
-    let rule = row.rule;
-    Container::new(Container::new(content).style(move |s| {
-        let s = s
-            .size_full()
-            .items_center()
-            .padding_horiz(8.0)
-            .border_radius(crate::ui::menu::ROW_RADIUS);
-        if selected() {
-            s.background(theme::menu_hover())
-        } else {
-            s.hover(|s| s.background(theme::menu_pointed()))
-        }
-    }))
-    .on_event_stop(el::Click, move |_, _| accept(state, &open_file, index))
-    .debug_name(format!("go-to-row:{name}"))
-    .style(move |s| {
-        clickable(s)
-            .width_full()
-            .height(theme::GO_TO_ROW_HEIGHT)
-            .flex_shrink(0.0_f32)
-            .apply_if(rule, |s| {
-                s.border_top(1.0).border_color(theme::border_muted())
-            })
-    })
-}
-
-enum Leading {
-    Dot,
-    Badge(&'static str),
-    None,
-}
-
-/// A file's row: the tabs' dot for its language, its name, its directory
-/// in the subtle colour, and at the right end the name of the section it
-/// starts and its status letter when it is a change.
-pub(crate) fn file_row(hit: &Hit, heading: Option<Section>) -> impl IntoView {
-    hit_row(hit, heading, Leading::Dot)
-}
-
-fn hit_row(hit: &Hit, heading: Option<Section>, leading: Leading) -> impl IntoView {
-    let color = theme::language_color(perch_syntax::Language::from_path(&hit.path));
-    Stack::horizontal((
-        match leading {
-            Leading::Badge(kind) => Label::new(kind)
-                .style(|s| {
-                    s.font_size(theme::TEXT_BADGE)
-                        .color(theme::fg_subtle())
-                        .margin_right(8.0)
-                        .flex_shrink(0.0_f32)
-                })
-                .into_any(),
-            Leading::Dot => Empty::new()
-                .style(move |s| {
-                    s.size(7.0, 7.0)
-                        .border_radius(4.0)
-                        .flex_shrink(0.0_f32)
-                        .margin_right(8.0)
-                        .background(color)
-                })
-                .into_any(),
-            Leading::None => Empty::new().into_any(),
-        },
-        // A name as long as the row gives way before it runs out of the
-        // palette, the directory first.
+    let badge = kind.filter(|_| !matches!(hit.section, Section::Kind(_)));
+    let name = Stack::horizontal((
         highlighted(&hit.name, &hit.name_matches, theme::TEXT_META, theme::fg)
             .clip()
-            .style(|s| s.flex_shrink(0.0_f32).max_width_pct(80.0)),
-        highlighted(
-            &hit.directory,
-            &hit.directory_matches,
-            theme::TEXT_BADGE,
-            theme::fg_subtle,
-        )
-        .clip()
-        .style(|s| s.margin_left(6.0).min_width(0.0).flex_shrink(1.0_f32)),
-        Empty::new().style(|s| s.flex_grow(1.0_f32)),
-        match heading {
-            Some(section) => Label::new(section.label())
+            .style(|s| s.min_width(0.0)),
+        match badge {
+            Some(kind) => Label::new(kind)
                 .style(|s| {
                     s.font_size(theme::TEXT_BADGE)
-                        .color(theme::fg_subtle())
-                        .margin_left(12.0)
+                        .color(theme::fg_muted())
+                        .margin_left(8.0)
                         .flex_shrink(0.0_f32)
                 })
-                .into_any(),
-            None => Empty::new().into_any(),
-        },
-        match hit.status {
-            Some(status) => crate::review::rail::status_letter(status)
-                .style(|s| s.margin_left(8.0))
                 .into_any(),
             None => Empty::new().into_any(),
         },
     ))
-    .style(|s| s.items_center().width_full().min_width(0.0))
+    .style(|s| s.items_center().max_width_pct(72.0).flex_shrink(0.0_f32));
+    let location = highlighted(
+        &hit.directory,
+        &hit.directory_matches,
+        theme::TEXT_BADGE,
+        theme::fg_muted,
+    )
+    .clip()
+    .style(|s| s.min_width(0.0).flex_shrink(1.0_f32));
+    // Reserve the status column for unchanged files too, so paths line up.
+    let status = match hit.status {
+        Some(status) => crate::review::rail::status_letter(status).into_any(),
+        None => Empty::new().into_any(),
+    };
+    let detail = Stack::horizontal((
+        location,
+        status.style(move |s| {
+            s.width(14.0)
+                .margin_left(8.0)
+                .flex_shrink(0.0_f32)
+                .apply_if(kind.is_some(), |s| s.hide())
+        }),
+    ))
+    .style(|s| s.items_center().flex_shrink(1.0_f32));
+    palette::columns(icon, name, detail)
 }
 
-/// `:42`'s row: the line, and the name of the file it is in.
+/// `:42` opens a line in the current file.
 fn line_row(name: &str, line: usize, column: Option<usize>) -> impl IntoView {
     let text = match column {
         Some(column) => format!("Go to line {line}, column {column}"),
         None => format!("Go to line {line}"),
     };
-    Stack::horizontal((
-        Label::new(text).style(|s| s.font_size(theme::TEXT_META).color(theme::fg())),
+    palette::columns(
+        sidebar_glyph(SidebarIcon::Location, theme::fg_muted),
+        Label::new(text).style(|s| {
+            s.font_size(theme::TEXT_META)
+                .color(theme::fg())
+                .text_ellipsis()
+        }),
         Label::new(name.to_string()).style(|s| {
             s.font_size(theme::TEXT_BADGE)
-                .color(theme::fg_subtle())
-                .margin_left(6.0)
+                .color(theme::fg_muted())
+                .text_ellipsis()
         }),
-    ))
-    .style(|s| s.items_center())
-}
-
-/// `text` cut at the edges of `matches`, each run with whether it
-/// matched.
-fn cut(text: &str, matches: &[Range<usize>]) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
-    for (i, c) in text.chars().enumerate() {
-        let hit = matches.iter().any(|r| r.contains(&i));
-        match out.last_mut() {
-            Some((run, was)) if *was == hit => run.push(c),
-            _ => out.push((c.to_string(), hit)),
-        }
-    }
-    out
-}
-
-/// Text with the characters a query matched in the match colour and
-/// heavier, as a row of labels, one to a run: floem's rich text wraps and
-/// has no ellipsis, and a long directory wants one. The last run takes
-/// it.
-pub(crate) fn highlighted(
-    text: &str,
-    matches: &[Range<usize>],
-    size: f32,
-    color: impl theme::Ink,
-) -> Stack {
-    let runs = cut(text, matches);
-    let last = runs.len().saturating_sub(1);
-    Stack::horizontal_from_iter(runs.into_iter().enumerate().map(move |(i, (run, hit))| {
-        Label::new(run).style(move |s| {
-            let s = s
-                .font_size(size)
-                .color(if hit { theme::match_fg() } else { color() })
-                .apply_if(hit, |s| s.font_weight(theme::weight_strong()));
-            if i == last {
-                s.min_width(0.0).text_ellipsis()
-            } else {
-                s.flex_shrink(0.0_f32)
-            }
-        })
-    }))
-    .style(|s| s.items_center().min_width(0.0))
+    )
 }
 
 // A match of one run is a list of one range.
@@ -2096,32 +1815,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_run_is_cut_where_the_matches_start_and_end() {
-        assert_eq!(
-            cut("favicon.ico", &[0..1, 8..9]),
-            [
-                ("f".to_string(), true),
-                ("avicon.".to_string(), false),
-                ("i".to_string(), true),
-                ("co".to_string(), false),
-            ]
-        );
-        assert_eq!(cut("abc", &[]), [("abc".to_string(), false)]);
-        assert!(cut("", &[]).is_empty());
-    }
-
-    #[test]
-    fn the_palette_is_centred_over_the_pane_and_fits_a_narrow_one() {
-        assert_eq!(placement((442.0, 1400.0), 1400.0), (621.0, 600.0));
-        assert_eq!(
-            placement((0.0, 500.0), 500.0),
-            (GUTTER, 500.0 - 2.0 * GUTTER)
-        );
-        // Before the pane is laid out, over the window.
-        assert_eq!(placement((0.0, 0.0), 1000.0), (200.0, 600.0));
-    }
-
     /// Every file that becomes the active one moves to the front of its
     /// item's list, from a tab or from closing the one in front of it,
     /// and each item keeps its own.
@@ -2461,7 +2154,7 @@ mod window {
         let row = named(harness.root_id(), "go-to-row:src/lib/config.rs").expect("a row for it");
         assert_eq!(
             row.get_visual_rect_no_clip().height(),
-            theme::GO_TO_ROW_HEIGHT
+            crate::ui::palette::ROW_HEIGHT
         );
 
         press(&mut harness, Code::Enter, NamedKey::Enter);
@@ -3057,6 +2750,68 @@ mod window {
     }
 
     #[test]
+    fn paging_in_a_short_window_skips_headings_and_keeps_the_pick_visible() {
+        let (mut harness, app, state) = window();
+        app.sidebar_open.set(false);
+        harness.set_size(700.0, 340.0);
+        state.tree.update(|tree| {
+            Arc::make_mut(tree)
+                .extend((0..24).map(|i| TreeEntry::new(format!("src/file_{i}.rs"), false)));
+        });
+        settle(&mut harness);
+        cmd_p(&mut harness);
+        typed(&mut harness, "rs");
+        let picks = listed(state);
+        assert_eq!(picks[0].1, Some(Section::Recent));
+        assert_eq!(picks[1].1, Some(Section::Files));
+        let panel = named(harness.root_id(), "go-to-palette").unwrap();
+        let list = named(panel, "palette-results").unwrap();
+        let viewport = list.get_visual_rect_no_clip();
+        assert!(panel.get_visual_rect_no_clip().y1 <= 340.0);
+        let visible = (viewport.height() / crate::ui::palette::ROW_HEIGHT) as usize;
+        let selected_rect = || {
+            let name = format!("go-to-row:{}", picks[state.go_to.selected.get()].0);
+            named(list, &name)
+                .expect("selected row is mounted")
+                .get_visual_rect_no_clip()
+        };
+        let heading = named(list, "palette-heading")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert_eq!(heading.y1, selected_rect().y0);
+        harness.click(heading.center().x, heading.center().y);
+        settle(&mut harness);
+        assert!(state.go_to.open.get());
+        assert_eq!(state.go_to.selected.get(), 0);
+
+        press(&mut harness, Code::PageDown, NamedKey::PageDown);
+        assert_eq!(
+            state.go_to.selected.get(),
+            visible - 1,
+            "crossed one heading"
+        );
+        assert_eq!(selected_rect().y1, viewport.y1);
+        press(&mut harness, Code::PageUp, NamedKey::PageUp);
+        assert_eq!(state.go_to.selected.get(), 0);
+        assert_eq!(
+            selected_rect().y0,
+            heading.y1,
+            "first heading scrolled back in"
+        );
+
+        press(&mut harness, Code::ArrowUp, NamedKey::ArrowUp);
+        assert_eq!(state.go_to.selected.get(), picks.len() - 1);
+        assert_eq!(selected_rect().y1, viewport.y1);
+        let esc = named(panel, "palette-dismiss")
+            .unwrap()
+            .get_visual_rect_no_clip()
+            .center();
+        harness.click(esc.x, esc.y);
+        settle(&mut harness);
+        assert!(!state.go_to.open.get());
+    }
+
+    #[test]
     fn the_arrows_walk_the_list_and_wrap_and_cmd_p_walks_down() {
         let (mut harness, state) = harness();
         cmd_p(&mut harness);
@@ -3136,7 +2891,7 @@ mod window {
             state.go_to.results.with(|r| r.note.clone()).as_deref(),
             Some("Type a line number between 1 and 4")
         );
-        assert!(named(harness.root_id(), "go-to-note").is_some());
+        assert!(named(harness.root_id(), "palette-note").is_some());
         typed(&mut harness, "2");
         assert_eq!(listed(state), [(":2".to_string(), None)]);
         press(&mut harness, Code::Enter, NamedKey::Enter);

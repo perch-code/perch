@@ -9,31 +9,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use floem::event::EventPropagation;
-use floem::kurbo::Rect;
-use floem::peniko::Brush;
 use floem::prelude::*;
-use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
-use floem::style::Position;
-use floem::views::editor::SelectionColor;
-use floem::views::{
-    dyn_container, virtual_stack, ClipExt, Container, Decorators, Empty, Label,
-    PlaceholderTextClass, ScrollExt, Stack, TextInput, VirtualVector,
-};
+use floem::reactive::{Effect, RwSignal, SignalGet, SignalUpdate, SignalWith};
+use floem::views::{ClipExt, Decorators, Empty, Stack};
 use perch_core::{ForgeKind, ItemKind, RepoKey, ScopedReference};
 use perch_forge::web::{self, CommentTarget};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
 use crate::reference::{self, Reference};
-use crate::review::go_to;
 use crate::review::model::{Phase, Preparing};
 use crate::state::{AppState, Tone};
 use crate::theme;
-use crate::ui::widgets::{clickable, sidebar_glyph, state_glyph};
+use crate::ui::palette::{self, highlighted};
+use crate::ui::widgets::{sidebar_glyph, state_glyph};
 
 mod search;
 
-pub use search::{Pick, Results, Section};
+pub use search::{Pick, Results};
 
 /// How long typing rests on a query before the forge is asked about it.
 const SEARCH_DELAY: Duration = Duration::from_millis(180);
@@ -51,6 +44,7 @@ pub struct OpenBox {
     pub opener: RwSignal<Option<floem::ViewId>>,
     /// The row Enter acts on.
     pub selected: RwSignal<usize>,
+    page: RwSignal<palette::Page>,
     /// What the query lists, built while the palette is up.
     pub results: RwSignal<Arc<Results>>,
     /// Monotonic token per remote search request, so superseded searches yield.
@@ -92,6 +86,7 @@ impl OpenBox {
             waiting: RwSignal::new(None),
             opener: RwSignal::new(None),
             selected: RwSignal::new(0),
+            page: RwSignal::new(palette::Page::default()),
             results: RwSignal::new(Arc::new(Results::default())),
             search_token: RwSignal::new(0),
             pending_search: RwSignal::new(None),
@@ -638,20 +633,11 @@ fn step(state: AppState, by: isize) {
         .set((at + by).rem_euclid(n as isize) as usize);
 }
 
-/// A page up or down the list, stopping at its ends.
 fn page(state: AppState, down: bool) {
-    let n = state.open_box.results.with_untracked(|r| r.picks.len());
-    if n == 0 {
-        return;
-    }
-    let rows = (theme::GO_TO_LIST_HEIGHT / theme::GO_TO_ROW_HEIGHT) as usize;
-    let at = state.open_box.selected.get_untracked();
-    let to = if down {
-        (at + rows).min(n - 1)
-    } else {
-        at.saturating_sub(rows)
-    };
-    state.open_box.selected.set(to);
+    let picker = state.open_box;
+    picker
+        .page
+        .with_untracked(|page| page.step(picker.selected, down));
 }
 
 /// The box's keys, from the window while it is up: Escape, Enter, the
@@ -866,233 +852,94 @@ fn wire(state: AppState, backend: Rc<Backend>) {
     });
 }
 
-/// The box over the window, while it is up. A press outside it puts it
-/// away, as one outside Cmd-P's palette does.
+/// Search the window's recent items, inbox, worktrees and forges.
 pub fn overlay(state: AppState, backend: Rc<Backend>) -> impl IntoView {
-    let shown = Memo::new(move |_| state.open_box.open.get());
-    dyn_container(
-        move || shown.get(),
-        move |open| {
-            if !open {
-                return Empty::new().into_any();
-            }
+    let picker = state.open_box;
+    palette::overlay(
+        state,
+        picker.open,
+        "open-box-panel",
+        move || close(state, true),
+        move || {
             wire(state, backend.clone());
-            Container::new(panel(state, backend.clone()))
-                .on_event_stop(el::PointerDown, move |_, _| close(state, true))
-                .style(|s| s.size_full())
-                .into_any()
+            // Typing again clears the previous error.
+            Effect::new(move |_| {
+                picker.text.track();
+                if picker.error.with_untracked(Option::is_some) {
+                    picker.error.set(None);
+                }
+            });
+            let input = palette::input(
+                picker.text,
+                picker.text_box,
+                "Search issues, PRs, owner/repo#57 or URLs",
+            )
+            .debug_name("open-box-text");
+            let backend = backend.clone();
+            let list = palette::list(
+                state,
+                picker.selected,
+                picker.page,
+                move || {
+                    picker
+                        .results
+                        .with(|r| palette::Rows::new(&r.picks, |p| p.section().label()))
+                },
+                move || {
+                    if picker.waiting.with(Option::is_some) {
+                        Some(palette::Note::Info("Opening…".into()))
+                    } else if let Some(error) = picker.error.get() {
+                        Some(palette::Note::Error(error))
+                    } else {
+                        picker
+                            .results
+                            .with(|r| r.note.clone().map(palette::Note::Info))
+                    }
+                },
+                move |index, pick| {
+                    let (name, content) = row_view(&pick);
+                    let backend = backend.clone();
+                    palette::row(content, picker.selected, index, move || {
+                        accept(state, &backend, index)
+                    })
+                    .debug_name(format!("open-box-row:{name}"))
+                    .into_any()
+                },
+            );
+            (input, list)
         },
     )
     .debug_name("open-box")
-    .style(move |s| {
-        s.position(Position::Absolute)
-            .inset(0.0)
-            .z_index(100)
-            .apply_if(!shown.get(), |s| s.hide())
-    })
 }
 
-fn panel(state: AppState, backend: Rc<Backend>) -> impl IntoView {
-    let line = Label::derived(move || {
-        if state.open_box.waiting.get().is_some() {
-            return "Opening…".to_string();
-        }
-        state.open_box.error.get().unwrap_or_default()
-    })
-    .debug_name("open-box-line")
-    .style(move |s| {
-        let failed = state.open_box.error.with(Option::is_some)
-            && state.open_box.waiting.with(Option::is_none);
-        let quiet = state.open_box.error.with(Option::is_none)
-            && state.open_box.waiting.with(Option::is_none);
-        s.font_size(theme::TEXT_META)
-            .color(if failed {
-                theme::closed()
-            } else {
-                theme::fg_muted()
-            })
-            .padding_horiz(4.0)
-            .margin_top(6.0)
-            .apply_if(quiet, |s| s.hide())
-    });
-    Stack::vertical((text_box(state), line, list(state, backend)))
-        .on_event_stop(el::PointerDown, move |_, _| {
-            if let Some(id) = state.open_box.text_box.get_untracked() {
-                id.request_focus();
-            }
-        })
-        .debug_name("open-box-panel")
-        .style(move |s| {
-            let (left, width) = go_to::placement(state.main_pane.get(), state.window_width.get());
-            s.position(Position::Absolute)
-                .inset_top(theme::GO_TO_TOP)
-                .inset_left(left)
-                .width(width)
-                .flex_col()
-                .padding(theme::GO_TO_PADDING)
-                .apply(crate::ui::menu::surface(floem::style::Style::new()))
-        })
-}
-
-fn text_box(state: AppState) -> impl IntoView {
-    let input = TextInput::new(state.open_box.text)
-        .placeholder("Search pull requests and issues, owner/repo#57, or URL")
-        .debug_name("open-box-text")
-        .style(|s| {
-            s.width_full()
-                .height(theme::GO_TO_BOX_HEIGHT)
-                .font_size(theme::TEXT_BODY)
-                .padding_horiz(8.0)
-                .background(theme::canvas())
-                .hover(|s| s.background(theme::canvas()))
-                .border(1.0)
-                .border_color(theme::border())
-                .border_radius(crate::ui::menu::ROW_RADIUS)
-                .focus(|s| s.border_color(theme::accent()))
-                .set(SelectionColor, Brush::Solid(theme::selection_bg()))
-                .class(PlaceholderTextClass, |s| s.color(theme::fg_subtle()))
-        });
-    let id = input.view_id();
-    state.open_box.text_box.set(Some(id));
-    // Typing again after a complaint takes it away.
-    let typed = state.open_box.text;
-    Effect::new(move |_| {
-        typed.track();
-        if state.open_box.error.get_untracked().is_some() {
-            state.open_box.error.set(None);
-        }
-    });
-    let taken = RwSignal::new(false);
-    input
-        .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-            if !taken.get_untracked() {
-                taken.set(true);
-                id.request_focus();
-            }
-        })
-        .on_cleanup(move || {
-            if state.open_box.text_box.get_untracked() == Some(id) {
-                state.open_box.text_box.set(None);
-            }
-        })
-}
-
-/// One row of the Open… list, with the section it starts (if any) and
-/// whether a hairline separates it from the section above.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Row {
-    index: usize,
-    heading: Option<Section>,
-    rule: bool,
-    pick: Pick,
-}
-
-fn rows(results: &Results) -> Arc<Vec<Row>> {
-    let mut last: Option<Section> = None;
-    Arc::new(
-        results
-            .picks
-            .iter()
-            .enumerate()
-            .map(|(index, pick)| {
-                let section = pick.section();
-                let heading = (Some(section) != last).then_some(section);
-                last = Some(section);
-                Row {
-                    index,
-                    heading: heading.filter(|s| s.label().is_some()),
-                    rule: heading.is_some() && index > 0,
-                    pick: pick.clone(),
-                }
-            })
-            .collect(),
-    )
-}
-
-struct Rows(Arc<Vec<Row>>);
-
-impl VirtualVector<Row> for Rows {
-    fn total_len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn slice(&self, range: Range<usize>) -> impl Iterator<Item = Row> {
-        self.0[range].iter().cloned()
-    }
-}
-
-fn list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
-    let rows = Memo::new(move |_| state.open_box.results.with(|r| rows(r)));
-    let note = Memo::new(move |_| state.open_box.results.with(|r| r.note.clone()));
-    let hide_note = move || {
-        note.with(Option::is_none)
-            || state.open_box.error.with(Option::is_some)
-            || state.open_box.waiting.with(Option::is_some)
-    };
-    let empty = move || rows.with(|r| r.is_empty()) && hide_note();
-    Stack::vertical((
-        virtual_stack(
-            move || Rows(rows.get()),
-            |row| row.clone(),
-            move |row| row_view(state, backend.clone(), row),
-        )
-        .item_size_fixed(|| theme::GO_TO_ROW_HEIGHT)
-        .style(|s| s.flex_col().width_full())
-        .scroll()
-        .ensure_visible(move || {
-            let at = state.open_box.selected.get() as f64 * theme::GO_TO_ROW_HEIGHT;
-            Rect::new(0.0, at, 1.0, at + theme::GO_TO_ROW_HEIGHT)
-        })
-        .style(move |s| {
-            s.max_height(theme::GO_TO_LIST_HEIGHT)
-                .overflow_x(floem::taffy::Overflow::Hidden)
-                .scrollbar_width(theme::GO_TO_PADDING)
-                .margin_right(-theme::GO_TO_PADDING)
-                .apply_if(rows.with(|r| r.is_empty()), |s| s.hide())
-        }),
-        Label::derived(move || note.get().unwrap_or_default())
-            .debug_name("open-box-note")
-            .style(move |s| {
-                s.height(theme::GO_TO_ROW_HEIGHT)
-                    .items_center()
-                    .padding_horiz(8.0)
-                    .font_size(theme::TEXT_META)
-                    .color(theme::fg_subtle())
-                    .selectable(false)
-                    .apply_if(hide_note(), |s| s.hide())
-            }),
-    ))
-    .style(move |s| {
-        s.flex_col()
-            .width_full()
-            .margin_top(theme::GO_TO_PADDING)
-            .apply_if(empty(), |s| s.hide())
-    })
-}
-
-fn row_view(state: AppState, backend: Rc<Backend>, row: Row) -> impl IntoView {
-    let index = row.index;
-    let selected = move || state.open_box.selected.get() == index;
-    let (name, content) = match &row.pick {
+fn row_view(pick: &Pick) -> (&str, floem::AnyView) {
+    let (name, icon, title, title_matches, detail) = match pick {
         Pick::Subject {
-            state: subject_state,
+            state,
             title,
             reference,
             title_matches,
             reference_matches,
             ..
-        } => (
-            reference.clone(),
-            subject_row(
-                *subject_state,
-                title,
-                reference,
-                title_matches,
-                reference_matches,
-                row.heading,
+        } => {
+            let state = *state;
+            let (title, matches, detail) = if title.is_empty() {
+                (reference, reference_matches, Empty::new().into_any())
+            } else {
+                (
+                    title,
+                    title_matches,
+                    subject_reference(reference, reference_matches).into_any(),
+                )
+            };
+            (
+                reference.as_str(),
+                state_glyph(state, move || crate::icons::state_color(state)).into_any(),
+                title.as_str(),
+                matches.as_slice(),
+                detail,
             )
-            .into_any(),
-        ),
+        }
         Pick::Worktree {
             item_id,
             title,
@@ -1101,134 +948,79 @@ fn row_view(state: AppState, backend: Rc<Backend>, row: Row) -> impl IntoView {
             detail_matches,
             ..
         } => (
-            item_id.clone(),
-            worktree_row(title, detail, title_matches, detail_matches, row.heading).into_any(),
+            item_id.as_str(),
+            sidebar_glyph(SidebarIcon::Branch, theme::fg_muted).into_any(),
+            title.as_str(),
+            title_matches.as_slice(),
+            highlighted(detail, detail_matches, theme::TEXT_BADGE, theme::fg_muted)
+                .clip()
+                .into_any(),
         ),
-        Pick::Direct { label, .. } => (label.clone(), direct_row(label).into_any()),
+        Pick::Direct { label, .. } => (
+            label.as_str(),
+            sidebar_glyph(SidebarIcon::ArrowUpRight, theme::fg_muted).into_any(),
+            label.as_str(),
+            &[][..],
+            Empty::new().into_any(),
+        ),
     };
-    let rule = row.rule;
-    Container::new(Container::new(content).style(move |s| {
-        let s = s
-            .size_full()
-            .items_center()
-            .padding_horiz(8.0)
-            .border_radius(crate::ui::menu::ROW_RADIUS);
-        if selected() {
-            s.background(theme::menu_hover())
-        } else {
-            s.hover(|s| s.background(theme::menu_pointed()))
-        }
-    }))
-    .on_event_stop(el::Click, move |_, _| accept(state, &backend, index))
-    .debug_name(format!("open-box-row:{name}"))
-    .style(move |s| {
-        clickable(s)
-            .width_full()
-            .height(theme::GO_TO_ROW_HEIGHT)
-            .flex_shrink(0.0_f32)
-            .apply_if(rule, |s| {
-                s.border_top(1.0).border_color(theme::border_muted())
-            })
-    })
+    let content = palette::columns(
+        icon,
+        highlighted(title, title_matches, theme::TEXT_META, theme::fg).clip(),
+        detail.style(|s| s.max_width_pct(42.0).flex_shrink(0.0_f32)),
+    );
+    (name, content.into_any())
 }
 
-fn subject_row(
-    subject_state: perch_core::SubjectState,
-    title: &str,
-    reference: &str,
-    title_matches: &[Range<usize>],
-    reference_matches: &[Range<usize>],
-    heading: Option<Section>,
-) -> impl IntoView {
-    let display_title = if title.is_empty() { reference } else { title };
+/// Leave the number visible even when a long repository name is clipped.
+/// Match offsets are character indices into the full reference.
+fn subject_reference(reference: &str, matches: &[Range<usize>]) -> impl IntoView {
+    let (repo, number) = reference.split_at(reference.rfind(['#', '!']).unwrap_or(reference.len()));
+    let start = repo.chars().count();
+    let number_matches: Vec<_> = matches
+        .iter()
+        .filter(|m| m.end > start)
+        .map(|m| m.start.saturating_sub(start)..m.end - start)
+        .collect();
     Stack::horizontal((
-        state_glyph(subject_state, move || {
-            crate::icons::state_color(subject_state)
-        })
-        .style(|s| s.flex_shrink(0.0_f32).margin_right(8.0)),
-        go_to::highlighted(display_title, title_matches, theme::TEXT_META, theme::fg)
+        highlighted(repo, matches, theme::TEXT_BADGE, theme::fg_muted)
             .clip()
             .style(|s| s.min_width(0.0).flex_shrink(1.0_f32)),
-        go_to::highlighted(
-            reference,
-            reference_matches,
-            theme::TEXT_BADGE,
-            theme::fg_subtle,
-        )
-        .clip()
-        .style(|s| {
-            s.margin_left(6.0)
-                .min_width(0.0)
-                .flex_shrink(0.0_f32)
-                .max_width_pct(45.0)
-        }),
-        Empty::new().style(|s| s.flex_grow(1.0_f32)),
-        section_label(heading),
-    ))
-    .style(|s| s.items_center().width_full().min_width(0.0))
-}
-
-fn worktree_row(
-    title: &str,
-    detail: &str,
-    title_matches: &[Range<usize>],
-    detail_matches: &[Range<usize>],
-    heading: Option<Section>,
-) -> impl IntoView {
-    Stack::horizontal((
-        sidebar_glyph(SidebarIcon::Branch, theme::fg_muted)
-            .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32).margin_right(8.0)),
-        go_to::highlighted(title, title_matches, theme::TEXT_META, theme::fg)
-            .clip()
-            .style(|s| s.min_width(0.0).flex_shrink(1.0_f32)),
-        go_to::highlighted(detail, detail_matches, theme::TEXT_BADGE, theme::fg_subtle)
-            .clip()
-            .style(|s| {
-                s.margin_left(6.0)
-                    .min_width(0.0)
-                    .flex_shrink(0.0_f32)
-                    .max_width_pct(45.0)
-            }),
-        Empty::new().style(|s| s.flex_grow(1.0_f32)),
-        section_label(heading),
-    ))
-    .style(|s| s.items_center().width_full().min_width(0.0))
-}
-
-fn direct_row(label: &str) -> impl IntoView {
-    Stack::horizontal((
-        sidebar_glyph(SidebarIcon::Search, theme::fg_muted)
-            .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32).margin_right(8.0)),
-        Label::new(label.to_string()).style(|s| {
-            s.font_size(theme::TEXT_META)
-                .color(theme::fg())
-                .text_ellipsis()
-                .min_width(0.0)
-                .flex_shrink(1.0_f32)
+        highlighted(number, &number_matches, theme::TEXT_BADGE, theme::fg_muted).style(|s| {
+            s.flex_shrink(0.0_f32)
+                .margin_left(5.0)
+                .font_weight(theme::weight_emphasis())
         }),
     ))
-    .style(|s| s.items_center().width_full().min_width(0.0))
-}
-
-fn section_label(heading: Option<Section>) -> impl IntoView {
-    match heading.and_then(Section::label) {
-        Some(label) => Label::new(label)
-            .style(|s| {
-                s.font_size(theme::TEXT_BADGE)
-                    .color(theme::fg_subtle())
-                    .margin_left(12.0)
-                    .flex_shrink(0.0_f32)
-            })
-            .into_any(),
-        None => Empty::new().into_any(),
-    }
+    .style(|s| s.items_center().min_width(0.0))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::search::Section;
     use super::*;
     use crate::backend::Command;
     use perch_core::{DeclaredRepo, Item};
+
+    #[test]
+    fn a_long_project_name_gives_way_before_the_merge_request_number() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+
+        let root = TestRoot::new();
+        let project = "organisation/équipe/long-subgroup/project";
+        let offset = project.chars().count();
+        let reference =
+            subject_reference(&format!("{project}!1234"), &[0..3, offset - 1..offset + 5])
+                .style(|s| s.width(145.0).height(32.0));
+        let id = reference.view_id();
+        let mut harness = HeadlessHarness::new(root, floem::views::Container::new(reference));
+        harness.rebuild();
+        let children = id.children();
+        let repo = children[0].get_visual_rect_no_clip();
+        let number = children[1].get_visual_rect_no_clip();
+        assert!(repo.width() > 0.0 && repo.x1 < number.x0);
+        assert!(number.width() > 0.0 && number.x1 <= id.get_visual_rect_no_clip().x1);
+    }
 
     fn declared(identities: &[&str]) -> Vec<DeclaredRepo> {
         identities
