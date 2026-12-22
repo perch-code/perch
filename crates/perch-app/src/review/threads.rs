@@ -193,13 +193,9 @@ impl Place {
     }
 }
 
-/// Whether a message is marked as Perch's alone. In a thread that has
-/// something on GitHub, a message that does not, the reader's question to
-/// an agent and the agent's answer, is labelled Perch only in its byline,
-/// so the reader never wonders what a colleague can see; the runs of them
-/// are told apart from their first message on. Everything else, and every
-/// message of a wholly private thread, is flush and unlabelled: the label
-/// is a difference, not a decoration.
+/// In mixed threads, each private message carries a Perch only badge.
+/// A wholly private thread has one badge in the header. Its messages
+/// still get the same background as private messages in a mixed thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lane {
     Flush,
@@ -2610,7 +2606,7 @@ pub(crate) fn lines_heading_with_jump(
                         .color(if github {
                             theme::fg()
                         } else {
-                            theme::private_fg()
+                            theme::review_accent()
                         })
                 })
                 .into_any()
@@ -2638,9 +2634,9 @@ pub(crate) fn lines_heading_with_jump(
 fn private_badge(text: impl Fn() -> String + 'static) -> Container {
     badge(
         text,
-        theme::private_fg,
+        theme::review_accent,
         theme::private_bg,
-        Some(theme::private_border),
+        Some(theme::activity_line),
     )
 }
 
@@ -3375,6 +3371,7 @@ pub fn messages_view(
             let thread = state
                 .comment_threads
                 .with_untracked(|t| t.iter().find(|t| t.id == thread_id).cloned());
+            let private = m.is_private();
             match (thread, editing) {
                 // The room goes outside the box's border, not in place of
                 // its own padding. The Follow up box is gone while a draft
@@ -3397,8 +3394,8 @@ pub fn messages_view(
                     .into_any(),
                     None => Empty::new().into_any(),
                 },
-                // The private band runs from one side of a shared thread
-                // to the other, across both the avatar and the message.
+                // Paint the full row, including any pending answer, even
+                // when the thread header already carries the badge.
                 (Some(thread), None) => Container::new(message_view(
                     app,
                     state,
@@ -3408,20 +3405,18 @@ pub fn messages_view(
                     face,
                     lane,
                 ))
-                .debug_name(if lane == Lane::Flush {
-                    "message-row"
-                } else {
+                .debug_name(if private {
                     "private-band"
+                } else {
+                    "message-row"
                 })
                 .style(move |s| {
+                    // In a wholly private thread the band starts at the first row.
+                    let continued = private && !place.first && lane != Lane::PrivateStart;
                     s.width_full()
-                        .apply_if(lane != Lane::Flush, |s| s.background(theme::private_bg()))
-                        // Each row paints its own tint, and two meeting
-                        // on a fractional y leave a hairline of their
-                        // blended edges. One under another reaches a
-                        // pixel up over the first to cover that seam.
-                        .apply_if(lane == Lane::PrivateContinue, |s| {
-                            s.margin_top(-1.0).padding_top(1.0)
+                        .apply_if(private, |s| s.background(theme::private_bg()))
+                        .apply_if(continued, |s| {
+                            s.margin_top(-ROW_OVERLAP).padding_top(ROW_OVERLAP)
                         })
                 })
                 .into_any(),
@@ -3790,6 +3785,10 @@ const BYLINE_ROW: f64 = 24.0;
 /// The room between a comment's byline and its text.
 const COMMENT_BODY_GAP: f64 = 6.0;
 
+/// Overlap adjacent fills and avatar lines to avoid hairlines at fractional
+/// row boundaries.
+const ROW_OVERLAP: f64 = 1.0;
+
 /// A message laid out as github.com lays out a comment: the avatar at the
 /// left of its byline, and its text under the byline, indented past the
 /// avatar, with a line down the avatars from each message to the next.
@@ -3805,8 +3804,14 @@ pub(crate) fn comment_frame(
 ) -> floem::AnyView {
     let space = face.comment_space();
     let top = if place.first { face.inset() } else { space };
+    // A reply's connector must cover the overlap painted by its background.
+    let overlap = if place.first { 0.0 } else { ROW_OVERLAP };
     let rail = Stack::vertical((
-        connector(!place.first).style(move |s| s.height(top).flex_shrink(0.0_f32)),
+        connector(!place.first).style(move |s| {
+            s.height(top + overlap)
+                .margin_top(-overlap)
+                .flex_shrink(0.0_f32)
+        }),
         Container::new(avatar).style(|s| {
             s.height(BYLINE_ROW)
                 .items_center()
@@ -3831,8 +3836,7 @@ pub(crate) fn comment_frame(
             .padding_top(top)
             .padding_bottom(space)
     });
-    // Inset each comment independently so an answer can paint all the way
-    // to the edges even while it shares a row with the question.
+    // Inset the contents so the row background reaches both edges.
     Stack::horizontal((rail, content))
         .debug_name("comment-frame")
         .style(move |s| {
@@ -4078,7 +4082,7 @@ fn after_review_label(state: ReviewState, at: jiff::Timestamp) -> impl IntoView 
 }
 
 /// The reader's question to an agent, or an agent's answer, under the
-/// reader's face and name or the agent's mark and its model, `private`
+/// reader's face and name or the agent's mark and its model, `show_badge`
 /// marking it Perch only. A finished run sits on the answer, and reads in
 /// the order it went: what the agent did, then what it said, then what
 /// it cost. While it runs, or when it failed, the run sits under the
@@ -4093,7 +4097,7 @@ fn local_message_view(
     message: CommentMessage,
     face: ThreadFace,
     place: Place,
-    private: bool,
+    show_badge: bool,
 ) -> floem::AnyView {
     let hovered = RwSignal::new(false);
     let is_agent = matches!(message.author, Author::Agent { .. });
@@ -4163,7 +4167,7 @@ fn local_message_view(
     let width = review_width.or(layout.map(|l| l.width));
     let mut after =
         vec![when_label(app, message.created_at, face, "comment-when", width).into_any()];
-    if private {
+    if show_badge {
         after.push(perch_only_label().into_any());
     }
     after.push(after_review_label(state, message.created_at).into_any());
@@ -4191,8 +4195,7 @@ fn local_message_view(
         run_byline(app, backend.clone(), name, after, actions, active)
     };
     let Some(run) = pending else {
-        let frame = comment_frame(face, place, avatar, byline, content)
-            .style(move |s| s.apply_if(is_agent, |s| s.background(theme::agent_comment_bg())));
+        let frame = comment_frame(face, place, avatar, byline, content);
         return cards::track_hover(frame, hovered).into_any();
     };
     let question = Place {
@@ -4205,7 +4208,7 @@ fn local_message_view(
     };
     Stack::vertical((
         comment_frame(face, question, avatar, byline, content),
-        pending_answer_view(app, state, backend, run, face, answer, private),
+        pending_answer_view(app, state, backend, run, face, answer, show_badge),
     ))
     .style(|s| s.flex_col().width_full())
     .into_any()
@@ -4220,7 +4223,7 @@ fn pending_answer_view(
     run: RunRecord,
     face: ThreadFace,
     place: Place,
-    private: bool,
+    show_badge: bool,
 ) -> floem::AnyView {
     let hovered = RwSignal::new(false);
     let at = run.started_at.unwrap_or(run.queued_at);
@@ -4231,7 +4234,7 @@ fn pending_answer_view(
     let model = move || model_live.with(run_model_name);
     let mut after =
         vec![when_label(app, at, face, "comment-when", layout.map(|l| l.width)).into_any()];
-    if private {
+    if show_badge {
         after.push(perch_only_label().into_any());
     }
     let byline = run_byline(
@@ -4254,8 +4257,7 @@ fn pending_answer_view(
         with_agent_card(agent_avatar(run_backend(&run), face.avatar()), live.clone()).into_any(),
         byline,
         run_block(state, backend, &run, live, layout).into_any(),
-    )
-    .style(|s| s.background(theme::agent_comment_bg()));
+    );
     cards::track_hover(frame, hovered).into_any()
 }
 
@@ -6043,14 +6045,16 @@ mod tests {
         found
     }
 
-    fn comments_with_agent_background(harness: &HeadlessHarness) -> Vec<bool> {
-        find_all(harness.root_id(), "comment-frame")
+    fn rows_with_private_background(harness: &HeadlessHarness) -> Vec<bool> {
+        find(harness.root_id(), "thread-messages")
+            .unwrap()
+            .children()
             .into_iter()
-            .map(|frame| {
+            .map(|row| {
                 harness
-                    .get_computed_style(frame)
+                    .get_computed_style(row)
                     .get(floem::style::Background)
-                    == Some(theme::agent_comment_bg().into())
+                    == Some(theme::private_bg().into())
             })
             .collect()
     }
@@ -6399,9 +6403,9 @@ mod tests {
             "rohan, the reader and the agent"
         );
         assert_eq!(
-            comments_with_agent_background(&harness),
-            [false, false, true],
-            "only the pending answer gets the agent background"
+            rows_with_private_background(&harness),
+            [false, true],
+            "the question and pending answer share one private row"
         );
 
         let rect = |h: &HeadlessHarness, text: &str| {
@@ -9534,15 +9538,10 @@ mod tests {
                 "{face:?}: the question and the answer"
             );
             // The tint covers the entire width of each private row.
-            let banded: Vec<bool> = rows
-                .iter()
-                .map(|r| r.debug_name().contains("private-band"))
-                .collect();
-            assert_eq!(banded, [false, true, true, false], "{face:?}: banded");
             assert_eq!(
-                comments_with_agent_background(&harness),
-                [false, false, true, false],
-                "{face:?}: only the agent's answer gets the agent background"
+                rows_with_private_background(&harness),
+                [false, true, true, false],
+                "{face:?}: only the question and answer have the private background"
             );
             let band = rows[1].get_visual_rect_no_clip();
             let messages = stack.get_visual_rect_no_clip();
@@ -9551,7 +9550,20 @@ mod tests {
                 (messages.x0, messages.x1),
                 "{face:?}: edge to edge"
             );
+            let answer = rows[2];
+            let connector = find(answer, "comment-rail").unwrap().children()[0];
+            assert!(
+                connector.get_visual_rect_no_clip().y0 <= answer.get_visual_rect_no_clip().y0,
+                "{face:?}: the answer's background leaves no gap in the avatar line"
+            );
             for label in find_all(root_id, "perch-only") {
+                assert_eq!(
+                    harness
+                        .get_computed_style(label)
+                        .get(floem::style::Background),
+                    Some(theme::private_bg().into()),
+                    "{face:?}: the badge matches the private row"
+                );
                 assert!(
                     harness.get_layout_rect(label).width() > 0.0,
                     "{face:?}: the label is drawn"
@@ -9711,6 +9723,7 @@ mod tests {
         harness.paint();
         let root_id = harness.root_id();
         assert!(find(root_id, "perch-only").is_none());
+        assert_eq!(rows_with_private_background(&harness), [true, true]);
         assert_eq!(
             find_all(root_id, "comment-byline").len(),
             2,
@@ -9736,6 +9749,7 @@ mod tests {
             "the question and the answer are labelled"
         );
         assert!(find(root_id, "draft-pill").is_some());
+        assert_eq!(rows_with_private_background(&harness), [true, true, false]);
     }
 
     /// On an issue a new question offers Read only and a new branch, which

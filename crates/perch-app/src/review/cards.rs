@@ -5874,7 +5874,7 @@ fn alternate_review_row(
         .style(move |s| {
             s.flex_col()
                 .width_full()
-                .background(theme::agent_comment_bg())
+                .background(theme::private_bg())
                 .gap(6.0)
                 .padding_vert(10.0)
                 .padding_horiz(inset)

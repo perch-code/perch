@@ -1060,7 +1060,7 @@ fn fold_row(text: String, open: bool, toggle: impl Fn() + 'static) -> impl IntoV
         .style(|s| {
             s.width(16.0)
                 .height(18.0)
-                .background(theme::agent_comment_bg())
+                .background(theme::private_bg())
                 .items_center()
                 .justify_center()
                 .flex_shrink(0.0_f32)
@@ -1094,7 +1094,7 @@ fn step_row(state: ReviewState, step: RunStep, live: bool) -> floem::AnyView {
             .into_any()
     } else {
         let ink: fn() -> Color = if matches!(line.kind, StepKind::Read | StepKind::Edit) {
-            theme::private_fg
+            theme::activity_file
         } else {
             theme::activity_muted
         };
@@ -1139,7 +1139,7 @@ fn step_row(state: ReviewState, step: RunStep, live: bool) -> floem::AnyView {
         Container::new(icon).style(|s| {
             s.width(16.0)
                 .height(19.0)
-                .background(theme::agent_comment_bg())
+                .background(theme::private_bg())
                 .items_center()
                 .justify_center()
                 .flex_shrink(0.0_f32)
