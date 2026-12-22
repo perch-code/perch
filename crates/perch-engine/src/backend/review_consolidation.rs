@@ -1270,20 +1270,20 @@ mod tests {
         assert_eq!(
             resolve_review_consolidation_model(&agent),
             Some((
-                perch_agent::Backend::Gemini,
-                "gemini-4-neon".into(),
+                perch_agent::Backend::Codex,
+                "gpt-6.2-astra".into(),
                 perch_agent::Effort::Medium
             ))
         );
 
-        agent.review_consolidation_provider = Some("codex".into());
-        agent.review_consolidation_model = Some("gpt-6.2-astra".into());
+        agent.review_consolidation_provider = Some("gemini".into());
+        agent.review_consolidation_model = Some("gemini-4-neon".into());
         agent.review_consolidation_effort = Some("high".into());
         assert_eq!(
             resolve_review_consolidation_model(&agent),
             Some((
-                perch_agent::Backend::Codex,
-                "gpt-6.2-astra".into(),
+                perch_agent::Backend::Gemini,
+                "gemini-4-neon".into(),
                 perch_agent::Effort::High
             ))
         );

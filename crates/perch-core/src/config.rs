@@ -1316,16 +1316,16 @@ pub struct AgentConfig {
     #[serde(default = "default_model")]
     pub model: String,
     /// Model for automatic PR and issue summaries.
-    /// `None` uses the built-in preference order (Neon Medium, Opus 5.5
-    /// Medium, Astra 6.2 Medium). `Some("off")` disables automatic summaries.
+    /// Without a provider or model, Auto prefers Astra, then Neon, then Opus.
+    /// `Some("off")` disables automatic summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_model: Option<String>,
     /// Effort for automatic summaries (`None` defaults to `medium`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_effort: Option<String>,
     /// Model for consolidating and ranking duplicate findings across reviewers.
-    /// `None` uses the built-in preference order (Neon Medium, Opus 5.5
-    /// Medium, Astra 6.2 Medium). `Some("off")` disables LLM consolidation.
+    /// Without a provider or model, Auto prefers Astra, then Neon, then Opus.
+    /// `Some("off")` disables LLM consolidation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_consolidation_model: Option<String>,
     /// Effort for review consolidation (`None` defaults to `medium`).

@@ -1749,12 +1749,8 @@ pub(crate) fn model_sections(
         .filter_map(|(maker, models)| {
             let mut families: Vec<ModelFamily> = Vec::new();
             for model in models {
-                if matches!(maker, Backend::ClaudeCode | Backend::Codex) {
-                    if let (base, Some(_)) = perch_agent::ModelSpeed::split(model) {
-                        if models.iter().any(|candidate| candidate == base) {
-                            continue;
-                        }
-                    }
+                if picker_model(agent, maker, model) != model {
+                    continue;
                 }
                 let name = model_family(model).0;
                 let entry = (maker, model.clone());
@@ -1785,6 +1781,74 @@ pub(crate) fn model_sections(
         .collect()
 }
 
+/// Speed variants share one model row unless only the variant was pinned.
+pub(crate) fn picker_model<'a>(
+    agent: &perch_core::AgentConfig,
+    backend: perch_agent::Backend,
+    model: &'a str,
+) -> &'a str {
+    use perch_agent::{Backend, ModelSpeed};
+    if matches!(backend, Backend::ClaudeCode | Backend::Codex) {
+        if let (base, Some(_)) = ModelSpeed::split(model) {
+            if agent.models_for(backend.name()).iter().any(|m| m == base) {
+                return base;
+            }
+        }
+    }
+    model
+}
+
+/// Speed and effort are separate choices in both the composer and Settings.
+pub(crate) fn speed_menu(
+    agent: &perch_core::AgentConfig,
+    backend: perch_agent::Backend,
+    model: &str,
+    pick: impl Fn(String) + Clone + 'static,
+) -> Option<crate::ui::menu::Menu> {
+    use perch_agent::{Backend, ModelSpeed};
+    if !matches!(backend, Backend::Codex | Backend::ClaudeCode) {
+        return None;
+    }
+    let offered = agent.models_for(backend.name());
+    if !offered.iter().any(|choice| choice == model) {
+        return None;
+    }
+    let (base, current) = ModelSpeed::split(model);
+    let mut menu = crate::ui::menu::Menu::new();
+    let mut count = 0;
+    for speed in [None, Some(ModelSpeed::Fast), Some(ModelSpeed::Ultrafast)] {
+        let choice = speed.map_or_else(|| base.to_owned(), |s| s.selection(base));
+        if offered.contains(&choice) {
+            let pick = pick.clone();
+            menu = menu.item(speed.map_or("Default", ModelSpeed::label), move |item| {
+                item.checked(speed == current)
+                    .action(move || pick(choice.clone()))
+            });
+            count += 1;
+        }
+    }
+    (count > 1).then(|| menu.detail(current.map_or("Default", ModelSpeed::label)))
+}
+
+pub(crate) fn effort_menu(
+    agent: &perch_core::AgentConfig,
+    backend: perch_agent::Backend,
+    model: &str,
+    effort: perch_agent::Effort,
+    pick: impl Fn(perch_agent::Effort) + Clone + 'static,
+) -> Option<crate::ui::menu::Menu> {
+    let mut menu = crate::ui::menu::Menu::new();
+    for level in perch_agent::Effort::ALL {
+        if agent.effort_supported_for(backend.name(), model, level.name()) {
+            let pick = pick.clone();
+            menu = menu.item(level.label(), move |item| {
+                item.checked(level == effort).action(move || pick(level))
+            });
+        }
+    }
+    (!menu.is_empty()).then(|| menu.detail(effort.label()))
+}
+
 /// The agent picker's menu, without GitHub: a row per maker, each a
 /// submenu of its models, the newest of each family and then, under a
 /// line, the older versions, with the model chosen at the end of its
@@ -1803,18 +1867,8 @@ pub(crate) fn agent_menu(
 ) -> crate::ui::menu::Menu {
     use crate::ui::menu::Menu;
 
-    let selected_base = selected.map(|(backend, model)| {
-        if matches!(
-            backend,
-            perch_agent::Backend::ClaudeCode | perch_agent::Backend::Codex
-        ) {
-            let (base, _) = perch_agent::ModelSpeed::split(model);
-            if agent.models_for(backend.name()).iter().any(|m| m == base) {
-                return (backend, base);
-            }
-        }
-        (backend, model)
-    });
+    let selected_base =
+        selected.map(|(backend, model)| (backend, picker_model(agent, backend, model)));
     let model_row = |menu: Menu, backend: perch_agent::Backend, model: &str| {
         let checked = selected_base == Some((backend, model));
         let chosen_model = if checked {
@@ -1861,64 +1915,22 @@ pub(crate) fn agent_menu(
         if !offered.iter().any(|choice| choice == model) {
             return menu;
         }
-        let effort_choices: Vec<_> = perch_agent::Effort::ALL
-            .into_iter()
-            .filter(|level| agent.effort_supported_for(backend.name(), model, level.name()))
-            .collect();
-        let (base, current, speed_choices) = if matches!(
-            backend,
-            perch_agent::Backend::Codex | perch_agent::Backend::ClaudeCode
-        ) {
-            let (base, current) = perch_agent::ModelSpeed::split(model);
-            let mut choices: Vec<Option<perch_agent::ModelSpeed>> = Vec::new();
-            if offered.iter().any(|choice| choice == base) {
-                choices.push(None);
-            }
-            for speed in [
-                perch_agent::ModelSpeed::Fast,
-                perch_agent::ModelSpeed::Ultrafast,
-            ] {
-                if offered
-                    .iter()
-                    .any(|choice| *choice == speed.selection(base))
-                {
-                    choices.push(Some(speed));
-                }
-            }
-            (base, current, choices)
-        } else {
-            (model, None, Vec::new())
-        };
-        if speed_choices.len() > 1 || !effort_choices.is_empty() {
+        let pick_speed = pick.clone();
+        let speed = speed_menu(agent, backend, model, move |choice| {
+            pick_speed(backend, choice, effort)
+        });
+        let selected = model.to_owned();
+        let levels = effort_menu(agent, backend, model, effort, move |level| {
+            pick(backend, selected.clone(), level)
+        });
+        if speed.is_some() || levels.is_some() {
             menu = menu.separator();
         }
-        if speed_choices.len() > 1 {
-            menu = menu.submenu("Speed", |mut sub| {
-                for speed in speed_choices {
-                    let label = speed.map_or("Default", |s| s.label());
-                    let choice = speed.map_or_else(|| base.to_owned(), |s| s.selection(base));
-                    let pick = pick.clone();
-                    sub = sub.item(label, move |item| {
-                        item.checked(speed == current)
-                            .action(move || pick(backend, choice.clone(), effort))
-                    });
-                }
-                sub.detail(current.map_or("Default", |s| s.label()))
-                    .enabled(models_enabled)
-            });
+        if let Some(speed) = speed {
+            menu = menu.submenu("Speed", |_| speed.enabled(models_enabled));
         }
-        if !effort_choices.is_empty() {
-            menu = menu.submenu("Effort", |mut sub| {
-                for level in effort_choices {
-                    let pick = pick.clone();
-                    let model = model.to_owned();
-                    sub = sub.item(level.label(), move |item| {
-                        item.checked(level == effort)
-                            .action(move || pick(backend, model.clone(), level))
-                    });
-                }
-                sub.detail(effort.label()).enabled(models_enabled)
-            });
+        if let Some(levels) = levels {
+            menu = menu.submenu("Effort", |_| levels.enabled(models_enabled));
         }
     }
     menu

@@ -261,11 +261,23 @@ pub(crate) fn select(
     enabled: impl Fn() -> bool + 'static,
     debug: impl Into<String>,
 ) -> impl View {
+    select_with_detail(label, None, menu, enabled, debug)
+}
+
+/// Keep the current option (e.g. effort) visible even when a long model
+/// name has to be shortened.
+pub(super) fn select_with_detail(
+    label: impl Fn() -> String + 'static,
+    detail: Option<floem::reactive::Memo<String>>,
+    menu: impl Fn() -> Menu + 'static,
+    enabled: impl Fn() -> bool + 'static,
+    debug: impl Into<String>,
+) -> impl View {
     let enabled: Rc<dyn Fn() -> bool> = Rc::new(enabled);
     let (menu_enabled, label_enabled, style_enabled) =
         (enabled.clone(), enabled.clone(), enabled.clone());
-    Stack::horizontal((
-        Label::derived(label).style(move |s| {
+    let mut face = vec![Label::derived(label)
+        .style(move |s| {
             let color = theme::fg();
             s.font_size(theme::TEXT_META)
                 .color(if label_enabled() {
@@ -279,32 +291,56 @@ pub(crate) fn select(
                 .min_width(0.0)
                 .flex_grow(1.0_f32)
                 .margin_right(6.0)
-        }),
+        })
+        .into_any()];
+    if let Some(text) = detail {
+        face.push(
+            Label::derived(move || text.get())
+                .style(move |s| {
+                    let color = theme::fg_muted();
+                    s.font_size(theme::TEXT_META)
+                        .color(if enabled() {
+                            color
+                        } else {
+                            color.with_alpha(DISABLED_ALPHA)
+                        })
+                        .selectable(false)
+                        .pointer_events_none()
+                        .flex_shrink(0.0_f32)
+                        .margin_right(8.0)
+                        .apply_if(text.with(String::is_empty), |s| s.hide())
+                })
+                .into_any(),
+        );
+    }
+    face.push(
         sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle)
-            .style(|s| s.size(9.0, 9.0).flex_shrink(0.0_f32).pointer_events_none()),
-    ))
-    .dropdown(move || if menu_enabled() { menu() } else { Menu::new() })
-    .debug_name(debug)
-    .style(move |s| {
-        let available = style_enabled();
-        clickable(s)
-            .items_center()
-            .width(CONTROL_WIDTH)
-            .max_width_full()
-            .height(CONTROL_HEIGHT)
-            .padding_horiz(10.0)
-            .background(theme::canvas())
-            .border(1.0)
-            .border_color(theme::border())
-            .border_radius(theme::RADIUS)
-            .keyboard_navigable()
-            .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
-            .set_disabled(!available)
-            .apply_if(!available, |s| s.cursor(floem::style::CursorStyle::Default))
-            .apply_if(available, |s| {
-                s.hover(|s| s.background(theme::canvas_hover()))
-            })
-    })
+            .style(|s| s.size(9.0, 9.0).flex_shrink(0.0_f32).pointer_events_none())
+            .into_any(),
+    );
+    Stack::horizontal_from_iter(face)
+        .dropdown(move || if menu_enabled() { menu() } else { Menu::new() })
+        .debug_name(debug)
+        .style(move |s| {
+            let available = style_enabled();
+            clickable(s)
+                .items_center()
+                .width(CONTROL_WIDTH)
+                .max_width_full()
+                .height(CONTROL_HEIGHT)
+                .padding_horiz(10.0)
+                .background(theme::canvas())
+                .border(1.0)
+                .border_color(theme::border())
+                .border_radius(theme::RADIUS)
+                .keyboard_navigable()
+                .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
+                .set_disabled(!available)
+                .apply_if(!available, |s| s.cursor(floem::style::CursorStyle::Default))
+                .apply_if(available, |s| {
+                    s.hover(|s| s.background(theme::canvas_hover()))
+                })
+        })
 }
 
 /// A menu of `choices`, the one equal to `current` checked, that hands the
@@ -334,17 +370,6 @@ pub(crate) fn dropdown<T: Clone + PartialEq + 'static>(
     setting: impl Fn(T) -> Setting + 'static,
     debug: impl Into<String>,
 ) -> AnyView {
-    dropdown_when(page, offered, setting, |_| true, debug)
-}
-
-/// A dropdown that also depends on another setting in the file.
-pub(crate) fn dropdown_when<T: Clone + PartialEq + 'static>(
-    page: &Page,
-    offered: impl Fn(&Page) -> (Vec<(String, T)>, T) + 'static,
-    setting: impl Fn(T) -> Setting + 'static,
-    available: impl Fn(&Page) -> bool + Copy + 'static,
-    debug: impl Into<String>,
-) -> AnyView {
     let debug: String = debug.into();
     let offered = Rc::new(offered);
     let setting: Rc<dyn Fn(T) -> Setting> = Rc::new(setting);
@@ -366,13 +391,13 @@ pub(crate) fn dropdown_when<T: Clone + PartialEq + 'static>(
                 offered,
                 &current,
                 Rc::new(move |value| {
-                    if write.writable() && available(&write) {
+                    if write.writable() {
                         write.write(setting(value));
                     }
                 }),
             )
         },
-        move || enabled.writable() && available(&enabled),
+        move || enabled.writable(),
         debug,
     )
     .into_any()

@@ -30,7 +30,7 @@ use tokio::sync::Semaphore;
 pub use avatar::APP_AVATAR_CORNER;
 pub use cli_hosts::DetectedCliHost;
 pub use connections::{Connection, Engine, Lifetime};
-pub use description_rewrite::{resolve_summary_model, DescriptionRewrite};
+pub use description_rewrite::{resolve_summary_model, DescriptionRewrite, AUX_MODEL_ORDER};
 pub use issue_draft::with_found_in;
 pub use knowledge::{cached_knowledge_dir, external_knowledge_dirs};
 pub use open_pull::{DescriptionOutcome, OpenStep, PullRequestReadiness};

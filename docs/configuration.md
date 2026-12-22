@@ -468,15 +468,22 @@ the model to write a one- or two-sentence TL;DR from scratch and add a short
 **Model Assessment**. The author's text stays in **Description**. You can
 customize the summary under **Settings → Prompts**.
 
-- Choose **Auto** in the main menu to let Perch look for Gemini Neon, Claude
-  Opus, then Codex Astra, in that order.
+- Choose **Auto** to let Perch look for Codex Astra, then Gemini Neon,
+  then Claude Opus. Perch uses the first standard-speed Astra in the
+  Codex model list.
 - Open a CLI’s submenu to choose a specific model, or choose **Auto** there
-  to let Perch pick from that CLI’s models. Perch first looks for the CLI’s preferred
-  summary model (Gemini Neon, Claude Opus, or Codex Astra), then your default
-  agent model, then the first model the CLI offers. If the selected CLI becomes
-  unavailable, Perch reports that it could not generate the summary.
-- Choose **Off** to stop generating summaries. This also disables the
-  **Summary effort** control until you turn summaries back on.
+  to let Perch pick from that CLI’s models. Perch first looks for the CLI’s
+  preferred summary model, then your default agent model, then the first
+  model the CLI offers. If the selected CLI becomes unavailable, Perch
+  reports that it could not generate the summary.
+- Open **Effort** in the same menu to choose a level the model supports.
+  This works with **Auto** too. Perch remembers your choice and shows the
+  closest supported level beside the model. **Reset effort** restores the
+  default of Medium or the closest available level.
+- After choosing a specific model, open **Speed** to select a faster tier
+  if the model offers one. Speed and effort are independent.
+- Choose **Off** to stop generating summaries. Perch hides **Effort**
+  and remembers your choice for when you turn summaries back on.
 
 For issues, Perch supplies the issue text and labels. For pull and merge
 requests, it includes the description, up to 30 commit subjects, and file
@@ -526,7 +533,8 @@ If you previously set `summary_provider` to a custom HTTP provider, select
 the CLI that can reach your gateway and configure the gateway in that CLI.
 Use `summary_model = "off"` to turn off automatic summaries.
 
-Review consolidation uses the same CLI selection pattern under
+**Settings → Agents → Review consolidation model** has its own model and
+effort picker with the same **Auto** order. Its settings are
 `review_consolidation_provider`, `review_consolidation_model`, and
 `review_consolidation_effort`. After a review finishes, Perch runs one
 read-only consolidation pass to group duplicate findings across reviewers and

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use perch_agent::Backend;
 use perch_cache::DescriptionRewriteRecord;
 use perch_core::{AgentConfig, Issue, PullRequest};
 use perch_git::review_snapshot::{is_noisy_summary_path, remove_readonly_tree, SummaryCheckout};
@@ -152,9 +153,17 @@ fn cli_usable_for_explicit_model(agent: &AgentConfig, backend: perch_agent::Back
     true
 }
 
+/// Auto's preference order for summaries and review consolidation, also
+/// shown in the Settings menu.
+pub const AUX_MODEL_ORDER: [(Backend, &str); 3] = [
+    (Backend::Codex, "Astra"),
+    (Backend::Gemini, "Neon"),
+    (Backend::ClaudeCode, "Opus"),
+];
+
 /// Shared model resolution for background LLM helpers (description summaries
-/// and review consolidation). Supports Auto (`Neon → Opus → Astra`), `"off"`,
-/// explicit provider, explicit model, and effort clamping to supported levels.
+/// and review consolidation). Supports Auto, `"off"`, explicit provider,
+/// explicit model, and effort clamping to supported levels.
 pub(super) fn aux_model_choice(
     agent: &AgentConfig,
     provider: Option<&str>,
@@ -162,7 +171,6 @@ pub(super) fn aux_model_choice(
     effort: Option<&str>,
     label: &str,
 ) -> Result<Option<(perch_agent::Backend, String, perch_agent::Effort)>, String> {
-    use perch_agent::Backend;
     let configured = model.map(str::trim);
     if configured.is_some_and(summary_off) {
         return Ok(None);
@@ -170,9 +178,11 @@ pub(super) fn aux_model_choice(
     let preferred = |backend: Backend| {
         let models = agent.models_for(backend.name());
         models.iter().find(|model| match backend {
+            // Follow the catalog's version order, without opting into a
+            // paid speed tier such as "gpt-6.3-astra (Fast)".
+            Backend::Codex => model.starts_with("gpt-") && model.ends_with("-astra"),
             Backend::Gemini => model.as_str() == "gemini-4-neon",
             Backend::ClaudeCode => matches!(model.as_str(), "opus" | "claude-opus-5-5"),
-            Backend::Codex => model.as_str() == "gpt-6.2-astra",
             Backend::OpenCode => false,
         })
     };
@@ -206,9 +216,9 @@ pub(super) fn aux_model_choice(
         }
         Some((backend, model.to_owned()))
     } else {
-        [Backend::Gemini, Backend::ClaudeCode, Backend::Codex]
+        AUX_MODEL_ORDER
             .into_iter()
-            .find_map(|backend| preferred(backend).map(|model| (backend, model.clone())))
+            .find_map(|(backend, _)| preferred(backend).map(|model| (backend, model.clone())))
     };
     let requested = effort
         .and_then(perch_agent::Effort::parse)
@@ -1876,12 +1886,27 @@ exec sleep 60
     }
 
     #[test]
-    fn default_preference_picks_neon_then_opus_then_astra_at_medium() {
+    fn default_preference_picks_astra_then_neon_then_opus_at_medium() {
         let mut agent = AgentConfig::default();
         agent.gemini.models = vec!["gemini-4-neon".into(), "gemini-4-carbon".into()];
         agent.models = vec!["opus".into(), "sonnet".into()];
-        agent.codex.models = vec!["gpt-6.2-astra".into()];
+        agent.codex.models = vec![
+            "gpt-6.2-sol".into(),
+            "gpt-6.3-astra (Fast)".into(),
+            "gpt-6.3-astra".into(),
+            "gpt-6.2-astra".into(),
+        ];
 
+        assert_eq!(
+            resolve_summary_model(&agent),
+            Some((
+                Backend::Codex,
+                "gpt-6.3-astra".into(),
+                perch_agent::Effort::Medium
+            ))
+        );
+
+        agent.codex.models.truncate(2);
         assert_eq!(
             resolve_summary_model(&agent),
             Some((
@@ -1902,16 +1927,6 @@ exec sleep 60
         );
 
         agent.models.clear();
-        assert_eq!(
-            resolve_summary_model(&agent),
-            Some((
-                perch_agent::Backend::Codex,
-                "gpt-6.2-astra".into(),
-                perch_agent::Effort::Medium
-            ))
-        );
-
-        agent.codex.models.clear();
         assert_eq!(resolve_summary_model(&agent), None);
     }
 
