@@ -1363,6 +1363,40 @@ mod tests {
         state.forget_missing_names();
         assert_eq!(state.names.get().get("Manifest"), None);
         assert!(state.names.get().contains_key("Db"));
+
+        // Ready arriving while a lookup is still in flight (asked during
+        // indexing) drops the in-flight entry so it is re-asked against the
+        // ready server, and a stale empty answer for the earlier token is
+        // ignored.
+        state.pending_names.set(Vec::new());
+        state.ask_names(&[ask("Manifest")]);
+        let stale_token = state.pending_names.get()[0].0;
+        assert_eq!(
+            state.names.get().get("Manifest"),
+            Some(&Named::Asked(stale_token))
+        );
+        state.forget_missing_names();
+        assert_eq!(state.names.get().get("Manifest"), None);
+        assert!(state.names.get().contains_key("Db"));
+
+        state.pending_names.set(Vec::new());
+        state.ask_names(&[ask("Manifest")]);
+        let fresh_token = state.pending_names.get()[0].0;
+        assert_ne!(fresh_token, stale_token);
+        state.finish_names(stale_token, vec![("Manifest".into(), None)]);
+        assert_eq!(
+            state.names.get().get("Manifest"),
+            Some(&Named::Asked(fresh_token))
+        );
+
+        // Leaving a page mid-lookup does not strand `Named::Asked` in the
+        // kept page; returning asks again while keeping resolved answers.
+        state.ready.set(true);
+        state.set_phase(crate::review::model::Phase::Ready);
+        state.begin("Opening other");
+        state.begin_item("wt", "Opening");
+        assert_eq!(state.names.get().get("Manifest"), None);
+        assert!(state.names.get().contains_key("Db"));
     }
 
     #[test]

@@ -4405,20 +4405,32 @@ fn plan(spans: &[Span], refs: Option<&Refs>) -> Plan {
             (None, Some(refs)) if span.code => {
                 plan.add_mentions(refs, range.start, code_refs::in_code_span(&span.text));
             }
-            (None, Some(refs)) if span.text.contains('@') => {
-                // Agent file mentions keep their leading @ and only open when
-                // the referenced path exists in this checkout.
-                let mentions = code_refs::scan(&span.text, false)
-                    .into_iter()
-                    .filter_map(|mut mention| {
-                        let start = mention.range.start.checked_sub(1)?;
-                        (span.text.as_bytes()[start] == b'@').then(|| {
-                            mention.range.start = start;
-                            mention
-                        })
-                    })
-                    .collect();
-                plan.add_mentions(refs, range.start, mentions);
+            (None, Some(refs))
+                if !span.footnote && !span.soft_break && span.text.contains(['/', '.']) =>
+            {
+                // Link worktree file paths written in prose, keeping any
+                // leading `@` on agent file mentions.
+                for mut mention in code_refs::scan(&span.text, false) {
+                    let Some(place) = mention.place.as_ref() else {
+                        continue;
+                    };
+                    let Some(link) = refs.file(place) else {
+                        continue;
+                    };
+                    let at_mention = mention
+                        .range
+                        .start
+                        .checked_sub(1)
+                        .is_some_and(|start| span.text.as_bytes()[start] == b'@');
+                    if at_mention {
+                        mention.range.start -= 1;
+                    } else if !is_plain_prose_path(&place.path, &link.path) {
+                        continue;
+                    }
+                    let link_range =
+                        range.start + mention.range.start..range.start + mention.range.end;
+                    plan.links.push((link_range, refs.file_target(link)));
+                }
             }
             (None, _) => {}
         }
@@ -4428,6 +4440,19 @@ fn plan(spans: &[Span], refs: Option<&Refs>) -> Plan {
     }
     plan.links.sort_by_key(|(range, _)| range.start);
     plan
+}
+
+/// A plain-prose word (outside backticks and without a leading `@`) links as
+/// a file when its filename has an extension (such as `slatedb/src/config.rs`
+/// or `README.md`) or it spells out the file's full path from the worktree
+/// root (such as `crates/app/Makefile`), avoiding accidental links on phrases
+/// like `read/write` against nested extensionless files.
+fn is_plain_prose_path(written: &str, resolved: &str) -> bool {
+    let name = written.rsplit('/').next().unwrap_or(written);
+    let has_extension = name
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty());
+    has_extension || written.trim_start_matches("./") == resolved
 }
 
 /// The text of `spans` run together, the attributes over each styled
@@ -6619,6 +6644,37 @@ mod tests {
     }
 
     #[test]
+    fn plain_prose_file_paths_link_when_they_exist_in_the_checkout() {
+        let state = crate::review::code_refs::review_of(&[
+            "slatedb/src/config.rs",
+            "README.md",
+            "crates/app/Makefile",
+            "fixtures/read/write",
+        ]);
+        let text = "`Settings::object_store_max_retries` (slatedb/src/config.rs) and README.md:3 and crates/app/Makefile, not read/write or v0.18.1.";
+        let spans = spans_of(text);
+        let planned = plan(&spans, Refs::of(state).as_ref());
+        let shown: String = spans.iter().map(shown).collect();
+        let at = |needle: &str| {
+            let start = shown.find(needle).unwrap();
+            start..start + needle.len()
+        };
+        assert_eq!(
+            planned.links,
+            vec![
+                (at("slatedb/src/config.rs"), local("slatedb/src/config.rs")),
+                (at("README.md:3"), local("README.md:3")),
+                (at("crates/app/Makefile"), local("crates/app/Makefile")),
+            ]
+        );
+        assert_eq!(planned.names.len(), 1);
+        assert_eq!(
+            planned.names[0].1.text,
+            "Settings::object_store_max_retries"
+        );
+    }
+
+    #[test]
     fn a_link_inside_a_code_span_is_drawn_as_a_link_and_the_rest_as_code() {
         let spans = spans_of("A `regular: Option<WalGcPolicy>` field");
         let links = vec![(18..29, local("src/gc.rs:3"))];
@@ -7583,6 +7639,74 @@ mod tests {
             h.rebuild();
             h.paint();
             assert!(links_on_first_line(&mut h, 0).is_empty());
+        }
+
+        /// Descriptions and summaries rendered via `render_document` link
+        /// code symbols and both backticked and plain-text file paths once
+        /// the issue's default branch and language server are ready.
+        #[test]
+        fn render_document_links_symbols_and_paths_once_issue_home_and_lsp_are_ready() {
+            let root = TestRoot::new();
+            let state = ReviewState::new();
+            let mut item = perch_core::Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-12-22T09:00:00Z".parse().unwrap(),
+            );
+            item.id = "issue-2367".into();
+            state.item.set(Some(std::sync::Arc::new(item)));
+
+            let view = Container::new(render_document(
+                "`CompactorStateWriter::new` (slatedb/src/config.rs)",
+                state,
+            ))
+            .style(|s| s.width(WIDTH).padding(0.0));
+            let mut h = HeadlessHarness::new_with_size(root, view, WIDTH, 400.0);
+            h.rebuild();
+            h.paint();
+            assert!(links_on_first_line(&mut h, 0).is_empty());
+
+            // IssueHome lands: the plain-text file path links at once.
+            state
+                .home
+                .set(Some(std::sync::Arc::new(crate::backend::HomeCode {
+                    path: "/tmp/home".into(),
+                    branch: "main".into(),
+                    head_sha: "0".repeat(40),
+                    fetched_at: None,
+                })));
+            state
+                .tree
+                .set(std::sync::Arc::new(vec![perch_git::TreeEntry::new(
+                    "slatedb/src/config.rs",
+                    false,
+                )]));
+            h.rebuild();
+            h.paint();
+            assert_eq!(links_on_first_line(&mut h, 0).len(), 1);
+            assert!(state.pending_names.get().is_empty());
+
+            // Language server becomes ready: the symbol is asked and links.
+            state.set_server_status(
+                perch_lsp::ServerKind::RustAnalyzer,
+                perch_lsp::Status::Ready,
+            );
+            let asked = state.pending_names.get();
+            assert_eq!(asked.len(), 1);
+            let found = vec![crate::review::code_refs::located(
+                "slatedb/src/compactor_state_protocols.rs",
+                132,
+                24,
+            )];
+            state.finish_names(
+                asked[0].0,
+                vec![(
+                    "CompactorStateWriter::new".into(),
+                    Some((2, Arc::new(found))),
+                )],
+            );
+            h.rebuild();
+            h.paint();
+            assert_eq!(links_on_first_line(&mut h, 0).len(), 2);
         }
 
         /// The markdown laid out as a document, a description's text, in

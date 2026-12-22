@@ -2945,7 +2945,16 @@ impl ReviewState {
             comment_threads: self.comment_threads.get_untracked(),
             test_threads: self.test_threads.get_untracked(),
             symbols: self.symbols.get_untracked(),
-            names: self.names.get_untracked(),
+            // In-flight lookups belong to the navigation we are leaving; drop
+            // them so returning to this kept page asks again instead of waiting
+            // on a token whose answer will never land.
+            names: self.names.with_untracked(|names| {
+                names
+                    .iter()
+                    .filter(|(_, named)| !matches!(named, Named::Asked(_)))
+                    .map(|(key, named)| (key.clone(), named.clone()))
+                    .collect()
+            }),
         };
         self.pages.update(|pages| {
             pages.retain(|(kept, _)| *kept != id);
@@ -4209,16 +4218,16 @@ impl ReviewState {
         });
     }
 
-    /// The server is ready, or ready again: what it found nothing for may
-    /// have been asked before it had read the workspace, so it is asked
-    /// again by whatever still shows it.
+    /// The server is ready, or ready again: what it found nothing for — or
+    /// was still looking up — may have been asked before it had read the
+    /// workspace, so it is asked again by whatever still shows it.
     pub fn forget_missing_names(&self) {
         if self
             .names
-            .with_untracked(|n| n.values().any(|n| *n == Named::Missing))
+            .with_untracked(|n| n.values().any(|n| !matches!(n, Named::Found(_))))
         {
             self.names
-                .update(|names| names.retain(|_, n| *n != Named::Missing));
+                .update(|names| names.retain(|_, n| matches!(n, Named::Found(_))));
         }
     }
 

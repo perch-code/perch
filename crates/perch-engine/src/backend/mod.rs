@@ -21650,9 +21650,11 @@ async fn mark_notification_read(ctx: &Ctx, thread: &Thread) {
 /// archive the discussion. An issue read before shows at once, as it was
 /// kept, and GitHub's answer follows into the open view; one never read
 /// waits on GitHub, its three reads asked for side by side. The agent's
-/// questions about it run in the repository's home checkout, which is
-/// brought up to date after the issue shows. Returns false always: there
-/// is no language server to start for an issue.
+/// questions and Code run in the repository's home checkout, which is
+/// brought up to date after the issue shows. Returns true when the home
+/// checkout is already on disk so the caller can start its language
+/// servers; when the home is created afterwards, `prepare_issue_home`
+/// starts them once it is ready.
 async fn open_issue(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id: u64) -> bool {
     let events = &ctx.events;
     ctx.send_navigation_event(
@@ -21767,8 +21769,9 @@ async fn open_issue(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id: u64) -
     // Where a question about it runs: the home checkout as it stands.
     // Making it, or bringing it up to date, waits until the issue shows.
     let repo = issue.repo.clone();
-    let checkout = home_checkout(ctx, &repo).await;
-    let checkout = checkout.unwrap_or_else(|| {
+    let existing_home = home_checkout(ctx, &repo).await;
+    let has_home = existing_home.is_some();
+    let checkout = existing_home.clone().unwrap_or_else(|| {
         // No checkout at all: questions cannot run, but the issue can
         // be read. A directory that does not exist keeps `ask` honest.
         let missing = ctx.preparer.store().root().join("homes").join("missing");
@@ -21866,7 +21869,7 @@ async fn open_issue(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id: u64) -
         let ctx = ctx.clone();
         let item_id = item.id.clone();
         tokio::spawn(async move {
-            if let Some(checkout) = home_checkout(&ctx, &repo).await {
+            if let Some(checkout) = existing_home {
                 send_issue_home(&ctx, navigation_id, &item_id, &repo, &checkout).await;
             }
             if !offline {
@@ -21875,7 +21878,7 @@ async fn open_issue(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id: u64) -
         });
     }
 
-    false
+    has_home
 }
 
 /// What an issue's Code reads: the repository's home checkout, on its
@@ -22023,13 +22026,19 @@ async fn prepare_issue_home(ctx: &Ctx, repo: &RepoKey, force: bool) {
                 .as_ref()
                 .is_some_and(|issue| issue.0.repo == *repo)
         })?;
+        let was_missing = open.checkout.worktree != checkout.worktree;
         open.checkout = checkout.clone();
-        Some((open.navigation_id, open.item_id.clone()))
+        Some((open.navigation_id, open.item_id.clone(), was_missing))
     });
     // What was fetched, for the issue showing; one taken as it is was
-    // sent as the issue opened.
-    if let Some((navigation_id, item_id)) = open.filter(|_| due) {
+    // sent as the issue opened unless this checkout just became available.
+    if let Some((navigation_id, item_id, was_missing)) =
+        open.filter(|(_, _, was_missing)| due || *was_missing)
+    {
         send_issue_home(ctx, navigation_id, &item_id, repo, &checkout).await;
+        if was_missing {
+            start_language_server(ctx, navigation_id).await;
+        }
     }
 }
 
@@ -27361,6 +27370,27 @@ async fn start_server(ctx: &Ctx, navigation_id: u64, kind: perch_lsp::ServerKind
     show_server(ctx, navigation_id, &worktree, spec).await;
 }
 
+/// Whether `worktree` belongs to a trusted item checkout or a trusted
+/// repository home checkout used by an issue.
+fn worktree_trusted(
+    ctx: &Ctx,
+    items: &[Item],
+    worktree: &Path,
+    kind: perch_lsp::ServerKind,
+) -> bool {
+    if let Some(item) = items
+        .iter()
+        .find(|item| item.checkout.as_ref().is_some_and(|c| c.path == worktree))
+    {
+        return code_trusted_now(ctx, item, kind);
+    }
+    let store = ctx.preparer.store();
+    items
+        .iter()
+        .filter(|item| item.issue().is_some() && store.home_path(&item.repo) == worktree)
+        .any(|item| code_trusted_now(ctx, item, kind))
+}
+
 /// Put the server `spec` runs for `worktree` on show: the one already on
 /// show, else one this window set aside, else a new one. One on show that
 /// has ended gives way to a new one; any other it takes the place of is
@@ -27468,14 +27498,11 @@ async fn show_server(ctx: &Ctx, navigation_id: u64, worktree: &Path, spec: perch
     } else {
         drop(language_servers);
         if kind.project_code().is_some() {
-            let trusted = ctx
+            let items = ctx
                 .with_cache(|c| c.load_items())
                 .and_then(Result::ok)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|item| item.checkout.as_ref().is_some_and(|c| c.path == worktree))
-                .is_some_and(|item| code_trusted_now(ctx, &item, kind));
-            if !trusted {
+                .unwrap_or_default();
+            if !worktree_trusted(ctx, &items, worktree, kind) {
                 client.shutdown().await;
                 return;
             }
@@ -27721,15 +27748,7 @@ async fn hold_untrusted_servers(ctx: &Ctx, kind: perch_lsp::ServerKind) {
         .and_then(Result::ok)
         .unwrap_or_default();
     for client in kept {
-        let trusted = items
-            .iter()
-            .find(|item| {
-                item.checkout
-                    .as_ref()
-                    .is_some_and(|c| c.path == client.root())
-            })
-            .is_some_and(|item| code_trusted_now(ctx, item, kind));
-        if !trusted {
+        if !worktree_trusted(ctx, &items, client.root(), kind) {
             ctx.kept_servers.stop_kind_at(client.root(), kind).await;
         }
     }
@@ -50907,6 +50926,109 @@ esac
         });
         let again = again.expect("a refresh is heard");
         assert!(again.fetched_at >= home.fetched_at);
+    }
+
+    /// An issue starts its home checkout's language servers once the home
+    /// is on disk: immediately when reopening an issue whose home exists,
+    /// and after `prepare_issue_home` creates the home on a first open.
+    /// Kept servers for an issue's home checkout honor repository trust.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_issue_starts_its_language_server_when_its_home_is_ready() {
+        use perch_lsp::{ServerKind, Status};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _paths) = serve_by_path(|path| {
+            if path.starts_with("/repos/a/b/issues/5/") {
+                ("200 OK", "[]".into())
+            } else if path.starts_with("/repos/a/b/issues/5") {
+                (
+                    "200 OK",
+                    r#"{"number":5,"title":"t","updated_at":"2026-09-20T00:00:00Z"}"#.into(),
+                )
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            }
+        });
+        // Undeclared repository: starting rust-analyzer stops at the trust
+        // gate with `Held`, proving `start_language_server` ran without
+        // spawning a real server binary.
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        owned_clone(&ctx, dir.path());
+        let source = dir.path().join("source");
+        std::fs::write(source.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        git(&source, &["add", "Cargo.toml"]);
+        git(&source, &["commit", "-q", "-m", "cargo"]);
+        let item = store_issue(&ctx, 5);
+        let repo = RepoKey::github("a/b").unwrap();
+        let home = ctx.preparer.store().home_path(&repo);
+
+        let nav1 = ctx.navigation_requests.begin_current();
+        let had_home = open_issue(&ctx, repo.clone(), 5, nav1).await;
+        assert!(!had_home, "no home on disk yet");
+
+        let mut saw_home = false;
+        let mut saw_held = false;
+        for _ in 0..500 {
+            for event in received.try_iter() {
+                match event {
+                    Event::IssueHome { .. } => saw_home = true,
+                    Event::LspStatus {
+                        navigation_id,
+                        kind: ServerKind::RustAnalyzer,
+                        status: Status::Held,
+                    } if navigation_id == nav1 => saw_held = true,
+                    _ => {}
+                }
+            }
+            if saw_home && saw_held {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_home, "home checkout arrived");
+        assert!(
+            saw_held,
+            "prepare_issue_home started language servers once the home was created"
+        );
+        assert!(
+            !worktree_trusted(
+                &ctx,
+                std::slice::from_ref(&item),
+                &home,
+                ServerKind::RustAnalyzer
+            ),
+            "undeclared issue home is untrusted"
+        );
+
+        // Now the home exists on disk: reopening returns true so callers
+        // invoke `start_language_server` directly.
+        let nav2 = ctx.navigation_requests.begin_current();
+        let had_home = open_issue(&ctx, repo.clone(), 5, nav2).await;
+        assert!(had_home, "home checkout is already on disk");
+        let _ = received.try_iter().count();
+
+        // Declaring the repository trusts the issue's home checkout, so
+        // `start_language_server` passes the trust gate cleanly.
+        {
+            let mut cfg = ctx.config.write().unwrap();
+            Arc::make_mut(&mut cfg).repo.push(github_repo("a/b"));
+        }
+        assert!(
+            worktree_trusted(&ctx, &[item], &home, ServerKind::RustAnalyzer),
+            "declared issue home stays trusted when kept"
+        );
+        let _claim = Starting::claim(
+            &ctx.starting_servers,
+            ctx.window,
+            &home,
+            ServerKind::RustAnalyzer,
+        )
+        .unwrap();
+        start_language_server(&ctx, nav2).await;
+        assert!(
+            lsp_statuses(&received).is_empty(),
+            "declared issue home passes the trust gate without holding"
+        );
     }
 
     /// A pull request read before, with its checkout on disk, as a row

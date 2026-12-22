@@ -3113,6 +3113,102 @@ mod tests {
         }
     }
 
+    #[test]
+    fn code_references_link_in_both_description_and_summary_tabs() {
+        use crate::backend::{Backend, Command};
+        let (backend, mut commands) = Backend::recording();
+        let mut discussion = discussion();
+        discussion.body = "`CompactorStateWriter::new` (slatedb/src/config.rs)".into();
+        let (mut harness, app, state) = app_harness_prepared(backend, discussion, |state| {
+            state.tree.set(Arc::new(vec![
+                perch_git::TreeEntry::new("slatedb/src/config.rs", false),
+                perch_git::TreeEntry::new("slatedb/src/compactor_state_protocols.rs", false),
+            ]));
+            state.set_server_status(
+                perch_lsp::ServerKind::RustAnalyzer,
+                perch_lsp::Status::Ready,
+            );
+        });
+        let mut asked_names = || {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    Command::Names { token, names } => Some((token, names)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let desc_links = |h: &mut HeadlessHarness| {
+            let card = find(h.root_id(), "card:description").unwrap();
+            crate::review::linked_text::shown_under(card)
+                .into_iter()
+                .flat_map(|id| crate::review::linked_text::links_on_first_line(h, id))
+                .collect::<Vec<_>>()
+        };
+
+        // Plain-text file path in Description links immediately; symbol is sent to the backend.
+        let asked = asked_names();
+        assert_eq!(asked.len(), 1);
+        let (token, names) = &asked[0];
+        assert_eq!(names[0].key, "CompactorStateWriter::new");
+        state.finish_names(
+            *token,
+            vec![(
+                "CompactorStateWriter::new".into(),
+                Some((
+                    2,
+                    Arc::new(vec![crate::review::code_refs::located(
+                        "slatedb/src/compactor_state_protocols.rs",
+                        132,
+                        24,
+                    )]),
+                )),
+            )],
+        );
+        settle(&mut harness);
+        assert_eq!(
+            desc_links(&mut harness).len(),
+            2,
+            "symbol and plain-text path both link in Description"
+        );
+
+        // Switch to Summary: both cached/new symbols and file paths link there too.
+        deliver_summary(
+            app,
+            "wt",
+            "`CompactorStateWriter::new` and `Admin::submit_compaction` in `slatedb/src/compactor_state_protocols.rs`",
+            true,
+        );
+        settle(&mut harness);
+        let summary_tab = find(harness.root_id(), "description-summary-tab").unwrap();
+        click_on(&mut harness, summary_tab);
+        settle(&mut harness);
+
+        let asked = asked_names();
+        assert_eq!(asked.len(), 1);
+        let (token, names) = &asked[0];
+        assert_eq!(names[0].key, "Admin::submit_compaction");
+        state.finish_names(
+            *token,
+            vec![(
+                "Admin::submit_compaction".into(),
+                Some((
+                    2,
+                    Arc::new(vec![crate::review::code_refs::located(
+                        "slatedb/src/admin.rs",
+                        229,
+                        17,
+                    )]),
+                )),
+            )],
+        );
+        settle(&mut harness);
+        assert_eq!(
+            desc_links(&mut harness).len(),
+            3,
+            "both symbols and the file path link in Summary"
+        );
+    }
+
     fn summary_harness() -> (
         HeadlessHarness,
         AppState,
