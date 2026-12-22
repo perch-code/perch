@@ -641,7 +641,7 @@ pub fn run_spec(
     resume: Option<String>,
     mode: perch_agent::Mode,
 ) -> perch_agent::RunSpec {
-    let summary = mode == perch_agent::Mode::Summary;
+    let summary = mode.is_summary();
     perch_agent::RunSpec {
         backend,
         binary: agent.binary_for(backend.name()).into(),
@@ -661,7 +661,8 @@ pub fn run_spec(
         } else {
             vec![crate::context::root(&perch_core::config::perch_home())]
         },
-        sandbox: summary || agent.sandbox_for(backend.name()),
+        sandbox: (summary && backend != perch_agent::Backend::ClaudeCode)
+            || agent.sandbox_for(backend.name()),
     }
 }
 

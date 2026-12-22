@@ -204,7 +204,26 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        stdout(self.command_for_run(cwd, args).await, timeout).await
+        self.run_env_bytes(cwd, args, &[], timeout).await
+    }
+
+    /// [`run_bytes`](Self::run_bytes) with variables added to git's environment.
+    pub async fn run_env_bytes<I, S>(
+        &self,
+        cwd: Option<&Path>,
+        args: I,
+        env: &[(&str, &OsStr)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.command_for_run(cwd, args).await;
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        stdout(command, timeout).await
     }
 
     /// Read many revision/path pairs without starting a git process per file.
@@ -277,7 +296,28 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_env_with_input(cwd, args, &[], input, timeout)
+            .await
+    }
+
+    /// [`run_with_input`](Self::run_with_input) with variables added to git's
+    /// environment.
+    pub async fn run_env_with_input<I, S>(
+        &self,
+        cwd: Option<&Path>,
+        args: I,
+        env: &[(&str, &OsStr)],
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let mut command = self.command_for_run(cwd, args).await;
+        for (name, value) in env {
+            command.env(name, value);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

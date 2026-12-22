@@ -220,6 +220,47 @@ impl ResolvedAgentEnv {
             .or_else(|| self.home().map(|h| h.join(".claude")))?;
         dir.is_absolute().then(|| dir.join("settings.json"))
     }
+
+    /// Forward safe `env` entries from the user's Claude settings file into the
+    /// child process environment when `--setting-sources ""` skips that file.
+    /// Keeps gateway tokens out of `argv` and run logs while letting Perch's
+    /// explicit `[agent.env]` values and forge-token scrubbing take precedence.
+    pub(crate) fn apply_claude_user_settings_env(&self, cwd: &Path, command: &mut Command) {
+        let Some(file) = self.claude_user_settings_file(cwd) else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        let Some(env_map) = value.get("env").and_then(serde_json::Value::as_object) else {
+            return;
+        };
+        for (key, raw) in env_map {
+            let Some(val) = raw.as_str() else {
+                continue;
+            };
+            if key.is_empty()
+                || key.contains(['=', '\0'])
+                || val.contains('\0')
+                || hard_scrubbed(key, &self.config.hard_scrub)
+                || self.values.contains_key(key)
+                || matches!(
+                    key.as_str(),
+                    "HOME"
+                        | "PATH"
+                        | "CLAUDE_CONFIG_DIR"
+                        | "CODEX_HOME"
+                        | "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+                )
+            {
+                continue;
+            }
+            command.env(key, val);
+        }
+    }
 }
 
 /// Legacy callers applying static configuration only.
@@ -684,5 +725,81 @@ mod tests {
             };
             assert!(cfg.resolve_async().await.unwrap_err().contains("GATEWAY"));
         }
+    }
+
+    #[tokio::test]
+    async fn claude_user_settings_env_forwards_gateway_vars_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join(".claude");
+        std::fs::create_dir(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            serde_json::json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.internal",
+                    "ANTHROPIC_API_KEY": "from-user-settings",
+                    "PERCH_EXPLICIT": "from-settings-should-lose",
+                    "GITHUB_TOKEN": "scrubbed-forge-token",
+                    "HOME": "/tmp/hijacked-home",
+                    "CLAUDE_CONFIG_DIR": "/tmp/hijacked-config",
+                    "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let resolved = AgentEnvConfig {
+            env: BTreeMap::from([
+                ("HOME".into(), dir.path().to_string_lossy().into_owned()),
+                ("PERCH_EXPLICIT".into(), "from-perch-config".into()),
+            ]),
+            ..Default::default()
+        }
+        .resolve_async()
+        .await
+        .unwrap();
+
+        let mut cmd = Command::new("true");
+        resolved.apply_for(Backend::ClaudeCode, &mut cmd);
+        resolved.apply_claude_user_settings_env(dir.path(), &mut cmd);
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("ANTHROPIC_BASE_URL").and_then(Option::as_deref),
+            Some("https://gateway.internal")
+        );
+        assert_eq!(
+            envs.get("ANTHROPIC_API_KEY").and_then(Option::as_deref),
+            Some("from-user-settings")
+        );
+        assert_eq!(
+            envs.get("PERCH_EXPLICIT").and_then(Option::as_deref),
+            Some("from-perch-config")
+        );
+        assert_ne!(
+            envs.get("GITHUB_TOKEN").and_then(Option::as_deref),
+            Some("scrubbed-forge-token")
+        );
+        assert_eq!(
+            envs.get("HOME").and_then(Option::as_deref),
+            Some(dir.path().to_str().unwrap())
+        );
+        assert_ne!(
+            envs.get("CLAUDE_CONFIG_DIR").and_then(Option::as_deref),
+            Some("/tmp/hijacked-config")
+        );
+        assert!(envs
+            .get("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD")
+            .and_then(Option::as_deref)
+            .is_none());
     }
 }

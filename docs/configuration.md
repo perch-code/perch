@@ -49,11 +49,11 @@ Input shortcut, set `dictation` in `[keybindings]`. Its default is
 | `[forge.providers.<id>]` | none | One source forge account. Set `kind` and `host`. Leave `.auth` empty to use a `gh` or `glab` CLI login for that host, paste a token in Settings (`credentials.toml`), or configure explicit credentials under `.auth`. |
 | `[[repo]] forge`, `path` | none | Account ID and repository path on that forge. GitLab paths can include subgroups. |
 | `[agent] binary` | `"claude"` | Claude Code executable, a name on `PATH` or a path |
-| `[agent] summary_provider` | none | CLI for automatic PR and issue description rewrites. Use `claude-code`, `codex`, `gemini`, or `opencode`. |
+| `[agent] summary_provider` | none | CLI for automatic PR and issue summaries. Use `claude-code`, `codex`, `gemini`, or `opencode`. |
 | `[agent] env_passthrough` | `[]` | Env var names kept through secret scrubbing for gateway auth (forge tokens remain unconditionally scrubbed; also supported on `codex`, `gemini`, `opencode`) |
 | `[agent.env]`, `[agent.env_commands]` | `{}` | Static env vars and bounded-timeout command outputs injected into agent runs (also supported on `codex`, `gemini`, `opencode`) |
-| `[agent] summary_model` | automatic | Model for description rewrites. Set to `"off"` to disable them. |
-| `[agent] summary_effort` | `"medium"` | Effort for description rewrites |
+| `[agent] summary_model` | automatic | Model for automatic summaries. Set to `"off"` to disable them. |
+| `[agent] summary_effort` | `"medium"` | Effort for automatic summaries |
 | `[agent] review_consolidation_provider` | none | CLI for post-review finding deduplication and ranking. Use `claude-code`, `codex`, `gemini`, or `opencode`. |
 | `[agent] review_consolidation_model` | automatic | Model for deduplicating and ranking findings across reviewers. Set to `"off"` to keep heuristic matching only. |
 | `[agent] review_consolidation_effort` | `"medium"` | Effort for review consolidation |
@@ -83,8 +83,8 @@ Input shortcut, set `dictation` in `[keybindings]`. Its default is
 | `[prompts] ask` | none | Additional preferences appended to Ask runs after Perch's framing and safety boundaries |
 | `[prompts] work` | none | Additional preferences appended to Work runs after Perch's framing and safety boundaries |
 | `[prompts] review` | none | Additional focus areas or rules appended to automated code reviews across all backends (per-run instructions still take precedence) |
-| `[prompts] pr_summary` | built-in default | Editorial instructions for automatic pull request description rewrites (Perch keeps its read-only, untrusted-data, and Markdown-only wrappers) |
-| `[prompts] issue_summary` | built-in default | Editorial instructions for automatic issue description rewrites (Perch keeps its read-only, untrusted-data, and Markdown-only wrappers) |
+| `[prompts] pr_summary` | built-in default | Editorial instructions for pull and merge request summaries (Perch keeps its read-only, untrusted-data, and Markdown-only wrappers) |
+| `[prompts] issue_summary` | built-in default | Editorial instructions for issue summaries (Perch keeps its read-only, untrusted-data, and Markdown-only wrappers) |
 | `[prompts] pr_description` | built-in default | Editorial instructions when drafting a new pull request's title and description (Perch keeps its read-only, untrusted-data, and output-format wrappers) |
 | `[prompts] issue_draft` | built-in default | Editorial instructions when drafting an issue from a pull request being closed, or already closed (Perch keeps its read-only, untrusted-data, and output-format wrappers) |
 | `[keybindings]` *action* | the action's keys | Keys for an action by its id: a string such as `"super+t"`, a list of them, or `""` for none; see [Keyboard shortcuts](reference.md#keyboard-shortcuts) |
@@ -462,8 +462,11 @@ token_command = ["gh", "auth", "token", "--hostname", "git.example.com"]
 
 ## Summary provider and corporate AI gateways
 
-**Settings → Agents → Summary model** controls the automatic description shown
-when you open a pull request or issue.
+**Settings → Agents → Summary model** controls the summary Perch generates
+when you open a pull request, merge request, or issue. By default, Perch asks
+the model to write a one- or two-sentence TL;DR from scratch and add a short
+**Model Assessment**. The author's text stays in **Description**. You can
+customize the summary under **Settings → Prompts**.
 
 - Choose **Auto** in the main menu to let Perch look for Gemini Neon, Claude
   Opus, then Codex Astra, in that order.
@@ -472,14 +475,33 @@ when you open a pull request or issue.
   summary model (Gemini Neon, Claude Opus, or Codex Astra), then your default
   agent model, then the first model the CLI offers. If the selected CLI becomes
   unavailable, Perch reports that it could not generate the summary.
-- Choose **Off** to keep the original description. This also disables the
-  **Summary effort** control until you turn automatic descriptions back on.
+- Choose **Off** to stop generating summaries. This also disables the
+  **Summary effort** control until you turn summaries back on.
 
-Each automatic summary starts in a private, empty directory. Perch supplies the
-issue text or the PR description, commit subjects, diff statistics, and a
-bounded diff. Claude Code receives no tools. Codex and Gemini keep sandboxing
-enabled for summaries even when you turn it off for interactive runs. OpenCode
-uses its read-only tool permissions.
+For issues, Perch supplies the issue text and labels. For pull and merge
+requests, it includes the description, up to 30 commit subjects, and file
+statistics. A diff of at most 2,500 lines and 200 KiB goes directly in the
+prompt. When lockfiles or generated files push a PR past that budget, Perch
+first checks whether omitting them from the inline diff lets the remaining
+changes fit in a single prompt (their line counts still appear in the file
+statistics).
+
+If the remaining diff still exceeds either limit, Perch asks the agent to
+inspect the full patch and a temporary read-only checkout of the changed files
+at the proposed head commit. The patch includes deletions and a list of all
+changed files. The agent chooses which parts to read. Untouched repository
+files, local edits, untracked files, and Git metadata stay out of the
+checkout. Perch keeps temporary summary workspaces under its data directory,
+removes them when the run ends, and sweeps any leftovers on startup.
+
+The agent starts in a private directory outside the checkout to avoid loading
+repository instructions at startup. For large changes, Claude Code skips user
+and project settings files (`--setting-sources ""`) and runs in `dontAsk`
+mode so Read, Glob, and Grep stay confined to the temporary workspace while
+forwarding gateway environment variables and auth helpers from your Claude
+settings. For other summaries, Claude Code gets no tools. Codex and Gemini
+keep sandboxing enabled for summaries even when you turn it off for
+interactive runs. OpenCode uses its read-only tool permissions.
 
 To draft a PR or issue, choose the model and effort beside the drafting
 button. The button names the selected agent, for example **Write with Codex**.
@@ -502,7 +524,7 @@ respect_user_config = true
 
 If you previously set `summary_provider` to a custom HTTP provider, select
 the CLI that can reach your gateway and configure the gateway in that CLI.
-Use `summary_model = "off"` to turn off automatic rewrites.
+Use `summary_model = "off"` to turn off automatic summaries.
 
 Review consolidation uses the same CLI selection pattern under
 `review_consolidation_provider`, `review_consolidation_model`, and

@@ -435,10 +435,18 @@ pub enum Mode {
     Ask,
     /// Summarize forge content supplied in the prompt from a private empty directory.
     Summary,
+    /// Inspect a complete patch and a clean checkout under the private run directory.
+    SummaryWithCheckout,
     /// Edit the worktree and run commands in it, in a sandbox that
     /// writes only to the worktree, the temporary directory and the
     /// grant, and reaches only the grant's domains.
     Work(WorkGrant),
+}
+
+impl Mode {
+    pub fn is_summary(&self) -> bool {
+        matches!(self, Self::Summary | Self::SummaryWithCheckout)
+    }
 }
 
 /// What a Work run may reach beyond its worktree: `[repo.work]`, and
@@ -1195,11 +1203,55 @@ fn claude_speed_settings(settings: String, speed: Option<ModelSpeed>) -> String 
     settings.to_string()
 }
 
+/// Auth and corporate-gateway helper settings from the user's Claude settings
+/// file that remain safe to forward when `--setting-sources ""` disables user
+/// permission allows, hooks, plugins, and `additionalDirectories`.
+/// Raw `env` pairs are NOT placed on `--settings` (`argv`); they are applied
+/// directly to the child process environment instead.
+const CLAUDE_GATEWAY_HELPER_KEYS: &[&str] = &[
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "otelHeadersHelper",
+    "forceLoginMethod",
+    "forceLoginOrgUUID",
+];
+
+fn claude_merge_gateway_helpers(settings: String, user_settings: Option<PathBuf>) -> String {
+    let Some(file) = user_settings else {
+        return settings;
+    };
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return settings;
+    };
+    let Ok(user) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return settings;
+    };
+    let Some(user_obj) = user.as_object() else {
+        return settings;
+    };
+    let mut merged: serde_json::Value =
+        serde_json::from_str(&settings).expect("generated Claude settings");
+    if let Some(target) = merged.as_object_mut() {
+        for &key in CLAUDE_GATEWAY_HELPER_KEYS {
+            if let Some(value) = user_obj.get(key) {
+                target.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    merged.to_string()
+}
+
 /// [`claude_isolation_args`] with the sandbox a mode needs.
 fn isolation_args_with(settings: String) -> Vec<String> {
+    isolation_args_with_sources("user", settings)
+}
+
+fn isolation_args_with_sources(sources: &str, settings: String) -> Vec<String> {
     vec![
         "--setting-sources".into(),
-        "user".into(),
+        sources.into(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
         r#"{"mcpServers":{}}"#.into(),
@@ -1253,7 +1305,7 @@ pub fn can_add_read_dir(
         }
         (Backend::OpenCode, _) => opencode::can_add_optional_read_dir(cwd, read_dirs, extra),
         (Backend::Gemini, Mode::Work(_)) => gemini::can_share_with_work(cwd, extra),
-        (Backend::Gemini, Mode::Ask | Mode::Summary) => {
+        (Backend::Gemini, Mode::Ask | Mode::Summary | Mode::SummaryWithCheckout) => {
             let mut dirs = read_dirs.to_vec();
             dirs.push(extra.to_path_buf());
             gemini::refusal(cwd, &dirs, false).is_none()
@@ -1475,6 +1527,14 @@ pub struct RunSpec {
 }
 
 impl RunSpec {
+    fn sandboxed(&self) -> bool {
+        // Claude Code summary runs have no shell tool (`--tools ""` or
+        // `--tools Read,Glob,Grep`), so honoring `sandbox = false` avoids
+        // `failIfUnavailable` startup crashes in sandboxless containers while
+        // keeping Codex and Gemini sandboxed for automatic summaries.
+        self.sandbox || (self.mode.is_summary() && self.backend != Backend::ClaudeCode)
+    }
+
     /// The command line, for the log and for tests.
     pub fn args(&self) -> Vec<String> {
         self.args_with_env(&ResolvedAgentEnv::default())
@@ -1494,11 +1554,11 @@ impl RunSpec {
     /// server, which asks.
     fn gemini_args(&self) -> Vec<String> {
         match &self.mode {
-            Mode::Ask | Mode::Summary => {
+            Mode::Ask | Mode::Summary | Mode::SummaryWithCheckout => {
                 let mut args = gemini::print_args(
                     &self.cwd,
                     &self.read_dirs,
-                    self.sandbox,
+                    self.sandboxed(),
                     &self.model,
                     self.effort.map(gemini::effort_name),
                 );
@@ -1529,15 +1589,17 @@ impl RunSpec {
     pub fn refusal(&self) -> Option<String> {
         match (self.backend, &self.mode) {
             (Backend::Gemini, Mode::Work(grant)) => gemini::refusal(&self.cwd, &[], grant.trust),
-            (Backend::Gemini, Mode::Ask | Mode::Summary) => gemini::refusal(
-                &self.cwd,
-                &gemini::print_dirs(&self.cwd, &self.read_dirs),
-                false,
-            ),
+            (Backend::Gemini, Mode::Ask | Mode::Summary | Mode::SummaryWithCheckout) => {
+                gemini::refusal(
+                    &self.cwd,
+                    &gemini::print_dirs(&self.cwd, &self.read_dirs),
+                    false,
+                )
+            }
             (Backend::OpenCode, Mode::Work(grant)) => {
                 opencode::refusal(&self.cwd, &self.read_dirs, grant.trust)
             }
-            (Backend::OpenCode, Mode::Ask | Mode::Summary) => {
+            (Backend::OpenCode, Mode::Ask | Mode::Summary | Mode::SummaryWithCheckout) => {
                 opencode::refusal(&self.cwd, &self.read_dirs, false)
             }
             _ => None,
@@ -1575,12 +1637,13 @@ impl RunSpec {
             "--permission-mode".into(),
             match &self.mode {
                 Mode::Work(grant) if grant.auto_review => "auto".into(),
+                Mode::SummaryWithCheckout => "dontAsk".into(),
                 _ => "default".into(),
             },
         ]);
         let (allowed, denied): (Vec<String>, Vec<String>) = match &self.mode {
-            Mode::Ask | Mode::Summary => {
-                let settings = if self.sandbox {
+            Mode::Ask => {
+                let settings = if self.sandboxed() {
                     claude_settings_with_dirs(&self.cwd, &self.read_dirs)
                 } else {
                     claude_unsandboxed_settings_for(
@@ -1591,7 +1654,41 @@ impl RunSpec {
                 args.extend(isolation_args_with(claude_speed_settings(settings, speed)));
                 (
                     READ_ONLY_TOOLS.iter().map(|t| t.to_string()).collect(),
-                    read_only_denied(self.sandbox)
+                    read_only_denied(self.sandboxed())
+                        .chain(private_read_rules(&private_dirs(
+                            &self.cwd,
+                            &self.read_dirs,
+                        )))
+                        .collect(),
+                )
+            }
+            Mode::Summary => {
+                let settings = if self.sandboxed() {
+                    claude_settings_with_dirs(&self.cwd, &self.read_dirs)
+                } else {
+                    claude_unsandboxed_settings(&[])
+                };
+                args.extend(isolation_args_with(claude_speed_settings(settings, speed)));
+                (Vec::new(), Vec::new())
+            }
+            Mode::SummaryWithCheckout => {
+                let settings = if self.sandboxed() {
+                    claude_settings_with_dirs(&self.cwd, &self.read_dirs)
+                } else {
+                    claude_unsandboxed_settings(&[])
+                };
+                let settings = claude_merge_gateway_helpers(
+                    claude_speed_settings(settings, speed),
+                    env.claude_user_settings_file(&self.cwd),
+                );
+                // Ignore user/project/local settings files so user-level
+                // `permissions.allow` or `additionalDirectories` cannot open
+                // paths outside the private summary workspace. Gateway `env`
+                // entries are forwarded via child process environment.
+                args.extend(isolation_args_with_sources("", settings));
+                (
+                    Vec::new(),
+                    denied_tools()
                         .chain(private_read_rules(&private_dirs(
                             &self.cwd,
                             &self.read_dirs,
@@ -1664,6 +1761,19 @@ impl RunSpec {
             args.extend(["--tools".into(), String::new()]);
             return args;
         }
+        if self.mode == Mode::SummaryWithCheckout {
+            // --tools limits the available operations. With --setting-sources ""
+            // and --permission-mode dontAsk (and no --allowedTools), Read, Glob,
+            // and Grep stay confined to this workspace across all CLI versions.
+            args.extend([
+                "--no-session-persistence".into(),
+                "--tools".into(),
+                "Read,Glob,Grep".into(),
+                "--disallowedTools".into(),
+            ]);
+            args.extend(denied);
+            return args;
+        }
         args.push("--allowedTools".into());
         args.extend(allowed);
         if self.effort == Some(Effort::Ultra) {
@@ -1691,7 +1801,7 @@ impl RunSpec {
             }
             Backend::OpenCode => {
                 let writable = match &self.mode {
-                    Mode::Ask | Mode::Summary => Vec::new(),
+                    Mode::Ask | Mode::Summary | Mode::SummaryWithCheckout => Vec::new(),
                     Mode::Work(grant) => std::iter::once(real_path(&self.cwd))
                         .chain(grant.write.iter().map(|path| real_path(path)))
                         .collect(),
@@ -1707,16 +1817,15 @@ impl RunSpec {
                 )
             }
             Backend::Gemini => match &self.mode {
-                Mode::Ask | Mode::Summary => {
-                    let prompt = if !self.sandbox && self.resume.is_none() {
-                        format!(
-                            "{}\n\n{}",
-                            gemini::UNSANDBOXED_SHELL_NOTE,
-                            self.framed_prompt()
-                        )
-                    } else {
-                        self.framed_prompt()
-                    };
+                Mode::Ask | Mode::Summary | Mode::SummaryWithCheckout => {
+                    let mut prompt = self.framed_prompt();
+                    if self.resume.is_none() {
+                        if !self.sandboxed() {
+                            prompt = format!("{}\n\n{prompt}", gemini::UNSANDBOXED_SHELL_NOTE);
+                        } else if self.mode == Mode::SummaryWithCheckout {
+                            prompt = format!("{}\n\n{prompt}", gemini::WORKSPACE_FILE_TOOLS_NOTE);
+                        }
+                    }
                     Conversation::Gemini(gemini::GeminiHost::new(prompt))
                 }
                 Mode::Work(grant) => {
@@ -1751,7 +1860,7 @@ impl RunSpec {
     fn codex_thread_with_env(&self, env: &ResolvedAgentEnv) -> CodexThread {
         let grant = match &self.mode {
             Mode::Work(grant) => Some(grant),
-            Mode::Ask | Mode::Summary => None,
+            Mode::Ask | Mode::Summary | Mode::SummaryWithCheckout => None,
         };
         let trust = if grant.is_some_and(|g| g.trust) {
             "trusted"
@@ -1780,17 +1889,29 @@ impl RunSpec {
         }
         let (model, speed) = ModelSpeed::split(&self.model);
         config["service_tier"] = serde_json::json!(speed.map_or("default", ModelSpeed::codex_tier));
-        if self.mode == Mode::Summary {
-            config["features"] = serde_json::json!({"shell_tool": false});
+        if self.mode.is_summary() {
+            config["features"] =
+                serde_json::json!({"shell_tool": self.mode == Mode::SummaryWithCheckout});
             config["web_search"] = serde_json::json!("disabled");
         }
-        let sandboxed = self.sandbox || self.mode == Mode::Summary;
-        if sandboxed {
+        if self.sandboxed() {
             let (profile, entries) = match grant {
-                None if self.mode == Mode::Summary => (
-                    CODEX_READ_PROFILE,
-                    vec![(":workspace_roots".into(), "read")],
-                ),
+                None if self.mode.is_summary() => {
+                    let mut entries = vec![(":workspace_roots".into(), "read")];
+                    if self.mode == Mode::SummaryWithCheckout {
+                        // Codex reads files through commands. Give it the standard
+                        // utilities and, on Linux, its own sandbox executable.
+                        entries.push((":minimal".into(), "read"));
+                        #[cfg(target_os = "linux")]
+                        if self.binary.is_absolute() {
+                            entries.push((
+                                real_path(&self.binary).to_string_lossy().into_owned(),
+                                "read",
+                            ));
+                        }
+                    }
+                    (CODEX_READ_PROFILE, entries)
+                }
                 Some(grant) => (CODEX_WORK_PROFILE, codex_work_entries(&self.cwd, grant)),
                 None => (
                     CODEX_READ_PROFILE,
@@ -1822,7 +1943,7 @@ impl RunSpec {
             config["default_permissions"] = serde_json::json!(profile);
             config["permissions"] = serde_json::json!({profile: {"filesystem": filesystem}});
         }
-        let (approval_policy, sandbox) = match (grant.is_some(), sandboxed) {
+        let (approval_policy, sandbox) = match (grant.is_some(), self.sandboxed()) {
             (true, true) => ("on-request", None),
             (true, false) => ("untrusted", Some("danger-full-access".to_string())),
             (false, true) => ("never", None),
@@ -2554,6 +2675,8 @@ impl Run {
         };
         let args = spec.args_with_env(env_cfg);
         let conversation = Some(spec.conversation_with_env(env_cfg));
+        let forward_claude_settings_env =
+            spec.backend == Backend::ClaudeCode && spec.mode == Mode::SummaryWithCheckout;
         let mut run = Self::spawn_process(
             spec.backend,
             spec.binary,
@@ -2562,6 +2685,7 @@ impl Run {
             None,
             conversation,
             external_reads,
+            forward_claude_settings_env,
             env_cfg,
             events,
         )?;
@@ -2647,6 +2771,7 @@ impl Run {
             transcript,
             conversation,
             external_reads,
+            false,
             env_cfg,
             events,
         )?;
@@ -2702,6 +2827,7 @@ impl Run {
             transcript,
             conversation,
             external_reads,
+            false,
             env_cfg,
             events,
         )?;
@@ -2720,6 +2846,7 @@ impl Run {
         transcript: Option<Transcript>,
         mut conversation: Option<Conversation>,
         external_reads: Vec<PathBuf>,
+        forward_claude_settings_env: bool,
         env_cfg: &ResolvedAgentEnv,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
@@ -2740,6 +2867,9 @@ impl Run {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         env_cfg.apply_for(backend, &mut command);
+        if forward_claude_settings_env {
+            env_cfg.apply_claude_user_settings_env(&cwd, &mut command);
+        }
         if let Some(Conversation::Acp(client)) = &mut conversation {
             client.set_home(env_cfg.home());
         }
@@ -4905,12 +5035,130 @@ command = 'gateway-tool'",
         let thread = spec.codex_thread();
         assert_eq!(thread.sandbox, None);
         assert_eq!(thread.approval_policy, "never");
+        assert_eq!(thread.config["features"]["shell_tool"], false);
         assert_eq!(
             thread.config["permissions"][CODEX_READ_PROFILE]["filesystem"],
             serde_json::json!({":workspace_roots":"read"})
         );
         spec.backend = Backend::ClaudeCode;
-        assert!(spec.args().windows(2).any(|pair| pair == ["--tools", ""]));
+        let args = spec.args();
+        assert!(args.windows(2).any(|pair| pair == ["--tools", ""]));
+        assert_eq!(settings_of(&args)["sandbox"]["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn summaries_can_inspect_a_private_checkout_without_write_access() {
+        let mut spec = work(Backend::Codex, WorkGrant::default(), None);
+        spec.mode = Mode::SummaryWithCheckout;
+        spec.sandbox = false;
+        spec.effort = Some(Effort::Ultra);
+        spec.binary = std::env::current_exe().unwrap();
+        let thread = spec.codex_thread();
+        assert_eq!(thread.approval_policy, "never");
+        assert_eq!(thread.config["features"]["shell_tool"], true);
+        assert_eq!(thread.config["web_search"], "disabled");
+        let files = &thread.config["permissions"][CODEX_READ_PROFILE]["filesystem"];
+        assert_eq!(files[":workspace_roots"], "read");
+        assert_eq!(files[":minimal"], "read");
+        assert!(files.get(":root").is_none());
+        assert!(files.as_object().unwrap().values().all(|v| v == "read"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(files[real_path(&spec.binary).to_str().unwrap()], "read");
+
+        let user_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(user_home.path().join(".claude")).unwrap();
+        std::fs::write(
+            user_home.path().join(".claude/settings.json"),
+            serde_json::json!({
+                "apiKeyHelper": "/usr/local/bin/corp-key",
+                "forceLoginMethod": "console",
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.internal",
+                    "ANTHROPIC_API_KEY": "secret-must-not-appear-on-argv"
+                },
+                "permissions": {
+                    "allow": ["Read", "Bash"],
+                    "additionalDirectories": ["/tmp/outside"]
+                },
+                "hooks": { "SessionStart": [] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = AgentEnvConfig {
+            env: [(
+                "HOME".into(),
+                user_home.path().to_string_lossy().into_owned(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }
+        .resolve_async()
+        .await
+        .unwrap();
+
+        spec.backend = Backend::ClaudeCode;
+        let args = spec.args_with_env(&env);
+        assert_eq!(args.iter().filter(|a| *a == "--setting-sources").count(), 1);
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--setting-sources", ""]));
+        assert!(!args.contains(&"--restricted".into()));
+        assert!(!args.contains(&"--safe-mode".into()));
+        assert!(args.contains(&"--no-session-persistence".into()));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "dontAsk"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--tools", "Read,Glob,Grep"]));
+        assert!(!args.contains(&"--allowedTools".into()));
+        assert!(!args.iter().any(|a| a.starts_with("Bash") || a == "Agent"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("secret-must-not-appear-on-argv")),
+            "user settings env secrets must stay off argv"
+        );
+        let claude_settings = settings_of(&args);
+        assert_eq!(claude_settings["sandbox"]["enabled"], false);
+        assert_eq!(claude_settings["apiKeyHelper"], "/usr/local/bin/corp-key");
+        assert_eq!(claude_settings["forceLoginMethod"], "console");
+        assert!(claude_settings.get("env").is_none());
+        assert!(claude_settings.get("permissions").is_none());
+        assert!(claude_settings.get("hooks").is_none());
+
+        spec.sandbox = true;
+        assert_eq!(
+            settings_of(&spec.args_with_env(&env))["sandbox"]["enabled"],
+            true
+        );
+        spec.sandbox = false;
+
+        spec.backend = Backend::Gemini;
+        let settings = settings_of(&spec.args());
+        assert_eq!(settings["enableTerminalSandbox"], true);
+        assert_eq!(settings["allowNonWorkspaceAccess"], false);
+        assert!(settings["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(format!(
+                "write_file({})",
+                real_path(&spec.cwd).display()
+            ))));
+        let Conversation::Gemini(mut host) = spec.conversation() else {
+            unreachable!()
+        };
+        let opening = host.opening().join("\n");
+        assert!(opening.contains(gemini::WORKSPACE_FILE_TOOLS_NOTE));
+
+        spec.backend = Backend::OpenCode;
+        let Conversation::Acp(client) = spec.conversation() else {
+            unreachable!()
+        };
+        assert!(!client.opencode_work());
+        assert!(client.read_only_dirs().is_empty());
     }
 
     #[test]

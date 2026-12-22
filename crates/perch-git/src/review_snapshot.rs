@@ -71,6 +71,278 @@ impl From<serde_json::Error> for SnapshotError {
     }
 }
 
+/// Maximum number of changed files materialized under `checkout/` for an
+/// oversized summary. `changes.diff` still contains the complete patch.
+const SUMMARY_CHECKOUT_FILE_LIMIT: usize = 2_000;
+
+/// Whether a repository path is a lockfile or generated/minified artifact that
+/// adds bulk without carrying human-authored design intent for a PR summary.
+pub fn is_noisy_summary_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts.contains(&"generated") {
+        return true;
+    }
+    let Some(&name) = parts.last() else {
+        return false;
+    };
+    const LOCKFILES: &[&str] = &[
+        "Cargo.lock",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "Gemfile.lock",
+        "poetry.lock",
+        "uv.lock",
+        "Pipfile.lock",
+        "pdm.lock",
+        "composer.lock",
+        "go.sum",
+        "flake.lock",
+        "mix.lock",
+        "Podfile.lock",
+        "Package.resolved",
+        "packages.lock.json",
+        "gradle.lockfile",
+        "pubspec.lock",
+        "deno.lock",
+        "renv.lock",
+        "conan.lock",
+        "vcpkg.lock",
+        "MODULE.bazel.lock",
+    ];
+    if LOCKFILES.contains(&name) {
+        return true;
+    }
+    name.contains("_generated.")
+        || name.contains(".generated.")
+        || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.ends_with(".pb.go")
+        || name.ends_with("_pb2.py")
+        || name.ends_with("_pb2.pyi")
+        || name.ends_with(".g.dart")
+}
+
+/// Remove a private directory tree that may contain read-only directories or
+/// files, without following symlinks.
+pub fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
+    let _ = make_tree_writable(path);
+    #[cfg(not(unix))]
+    let _ = make_files_writable(path);
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// A disposable, read-only view of a large change. Own the whole private
+/// directory so cancellation during chmod cannot race its removal.
+pub struct SummaryCheckout {
+    cleanup: StagingCleanup,
+    checkout_truncated: bool,
+}
+
+impl SummaryCheckout {
+    pub fn path(&self) -> &Path {
+        &self.cleanup.path
+    }
+
+    /// `true` when the change touched more files than `checkout/` materialized
+    /// (the full patch is still present in `changes.diff`).
+    pub fn checkout_truncated(&self) -> bool {
+        self.checkout_truncated
+    }
+
+    pub async fn prepare(
+        git: &Git,
+        source: &Path,
+        merge_base: &str,
+        head: &str,
+        scratch: tempfile::TempDir,
+    ) -> Result<Self, SnapshotError> {
+        Self::prepare_with_limit(
+            git,
+            source,
+            merge_base,
+            head,
+            scratch,
+            SUMMARY_CHECKOUT_FILE_LIMIT,
+        )
+        .await
+    }
+
+    async fn prepare_with_limit(
+        git: &Git,
+        source: &Path,
+        merge_base: &str,
+        head: &str,
+        scratch: tempfile::TempDir,
+        file_limit: usize,
+    ) -> Result<Self, SnapshotError> {
+        let cleanup = StagingCleanup::new(scratch.keep());
+        let head = checked_object_id(head)?;
+        let merge_base = checked_object_id(merge_base)?;
+        let checkout = cleanup.path.join(CHECKOUT_DIR);
+        std::fs::create_dir(&checkout)?;
+
+        // The source may be a linked worktree, dirty, or already on a
+        // different commit. Borrow only its objects. Use our own index and
+        // config so no source hooks, filters or local edits participate.
+        let objects = git
+            .run(
+                Some(source),
+                [
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "objects",
+                ],
+                QUERY_TIMEOUT,
+            )
+            .await?;
+        let repo = tempfile::tempdir_in(&cleanup.path)?;
+        let format = if head.len() == 64 { "sha256" } else { "sha1" };
+        let index = repo.path().join("index");
+        let env = [
+            ("GIT_CONFIG_GLOBAL", OsStr::new("/dev/null")),
+            ("GIT_DIR", repo.path().as_os_str()),
+            ("GIT_INDEX_FILE", index.as_os_str()),
+        ];
+        git.run_env(
+            Some(repo.path()),
+            [
+                "init",
+                "--quiet",
+                "--bare",
+                "--template=",
+                &format!("--object-format={format}"),
+            ],
+            &env,
+            QUERY_TIMEOUT,
+        )
+        .await?;
+        let mut env = env.to_vec();
+        env.push((
+            "GIT_OBJECT_DIRECTORY",
+            OsStr::new(objects.trim_end_matches('\n')),
+        ));
+        env.push(("GIT_WORK_TREE", checkout.as_os_str()));
+        // Populate only the temporary index for `head`, then materialize only
+        // the paths changed between `merge_base` and `head`. Untouched files in
+        // large repos are never written, chmodded, or deleted.
+        git.run_env(
+            Some(&checkout),
+            [
+                "-c",
+                "core.symlinks=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "read-tree",
+                &head,
+            ],
+            &env,
+            CAPTURE_TIMEOUT,
+        )
+        .await?;
+        let raw_changed = git
+            .run_env_bytes(
+                Some(&checkout),
+                [
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--name-only",
+                    "-z",
+                    "--diff-filter=ACMRT",
+                    &merge_base,
+                    &head,
+                    "--",
+                ],
+                &env,
+                CAPTURE_TIMEOUT,
+            )
+            .await?;
+        let mut changed: Vec<&[u8]> = raw_changed
+            .split(|&b| b == 0)
+            .filter(|path| !path.is_empty())
+            .collect();
+        let checkout_truncated = changed.len() > file_limit;
+        if checkout_truncated {
+            let (mut primary, mut noisy): (Vec<&[u8]>, Vec<&[u8]>) = changed
+                .into_iter()
+                .partition(|path| !is_noisy_summary_path(&String::from_utf8_lossy(path)));
+            primary.append(&mut noisy);
+            primary.truncate(file_limit);
+            changed = primary;
+        }
+        if !changed.is_empty() {
+            let mut stdin = Vec::with_capacity(changed.iter().map(|path| path.len() + 1).sum());
+            for path in changed {
+                stdin.extend_from_slice(path);
+                stdin.push(0);
+            }
+            // Store symlinks as their target text. A file tool reading the
+            // checkout must never follow a PR-supplied link out of it.
+            git.run_env_with_input(
+                Some(&checkout),
+                [
+                    "-c",
+                    "core.symlinks=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "checkout-index",
+                    "--stdin",
+                    "-z",
+                    "--force",
+                    "--",
+                ],
+                &env,
+                &stdin,
+                CAPTURE_TIMEOUT,
+            )
+            .await?;
+        }
+        // Stream the complete patch straight to disk, including deletions
+        // that aren't in the head tree. No agent needs Git or the source repo.
+        git.run_env(
+            Some(&checkout),
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--numstat",
+                "--patch",
+                "--output=../changes.diff",
+                &merge_base,
+                &head,
+                "--",
+            ],
+            &env,
+            CAPTURE_TIMEOUT,
+        )
+        .await?;
+        repo.close()?;
+        let patch_path = cleanup.path.join("changes.diff");
+        tokio::task::spawn_blocking(move || {
+            set_path_owner_writable(&patch_path, false)?;
+            make_tree_readonly(&checkout)?;
+            Ok(Self {
+                cleanup,
+                checkout_truncated,
+            })
+        })
+        .await
+        .map_err(|error| SnapshotError::Io(format!("preparing the summary checkout: {error}")))?
+    }
+}
+
 /// Everything resolved once at review admission. All later Git operations
 /// use these object IDs rather than resolving a moving ref again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1128,6 +1400,38 @@ fn make_tree_writable(path: &Path) -> Result<(), SnapshotError> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn make_files_writable(path: &Path) -> Result<(), SnapshotError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(io_error(
+                &format!("reading metadata for {}", path.display()),
+                error,
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)
+            .map_err(|error| io_error(&format!("reading directory {}", path.display()), error))?
+        {
+            let child = entry
+                .map_err(|error| {
+                    io_error(&format!("reading entry below {}", path.display()), error)
+                })?
+                .path();
+            make_files_writable(&child)?;
+        }
+    } else {
+        set_owner_writable(path, &metadata, true)?;
+    }
+    Ok(())
+}
+
 fn set_path_owner_writable(path: &Path, writable: bool) -> Result<(), SnapshotError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| io_error(&format!("reading metadata for {}", path.display()), error))?;
@@ -1980,6 +2284,122 @@ mod tests {
             start_line,
             end_line,
             blob: document.blob.clone(),
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn summary_checkout_is_private_and_uses_only_changed_committed_files() {
+        let repo = repository();
+        let root = repo.path();
+        std::fs::write(root.join("untouched.rs"), "not changed\n").unwrap();
+        std::fs::write(root.join("deleted.rs"), "gone\n").unwrap();
+        std::fs::write(root.join("source"), "before\n").unwrap();
+        let base = commit_all(root, "base");
+        std::fs::write(root.join("source"), "after\n").unwrap();
+        std::fs::remove_file(root.join("deleted.rs")).unwrap();
+        std::fs::write(root.join(".gitattributes"), "source filter=test\n").unwrap();
+        std::os::unix::fs::symlink("../../outside", root.join("link")).unwrap();
+        let head = commit_all(root, "head");
+        let parent = tempfile::tempdir().unwrap();
+        let linked = parent.path().join("linked");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().unwrap(),
+                &head,
+            ],
+        );
+        git(root, &["config", "filter.test.smudge", "echo filtered"]);
+        std::fs::write(linked.join("source"), "dirty\n").unwrap();
+        std::fs::write(linked.join("local"), "private\n").unwrap();
+
+        let scratch = tempfile::tempdir_in(parent.path()).unwrap();
+        let view = SummaryCheckout::prepare(&Git::new(None), &linked, &base, &head, scratch)
+            .await
+            .unwrap();
+        assert!(!view.checkout_truncated());
+        let workspace = view.path().to_owned();
+        let checkout = workspace.join("checkout");
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("source")).unwrap(),
+            "after\n"
+        );
+        assert!(
+            !checkout.join("untouched.rs").exists(),
+            "untouched files should not be materialized"
+        );
+        assert!(!checkout.join("deleted.rs").exists());
+        assert!(!checkout.join("local").exists());
+        assert!(!checkout.join(".git").exists());
+        assert!(!checkout.join("link").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("link")).unwrap(),
+            "../../outside"
+        );
+        let patch = std::fs::read_to_string(workspace.join("changes.diff")).unwrap();
+        assert!(patch.contains("-before\n+after"));
+        assert!(patch.contains("-gone"));
+        assert!(!patch.contains("dirty"));
+        drop(view);
+        assert!(!workspace.exists());
+        assert_eq!(
+            std::fs::read_to_string(linked.join("source")).unwrap(),
+            "dirty\n"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn summary_checkout_prioritizes_code_when_capping_changed_files() {
+        let repo = repository();
+        let root = repo.path();
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        let base = commit_all(root, "base");
+        std::fs::write(root.join("Cargo.lock"), "lock\n").unwrap();
+        std::fs::write(root.join("a.generated.rs"), "gen\n").unwrap();
+        std::fs::write(root.join("z-logic.rs"), "fn main() {}\n").unwrap();
+        let head = commit_all(root, "head");
+
+        let parent = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir_in(parent.path()).unwrap();
+        let view =
+            SummaryCheckout::prepare_with_limit(&Git::new(None), root, &base, &head, scratch, 1)
+                .await
+                .unwrap();
+        assert!(view.checkout_truncated());
+        let checkout = view.path().join("checkout");
+        assert!(checkout.join("z-logic.rs").is_file());
+        assert!(!checkout.join("Cargo.lock").exists());
+        assert!(!checkout.join("a.generated.rs").exists());
+        let patch = std::fs::read_to_string(view.path().join("changes.diff")).unwrap();
+        assert!(patch.contains("Cargo.lock"));
+        assert!(patch.contains("z-logic.rs"));
+    }
+
+    #[test]
+    fn noisy_summary_paths_match_lockfiles_and_generated_code() {
+        for noisy in [
+            "Cargo.lock",
+            "web/package-lock.json",
+            "pnpm-lock.yaml",
+            "src/generated/schema.rs",
+            "proto/api.pb.go",
+            "web/dist/app.min.js",
+            "crates/foo/types_generated.rs",
+        ] {
+            assert!(is_noisy_summary_path(noisy), "expected noisy: {noisy}");
+        }
+        for normal in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "crates/perch-engine/src/backend/description_rewrite.rs",
+            "docs/configuration.md",
+        ] {
+            assert!(!is_noisy_summary_path(normal), "expected normal: {normal}");
         }
     }
 

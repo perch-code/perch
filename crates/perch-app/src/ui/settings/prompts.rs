@@ -1,7 +1,7 @@
 //! Prompts: optional prompt customizations in `[prompts]`.
 //!
 //! Ask, Work, and Code Review are additive instructions appended after
-//! Perch's built-in framing and safety boundaries. Description rewrites and
+//! Perch's built-in framing and safety boundaries. Summaries and
 //! drafts replace the editorial body while Perch keeps its read-only,
 //! untrusted-data, and output-format wrappers.
 
@@ -55,14 +55,14 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
             "Appended after Perch's built-in framing and safety boundaries. Leave blank for none.",
         ),
         Group::new(
-            "Rewrites and drafts",
+            "Summaries and drafts",
             vec![
                 prompt_row(
                     page,
                     PromptKind::PrSummary,
                     "prompt-pr-summary",
                     "Pull / merge request summary",
-                    "Editorial instructions for automatic pull or merge request description rewrites.",
+                    "How to summarize a pull or merge request for a reviewer.",
                     "Built-in default",
                     EDITORIAL_HEIGHT,
                     &[
@@ -81,7 +81,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
                     PromptKind::IssueSummary,
                     "prompt-issue-summary",
                     "Issue summary",
-                    "Editorial instructions for automatic issue description rewrites.",
+                    "How to summarize an issue for a maintainer.",
                     "Built-in default",
                     EDITORIAL_HEIGHT,
                     &[

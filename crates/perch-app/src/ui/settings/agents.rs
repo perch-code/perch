@@ -410,10 +410,7 @@ fn summary_model(page: &Page) -> Row {
     Row::new(
         "agent-summary-model",
         "Summary model",
-        || {
-            "Choose the model that rewrites pull request, merge request, and issue descriptions."
-                .into()
-        },
+        || "Choose the model that summarizes pull requests, merge requests, and issues.".into(),
         control,
     )
     .keywords(&[
@@ -621,7 +618,7 @@ fn summary_effort(page: &Page) -> Row {
     Row::new(
         "agent-summary-effort",
         "Summary effort",
-        || "How hard the summary model thinks when rewriting descriptions.".to_string(),
+        || "How hard the model thinks when writing a summary.".to_string(),
         control,
     )
     .keywords(&[

@@ -1315,12 +1315,12 @@ pub struct AgentConfig {
     /// What the picker starts on.
     #[serde(default = "default_model")]
     pub model: String,
-    /// Model for automatically rewriting PR and issue descriptions.
+    /// Model for automatic PR and issue summaries.
     /// `None` uses the built-in preference order (Neon Medium, Opus 5.5
-    /// Medium, Astra 6.2 Medium). `Some("off")` disables automatic rewrites.
+    /// Medium, Astra 6.2 Medium). `Some("off")` disables automatic summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_model: Option<String>,
-    /// Effort for automatic description rewrites (`None` defaults to `medium`).
+    /// Effort for automatic summaries (`None` defaults to `medium`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_effort: Option<String>,
     /// Model for consolidating and ranking duplicate findings across reviewers.
@@ -1348,7 +1348,7 @@ pub struct AgentConfig {
     /// backstop, and every command a Work run wants is a request.
     #[serde(default = "default_sandbox")]
     pub sandbox: bool,
-    /// CLI for automatic PR and issue description rewrites. When unset, discover the backend by model.
+    /// CLI for automatic PR and issue summaries. When unset, discover the backend by model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_provider: Option<String>,
     /// CLI for post-review finding consolidation and ranking. When unset, discover the backend by model.
@@ -2202,8 +2202,8 @@ impl DisplayConfig {
 macro_rules! brevity_guidance {
     () => {
         "Follow Winston Churchill's 1940 \"Brevity\" memorandum:\n\
-1. Short, crisp paragraphs: set out the main points directly. Start straight into the point — no \
-`## Summary` heading and no repeating the title or line counts already shown above.\n\
+1. Short, crisp paragraphs. Start directly with the TL;DR in one or two sentences. Skip the \
+heading and don't repeat the title or line counts already shown above.\n\
 2. Appendix for heavy detail: if understanding the item genuinely requires detailed analysis, \
 numbers, migration tables, or long logs/repros, fold them into a collapsed appendix at the very \
 end (with a blank line after `</summary>`):\n\
@@ -2212,10 +2212,9 @@ end (with a blank line after `</summary>`):\n\
    ...\n\n\
    </details>\n\
    Omit the appendix altogether for straightforward items.\n\
-3. Aide-memoire over full-dress report: match length to complexity. Simple changes or issues \
-should be 2-4 crisp sentences or a flat list of a few short bullets — never nested bullet trees \
-and never a multi-section essay. Only add section headings when distinct themes genuinely need \
-separation.\n\
+3. Aide-memoire over full-dress report. For straightforward items, go straight from the TL;DR \
+to the assessment. For complex items, add only essential context in a short paragraph or a few \
+flat bullets.\n\
 4. Cut woolly padding: drop throat-clearing and officialese (\"This PR introduces...\", \"It is \
 also of importance to bear in mind...\", \"It is worth noting that...\", \"In order to...\", \
 \"Consideration should be given to...\", \"Overall, this is a clean...\", \"worth prioritizing\"). \
@@ -2223,17 +2222,15 @@ Use short, expressive, conversational English. Never say the same thing twice ac
     };
 }
 
-/// Default editorial instructions for automatic PR description rewrites
+/// Default editorial instructions for automatic PR summaries
 /// (`[prompts] pr_summary`). Perch wraps this with its read-only,
 /// untrusted-data, and Markdown-only output boundaries.
 pub const DEFAULT_PR_SUMMARY_PROMPT: &str = concat!(
-    "Ground the rewrite in the actual diff rather than parroting the author. Say what changes, \
-why, and any non-obvious behavior or author context (e.g. `Closes #123`, screenshots, caveats, \
-or deliberate follow-ups). Do NOT write a file-by-file changelog or list every edited path, \
-helper, or minor cleanup — the reviewer has the file tree and diff right beside this text. Cite \
-a file or symbol in backticks only when pointing to a key entry point or risk (backticks render \
-as clickable links, so too many create visual noise). Drop PR template boilerplate (checklists, \
-template instructions, AI disclosure tables).\n\n",
+    "Write a TL;DR from scratch for a reviewer. Lead with the most important effect of the \
+change. Ground it in the diff, file statistics and commit subjects. Use the author's \
+description for context such as motivation, linked issues or caveats. Choose your own wording \
+and structure. Skip the file-by-file changelog. Cite a file or symbol in backticks only to \
+point out a key entry point or risk.\n\n",
     brevity_guidance!(),
     "\n\n",
     "End with `## Model Assessment` (before any Appendix): 1-3 crisp sentences or short bullets \
@@ -2243,14 +2240,14 @@ anything already stated above. If nothing risky or non-obvious stands out, say s
 sentence."
 );
 
-/// Default editorial instructions for automatic GitHub issue description
-/// rewrites (`[prompts] issue_summary`). Perch wraps this with its read-only,
+/// Default editorial instructions for automatic issue summaries
+/// (`[prompts] issue_summary`). Perch wraps this with its read-only,
 /// untrusted-data, and Markdown-only output boundaries.
 pub const DEFAULT_ISSUE_SUMMARY_PROMPT: &str = concat!(
-    "Cover the core problem or request, why it matters, and only the essential context (expected \
-vs. actual behavior, key constraints, screenshots, or minimal repro steps if present). Drop issue \
-template boilerplate (blank sections, checklists, unfilled environment blocks). Fold long stack \
-traces, logs, or config dumps into a collapsed `<details>` appendix only when useful.\n\n",
+    "Write a TL;DR from scratch for a maintainer. Lead with the problem or request and its \
+impact. Use the title, labels and author's description as source material. Choose your own \
+wording and structure. Include expected versus actual behavior, constraints or minimal repro \
+steps only when they help the reader understand the issue.\n\n",
     brevity_guidance!(),
     "\n\n",
     "End with `## Model Assessment` (before any Appendix): 1-3 crisp sentences or short bullets on \

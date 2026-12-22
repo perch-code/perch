@@ -5207,8 +5207,11 @@ async fn run(
     let store = Store::new(data_root.clone()).with_worktrees_dir(worktrees_dir);
     let local_preparer = Preparer::new(store.clone(), None);
     retire_archived_checkouts_from_cache(&cache, &local_preparer, &events).await;
-    // Nothing runs from Perch's servers yet: tidy them.
+    // Nothing runs from Perch's servers or summary workers yet: tidy them.
     tokio::task::spawn_blocking(|| perch_lsp::sweep(&servers_dir()));
+    description_rewrite::spawn_stale_workspace_sweep(
+        &data_root.join(description_rewrite::SUMMARY_RUNS_DIR),
+    );
 
     let avatars = Arc::new(Semaphore::new(AVATAR_CONCURRENCY));
     // The review side of the app. Long operations run as their own tasks so a
