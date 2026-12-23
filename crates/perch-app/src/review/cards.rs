@@ -51,7 +51,7 @@ use crate::review::{linked_text, markdown};
 use crate::state::AppState;
 use crate::theme;
 use crate::timefmt;
-use crate::ui::profile_card::with_profile_card_for;
+use crate::ui::profile_card::{with_card, with_profile_card_for};
 use crate::ui::widgets::{
     action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard, on_press,
     open_in_browser, sidebar_glyph, underlined_link, Name,
@@ -5251,10 +5251,7 @@ fn reviewer_details(author: &perch_core::Author, summary: &ReviewFindingSummary)
         return absent();
     }
     // Do not attribute another reviewer's effort to the author.
-    let current = summary
-        .attributions
-        .iter()
-        .position(|(b, m, _)| b == backend && m == model);
+    let current = summary.reviewer_index(backend, model);
     let effort = current
         .map(|i| effort_gauge(&summary.attributions[i].2))
         .unwrap_or_else(absent);
@@ -5279,20 +5276,30 @@ fn reviewer_details(author: &perch_core::Author, summary: &ReviewFindingSummary)
         .into_any()
 }
 
-/// Share one byline with the finding's author, keeping verification details
-/// together when they need a second line in a narrow diff.
+/// The reviewer's avatar and byline share a hover card. Keep verification
+/// details together when they need a second line in a narrow diff.
 pub(crate) fn review_byline(
     app: AppState,
     state: ReviewState,
     thread: &CommentThread,
-    name: floem::AnyView,
+    (avatar, name): (floem::AnyView, floem::AnyView),
     after: Vec<floem::AnyView>,
     actions: floem::AnyView,
     width: RwSignal<f64>,
-) -> floem::AnyView {
+) -> (floem::AnyView, floem::AnyView) {
     let id = thread.id.clone();
     let author = thread.messages[0].author.clone();
     let summary = Memo::new(move |_| finding_of(app, state, &id));
+    let (avatar, name) = match &author {
+        perch_core::Author::Agent { backend, model } => {
+            let card = super::agent_card::reviewer(app, backend.clone(), model.clone(), summary);
+            (
+                with_card(avatar, card.clone()).into_any(),
+                with_card(name, card).into_any(),
+            )
+        }
+        _ => (avatar, name),
+    };
     let reviewer = dyn_container(
         move || summary.get(),
         move |summary| match summary {
@@ -5347,7 +5354,7 @@ pub(crate) fn review_byline(
                 .min_width(0.0)
                 .flex_wrap(FlexWrap::Wrap)
         });
-    threads::measure_byline(row, width)
+    (avatar, threads::measure_byline(row, width))
 }
 
 /// Keep the menu beside the review actions when the header wraps.
@@ -6315,6 +6322,7 @@ mod tests {
         let mut summary = ReviewFindingSummary {
             finding: finding(FindingDisposition::Open, FindingVerification::Present),
             severity: FindingSeverity::Note,
+            primary_attempt_id: None,
             attributions: vec![("gemini".into(), "gemini-4-neon".into(), "xhigh".into())],
             seen_in_reviews: vec![3],
             backend: None,
@@ -6395,6 +6403,7 @@ mod tests {
         let summary = ReviewFindingSummary {
             finding: f,
             severity: FindingSeverity::Medium,
+            primary_attempt_id: None,
             attributions: vec![
                 ("gemini".into(), "gemini-4-neon".into(), "xhigh".into()),
                 (
@@ -6484,6 +6493,7 @@ mod tests {
         let summary = ReviewFindingSummary {
             finding: f,
             severity: FindingSeverity::High,
+            primary_attempt_id: None,
             attributions: vec![("gemini".into(), "gemini-4-neon".into(), "xhigh".into())],
             seen_in_reviews: vec![1, 2],
             backend: None,

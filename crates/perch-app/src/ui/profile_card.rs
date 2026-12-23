@@ -496,7 +496,7 @@ fn frame(name: &'static str, body: AnyView, hover: Rc<Hover>) -> impl IntoView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::kurbo::Rect;
@@ -509,7 +509,7 @@ mod tests {
     }
 
     /// Let every wait run out.
-    fn wait(harness: &mut HeadlessHarness) {
+    pub(crate) fn wait(harness: &mut HeadlessHarness) {
         for action in WAITS.with(|waits| std::mem::take(&mut *waits.borrow_mut())) {
             action();
         }

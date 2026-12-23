@@ -1233,6 +1233,7 @@ mod tests {
                 updated_at: when,
             },
             severity,
+            primary_attempt_id: None,
             attributions: Vec::new(),
             seen_in_reviews: vec![3],
             backend: None,

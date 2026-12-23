@@ -824,12 +824,17 @@ pub struct AlternateReview {
 pub struct ReviewFindingSummary {
     pub finding: perch_core::Finding,
     pub severity: perch_core::FindingSeverity,
+    /// The attempt behind the displayed report. A retry or another review
+    /// may use the same model and effort but have different usage.
+    #[serde(default)]
+    pub primary_attempt_id: Option<String>,
     /// Every reviewer which has reported or verified this identity, as
-    /// backend, model and effort.
+    /// backend, model and effort, with the primary reviewer first.
     pub attributions: Vec<(String, String, String)>,
     /// Review numbers containing an observation of this finding.
     pub seen_in_reviews: Vec<u64>,
-    /// The latest observation's reviewer, retained for compact callers.
+    /// The primary attempt's backend and requested model. Its attribution
+    /// above uses the model the CLI reported, which can be more specific.
     pub backend: Option<String>,
     pub model: Option<String>,
     pub original_review_number: Option<u64>,
@@ -844,6 +849,23 @@ pub struct ReviewFindingSummary {
 }
 
 impl ReviewFindingSummary {
+    /// Match the byline's author even if other reviewers also reported it.
+    pub fn reviewer_index(&self, backend: &str, model: &str) -> Option<usize> {
+        // The opening comment keeps the requested model, including aliases.
+        if self.backend.as_deref() == Some(backend)
+            && self.model.as_deref() == Some(model)
+            && self
+                .attributions
+                .first()
+                .is_some_and(|(b, _, _)| b == backend)
+        {
+            return Some(0);
+        }
+        self.attributions
+            .iter()
+            .position(|(b, m, _)| b == backend && m == model)
+    }
+
     /// Resolved and explicitly linked findings stay in review history, but
     /// do not crowd the default list of actionable threads.
     pub fn is_actionable(&self) -> bool {

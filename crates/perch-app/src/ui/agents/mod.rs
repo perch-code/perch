@@ -556,6 +556,7 @@ mod tests {
                 updated_at: when,
             },
             severity: perch_core::FindingSeverity::High,
+            primary_attempt_id: None,
             attributions: Vec::new(),
             seen_in_reviews: vec![1],
             backend: Some("claude-code".into()),

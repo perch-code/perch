@@ -10748,6 +10748,7 @@ mod tests {
                 updated_at: at,
             },
             severity: perch_core::FindingSeverity::High,
+            primary_attempt_id: None,
             attributions: Vec::new(),
             seen_in_reviews: Vec::new(),
             backend: None,

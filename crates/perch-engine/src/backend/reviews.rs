@@ -656,6 +656,7 @@ fn summary_of(
         severity: primary
             .map(|observation| observation.severity)
             .unwrap_or(perch_core::FindingSeverity::Unknown),
+        primary_attempt_id: attempt.map(|attempt| attempt.id.clone()),
         attributions,
         seen_in_reviews: seen_in_reviews.into_iter().collect(),
         backend: attempt.map(|attempt| attempt.backend.clone()),

@@ -2394,6 +2394,7 @@ mod tests {
         // Initially Neon is primary and Codex + Claude are in other_reviews.
         let (_, _, _, before) = reviews::dashboard(&ctx, &item.id).await.unwrap();
         let before_neon = before.iter().find(|s| s.finding.id == "f-neon").unwrap();
+        assert_eq!(before_neon.primary_attempt_id.as_deref(), Some("att-neon"));
         assert_eq!(before_neon.attributions[0].0, "gemini");
         assert_eq!(before_neon.severity, FindingSeverity::High);
         assert_eq!(
@@ -2426,6 +2427,7 @@ mod tests {
             .find(|s| s.finding.id == "f-neon")
             .unwrap();
         assert_eq!(swapped.attributions.len(), 3);
+        assert_eq!(swapped.primary_attempt_id.as_deref(), Some("att-astra"));
         assert_eq!(swapped.attributions[0].0, "codex");
         assert_eq!(swapped.severity, FindingSeverity::Medium);
         assert_eq!(

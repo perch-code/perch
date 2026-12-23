@@ -5,16 +5,19 @@
 
 use floem::prelude::*;
 use floem::reactive::Memo;
-use floem::views::{Decorators, Empty, Label, Stack};
+use floem::views::{dyn_container, Decorators, Empty, Label, Stack};
 use floem::AnyView;
-use perch_core::RunRecord;
+use perch_core::{RunMode, RunUsage};
 
 use crate::icons::SidebarIcon;
+use crate::review::model::ReviewFindingSummary;
 use crate::review::threads::{
-    agent_avatar, model_name, reported_or_requested, run_backend, run_permission, LiveRun,
+    agent_avatar, agent_backend, model_name, reported_or_requested, run_permission, LiveRun,
     RunPermission,
 };
+use crate::state::AppState;
 use crate::theme;
+use crate::ui::agents::model::AgentRunSummary;
 use crate::ui::profile_card::{card_line, card_names, card_text, with_card};
 
 const FACE: f64 = 40.0;
@@ -24,27 +27,96 @@ pub fn with_agent_card<V: IntoView + 'static>(view: V, run: LiveRun) -> impl Int
     with_card(view, move || body(run.clone()))
 }
 
+#[derive(Default, PartialEq)]
+struct Details {
+    permission: Option<RunPermission>,
+    usage: Option<String>,
+}
+
 fn body(run: LiveRun) -> AnyView {
-    let permission_run = run.clone();
-    let permission = Memo::new(move |_| permission_run.with(run_permission));
-    let (backend, name, model, effort) = run.with_untracked(|run| {
-        let model = reported_or_requested(&run.model, &run.requested_model)
-            .trim()
-            .to_string();
-        (
-            run_backend(run),
-            model_name(&run.backend, &model),
-            model,
-            effort_label(reported_or_requested(&run.effort, &run.requested_effort)),
-        )
+    let live = run.clone();
+    let details = Memo::new(move |_| {
+        live.with(|run| Details {
+            permission: run_permission(run),
+            usage: usage_text(run.usage.as_ref(), run.cost_usd),
+        })
     });
+    run.with_untracked(|run| {
+        card(
+            &run.backend,
+            reported_or_requested(&run.model, &run.requested_model),
+            reported_or_requested(&run.effort, &run.requested_effort),
+            details,
+        )
+    })
+}
+
+/// A finding's message has no run of its own. Read the reviewer's run
+/// only while the card is open, and only for the report being shown.
+pub(super) fn reviewer(
+    app: AppState,
+    backend: String,
+    model: String,
+    summary: Memo<Option<ReviewFindingSummary>>,
+) -> impl Fn() -> AnyView + Clone {
+    move || {
+        let (author_backend, author_model) = (backend.clone(), model.clone());
+        let attribution = Memo::new(move |_| {
+            summary.with(|summary| {
+                let summary = summary.as_ref()?;
+                let index = summary.reviewer_index(&author_backend, &author_model)?;
+                let (_, model, effort) = &summary.attributions[index];
+                let attempt = summary.primary_attempt_id.clone().filter(|_| index == 0);
+                Some((model.clone(), effort.clone(), attempt))
+            })
+        });
+        let (backend, model) = (backend.clone(), model.clone());
+        dyn_container(
+            move || attribution.get(),
+            move |attribution| {
+                let (model, effort, attempt) =
+                    attribution.unwrap_or_else(|| (model.clone(), String::new(), None));
+                let details = Memo::new(move |_| {
+                    let Some(id) = attempt.as_deref() else {
+                        return Details::default();
+                    };
+                    app.agent_runs.with(|runs| review_details(runs, id))
+                });
+                card(&backend, &model, &effort, details)
+            },
+        )
+        .into_any()
+    }
+}
+
+fn review_details(runs: &[AgentRunSummary], attempt: &str) -> Details {
+    let Some(run) = runs
+        .iter()
+        .find(|r| r.review_attempt_id.as_deref() == Some(attempt))
+    else {
+        return Details::default();
+    };
+    let usage = RunUsage {
+        input_tokens: run.input_tokens,
+        output_tokens: run.output_tokens,
+        cached_input_tokens: run.cached_input_tokens,
+    };
+    Details {
+        permission: (run.mode == RunMode::Ask).then_some(RunPermission::ReadOnly),
+        usage: usage_text(Some(&usage), run.cost_usd),
+    }
+}
+
+fn card(backend: &str, model: &str, effort: &str, details: Memo<Details>) -> AnyView {
+    let model = model.trim();
+    let name = model_name(backend, model);
     // The model's own id beside its name, unless the name is all it is.
     let names = if model.is_empty() || model == name {
         card_names(None, name)
     } else {
-        card_names(Some(name), model)
+        card_names(Some(name), model.to_string())
     };
-    let effort = match effort {
+    let effort = match effort_label(effort) {
         Some(effort) => card_line(
             SidebarIcon::Gauge,
             card_text(move || effort.clone(), false),
@@ -52,13 +124,12 @@ fn body(run: LiveRun) -> AnyView {
         ),
         None => Empty::new().into_any(),
     };
-    let allow_all =
-        move || permission.get() == Some(RunPermission::Work(perch_core::Approvals::Never));
+    let permission = move || details.with(|d| d.permission);
+    let allow_all = move || permission() == Some(RunPermission::Work(perch_core::Approvals::Never));
     let permission_line = card_line(
         SidebarIcon::Shield,
         Label::derived(move || {
-            permission
-                .get()
+            permission()
                 .map(|p| p.label())
                 .unwrap_or_default()
                 .to_string()
@@ -75,16 +146,18 @@ fn body(run: LiveRun) -> AnyView {
         }),
         "agent-permission",
     )
-    .style(move |s| s.apply_if(permission.get().is_none(), |s| s.hide()));
-    let usage = Memo::new(move |_| run.with(usage_text));
+    .style(move |s| s.apply_if(permission().is_none(), |s| s.hide()));
     let usage_line = card_line(
         SidebarIcon::Coins,
-        card_text(move || usage.get().unwrap_or_default(), false),
+        card_text(
+            move || details.with(|d| d.usage.clone().unwrap_or_default()),
+            false,
+        ),
         "agent-usage",
     )
-    .style(move |s| s.apply_if(usage.get().is_none(), |s| s.hide()));
+    .style(move |s| s.apply_if(details.with(|d| d.usage.is_none()), |s| s.hide()));
     Stack::vertical((
-        agent_avatar(backend, FACE),
+        agent_avatar(agent_backend(backend, model), FACE),
         names,
         effort,
         permission_line,
@@ -114,9 +187,9 @@ fn effort_label(effort: &str) -> Option<String> {
 
 /// "18.2k in · 2.1k out · 12.0k cached · $0.42": what the CLI has
 /// reported so far, nothing until it reports any.
-fn usage_text(run: &RunRecord) -> Option<String> {
+fn usage_text(usage: Option<&RunUsage>, cost_usd: Option<f64>) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(usage) = &run.usage {
+    if let Some(usage) = usage {
         for (tokens, what) in [
             (usage.input_tokens, "in"),
             (usage.output_tokens, "out"),
@@ -127,7 +200,7 @@ fn usage_text(run: &RunRecord) -> Option<String> {
             }
         }
     }
-    if let Some(cost) = run.cost_usd.filter(|c| *c > 0.0) {
+    if let Some(cost) = cost_usd.filter(|c| *c > 0.0) {
         parts.push(format!("${cost:.2}"));
     }
     (!parts.is_empty()).then(|| parts.join(" \u{00b7} "))
@@ -145,6 +218,7 @@ fn count(tokens: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use perch_core::RunRecord;
 
     #[test]
     fn effort_reads_as_the_picker_names_it() {
@@ -156,21 +230,19 @@ mod tests {
 
     #[test]
     fn usage_says_only_what_was_reported() {
-        let mut run = RunRecord::default();
-        assert_eq!(usage_text(&run), None);
-        run.usage = Some(perch_core::RunUsage {
+        assert_eq!(usage_text(None, None), None);
+        let mut usage = RunUsage {
             input_tokens: Some(18_234),
             output_tokens: Some(950),
             cached_input_tokens: Some(0),
-        });
+        };
         assert_eq!(
-            usage_text(&run).as_deref(),
+            usage_text(Some(&usage), None).as_deref(),
             Some("18.2k in \u{00b7} 950 out")
         );
-        run.cost_usd = Some(0.4213);
-        run.usage.as_mut().unwrap().cached_input_tokens = Some(1_400_000);
+        usage.cached_input_tokens = Some(1_400_000);
         assert_eq!(
-            usage_text(&run).as_deref(),
+            usage_text(Some(&usage), Some(0.4213)).as_deref(),
             Some("18.2k in \u{00b7} 950 out \u{00b7} 1.4M cached \u{00b7} $0.42")
         );
     }

@@ -4204,10 +4204,13 @@ fn local_message_view(
         ),
         None => (avatar, name),
     };
-    let byline = if let Some(width) = review_width {
-        cards::review_byline(app, state, &thread, name, after, actions, width)
+    let (avatar, byline) = if let Some(width) = review_width {
+        cards::review_byline(app, state, &thread, (avatar, name), after, actions, width)
     } else {
-        run_byline(app, backend.clone(), name, after, actions, active)
+        (
+            avatar,
+            run_byline(app, backend.clone(), name, after, actions, active),
+        )
     };
     let Some(run) = pending else {
         let frame = comment_frame(face, place, avatar, byline, content);
@@ -9244,6 +9247,7 @@ mod tests {
                     updated_at: at,
                 },
                 severity: perch_core::FindingSeverity::High,
+                primary_attempt_id: None,
                 attributions: vec![("claude-code".into(), "sonnet".into(), "xhigh".into())],
                 seen_in_reviews: Vec::new(),
                 backend: None,
@@ -9253,6 +9257,99 @@ mod tests {
                 other_reviews: Vec::new(),
             },
         );
+    }
+
+    #[test]
+    fn a_findings_reviewer_card_opens_on_the_name_and_avatar() {
+        use crate::ui::profile_card::tests::wait;
+
+        for face in [ThreadFace::Inline, ThreadFace::Card] {
+            let root = TestRoot::new();
+            let app = AppState::new();
+            let state = state_with_pull_request();
+            let mut thread = finding_thread("Check the lock.");
+            thread.messages[0].author = Author::Agent {
+                backend: "gemini".into(),
+                model: "gemini-4-neon".into(),
+            };
+            state.comment_threads.set(Arc::new(vec![thread.clone()]));
+            let (backend, _commands) = Backend::recording();
+            let view = messages_view(app, state, Rc::new(backend), thread.id.clone(), face)
+                .style(|s| s.width(600.0));
+            let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
+            harness.rebuild();
+            harness.paint();
+
+            let hover = |harness: &mut HeadlessHarness, trigger: &str| {
+                let at = find(harness.root_id(), trigger)
+                    .unwrap()
+                    .get_visual_rect_no_clip()
+                    .center();
+                harness.pointer_move(at.x, at.y);
+                wait(harness);
+                let card = find(harness.root_id(), "hover-card")
+                    .unwrap_or_else(|| panic!("{face:?}: no card under {trigger}"));
+                for detail in ["agent-logo:gemini", "Gemini Neon 4", "gemini-4-neon"] {
+                    assert!(find(card, detail).is_some(), "{face:?}: missing {detail}");
+                }
+                card
+            };
+
+            // The comment can arrive before the finding. Neither missing
+            // metadata nor another reviewer's attribution supplies effort.
+            let card = hover(&mut harness, "Gemini Neon 4");
+            assert!(!shown(&harness, "agent-effort"));
+            record_finding(app);
+            wait(&mut harness);
+            assert!(!shown(&harness, "agent-effort"));
+
+            let mut summary = app.review_finding_for_thread("item-1", &thread.id).unwrap();
+            summary.primary_attempt_id = Some("neon".into());
+            summary.backend = Some("gemini".into());
+            summary.model = Some("gemini-4-neon".into());
+            // The CLI can report a more specific id than the byline kept.
+            let reported = "gemini-4-neon-20261201";
+            summary
+                .attributions
+                .insert(0, ("gemini".into(), reported.into(), "xhigh".into()));
+            app.update_review_finding("item-1".into(), summary);
+            wait(&mut harness);
+            assert!(find(card, reported).is_some());
+            assert!(find(card, "XHigh effort").is_some());
+            assert!(!shown(&harness, "agent-usage"));
+            assert!(!shown(&harness, "agent-permission"));
+
+            // The same model ran twice. Show only this report's run.
+            for (attempt, tokens) in [("other", 999), ("neon", 255)] {
+                app.update_agent_run(&RunRecord {
+                    id: format!("run-{attempt}"),
+                    owner: perch_core::RunOwner::Review {
+                        item_id: "item-1".into(),
+                        reviewer_run_id: attempt.into(),
+                    },
+                    purpose: perch_core::RunPurpose::WorktreeReview,
+                    backend: "gemini".into(),
+                    model: reported.into(),
+                    status: RunStatus::Completed,
+                    usage: Some(perch_core::RunUsage {
+                        output_tokens: Some(tokens),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            wait(&mut harness);
+            assert!(find(card, "Read only").is_some());
+            assert!(find(card, "255 out").is_some());
+
+            harness.pointer_move(750.0, 350.0);
+            wait(&mut harness);
+            assert!(!shown(&harness, "hover-card"));
+            let card = hover(&mut harness, "agent-avatar");
+            for detail in ["XHigh effort", "Read only", "255 out"] {
+                assert!(find(card, detail).is_some(), "{face:?}: missing {detail}");
+            }
+        }
     }
 
     #[test]
@@ -11797,6 +11894,7 @@ mod tests {
                     updated_at: at,
                 },
                 severity: perch_core::FindingSeverity::High,
+                primary_attempt_id: None,
                 attributions: vec![
                     ("gemini".into(), "gemini-4-neon".into(), "xhigh".into()),
                     ("claude-code".into(), "opus".into(), "high".into()),
@@ -11907,6 +12005,7 @@ mod tests {
                     updated_at: at,
                 },
                 severity: perch_core::FindingSeverity::Medium,
+                primary_attempt_id: None,
                 attributions: vec![
                     ("claude-code".into(), "opus".into(), "high".into()),
                     ("gemini".into(), "gemini-4-neon".into(), "xhigh".into()),
@@ -12079,6 +12178,7 @@ mod tests {
                     updated_at: at,
                 },
                 severity: perch_core::FindingSeverity::High,
+                primary_attempt_id: None,
                 attributions: vec![
                     ("codex".into(), "gpt-6.3-astra".into(), "xhigh".into()),
                     ("gemini".into(), "gemini-4-neon".into(), "xhigh".into()),
