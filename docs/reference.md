@@ -1098,7 +1098,7 @@ popover. It shows how many commits your branch is ahead of the base and how
 many files have uncommitted changes. Opening it from details switches back to
 Conversation when needed and scrolls the form into view.
 
-![Pull request status showing nine uncommitted files and no commits past main](../website/img/guide/branch-status-light.png)
+![Pull request status showing one commit ahead of main, one uncommitted file, and Open pull request](../website/img/guide/branch-status-light.png)
 
 Click **Open pull request…** to prepare a PR, or a merge request on GitLab.
 With uncommitted files, the form selects **Commit N uncommitted files** by

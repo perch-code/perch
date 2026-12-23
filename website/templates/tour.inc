@@ -118,7 +118,7 @@
       <a class="tour-still" title="Open full screenshot" href="img/tour/agents-light.webp">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="img/tour/agents-dark.webp">
-          <img src="img/tour/agents-light.webp" width="2760" height="1760" loading="lazy" alt="Perch’s Agents settings show the executables and models for the four supported agents.">
+          <img src="img/tour/agents-light.webp" width="2760" height="1760" loading="lazy" alt="Perch’s Agents settings showing default models, Claude Code, and Codex configuration.">
         </picture>
       </a>
       <div class="tour-caption">
