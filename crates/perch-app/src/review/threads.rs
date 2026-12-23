@@ -1629,14 +1629,16 @@ pub(crate) fn agent_face(
     };
     let effort = Memo::new(move |_| effort());
     Stack::horizontal((
-        Label::derived(name).style(move |s| face(s).color(theme::fg())),
+        Label::derived(name)
+            .style(move |s| face(s).color(theme::fg()).min_width(0.0).text_ellipsis()),
         Label::derived(move || effort.get()).style(move |s| {
             face(s)
                 .color(theme::fg_subtle())
+                .flex_shrink(0.0_f32)
                 .apply_if(effort.with(String::is_empty), |s| s.hide())
         }),
     ))
-    .style(|s| s.items_center().gap(5.0))
+    .style(|s| s.items_center().gap(5.0).min_width(0.0))
 }
 
 fn declining(state: ReviewState) -> bool {

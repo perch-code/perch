@@ -527,44 +527,25 @@ fn writer(
         draft_writer::choice(app, state, writer)
     });
     let choose_id = item_id.clone();
-    let enabled = move || !state.issue_drafting.get() && !state.issue_closing.get();
     let stop_backend = backend.clone();
     let stop_id = item_id.clone();
-    Stack::horizontal((
-        draft_writer::picker(
-            app,
-            "close-as-issue-write-model",
-            selected,
-            move |choice| update_draft(app, &choose_id, |d| d.writer = Some(choice)),
-            enabled,
-        ),
-        action_button(
-            move || {
-                if state.issue_drafting.get() {
-                    return "Writing…".to_string();
-                }
-                format!("Write with {}", selected.get().0.label())
-            },
-            "close-as-issue-write",
-            false,
-            enabled,
-            move || {
-                state.issue_drafting.set(true);
-                state.issue_draft_error.set(None);
-                state.issue_draft_offer.set(None);
-                backend.write_issue_draft(&item_id, selected.get_untracked());
-            },
-        ),
-        action_button(
-            || "Stop".to_string(),
-            "close-as-issue-write-stop",
-            false,
-            || true,
-            move || stop_backend.stop_issue_draft(&stop_id),
-        )
-        .style(move |s| s.apply_if(!state.issue_drafting.get(), |s| s.hide())),
-    ))
-    .style(|s| s.items_center().gap(6.0))
+    draft_writer::Writer {
+        app,
+        debug: "close-as-issue-write",
+        selected,
+        writing: state.issue_drafting,
+    }
+    .view(
+        move || !state.issue_closing.get(),
+        move |choice| update_draft(app, &choose_id, |d| d.writer = Some(choice)),
+        move |choice| {
+            state.issue_drafting.set(true);
+            state.issue_draft_error.set(None);
+            state.issue_draft_offer.set(None);
+            backend.write_issue_draft(&item_id, choice);
+        },
+        move || stop_backend.stop_issue_draft(&stop_id),
+    )
 }
 
 /// An agent's issue waiting because the reader had typed: Replace takes
@@ -1047,7 +1028,9 @@ mod tests {
         click(&mut harness, "close-as-issue-cancel");
         unfold(app, state, "item-7");
         settle(&mut harness);
-        assert!(find(harness.root_id(), "Write with Codex").is_some());
+        let writer = named(harness.root_id(), "close-as-issue-write").unwrap();
+        assert!(find(writer, "Label: \"Sol 6.1\"").is_some());
+        assert!(find(writer, "Label: \"High\"").is_some());
         click(&mut harness, "close-as-issue-write");
         assert!(commands_of(&mut commands).iter().any(|c| matches!(
             c,
@@ -1060,7 +1043,8 @@ mod tests {
         state.item.set(Some(Arc::new(next)));
         unfold(app, state, "item-8");
         settle(&mut harness);
-        assert!(find(harness.root_id(), "Write with Claude").is_some());
+        let writer = named(harness.root_id(), "close-as-issue-write").unwrap();
+        assert!(find(writer, "Label: \"Sonnet\"").is_some());
         click(&mut harness, "close-as-issue-write");
         assert!(commands_of(&mut commands).iter().any(|c| matches!(
             c,
@@ -1081,7 +1065,9 @@ mod tests {
         let mut harness = HeadlessHarness::new_with_size(root, view, 900.0, 900.0);
         unfold(app, state, "item-7");
         settle(&mut harness);
-        assert!(find(harness.root_id(), "Write with Claude").is_some());
+        let writer = named(harness.root_id(), "close-as-issue-write").unwrap();
+        assert!(find(writer, "Write with").is_some());
+        assert!(find(writer, "Label: \"Opus\"").is_some());
 
         commands_of(&mut commands);
         click(&mut harness, "close-as-issue-write");
@@ -1090,7 +1076,7 @@ mod tests {
             c,
             Command::WriteIssueDraft { item_id, .. } if item_id == "item-7"
         )));
-        assert!(find(harness.root_id(), "Writing…").is_some());
+        assert!(find(harness.root_id(), "Writing with Opus…").is_some());
         click(&mut harness, "close-as-issue-submit");
         assert!(
             commands_of(&mut commands).is_empty(),
@@ -1219,6 +1205,7 @@ mod tests {
                 "close-as-issue-body",
                 "close-as-issue-comment",
                 "close-as-issue-write",
+                "close-as-issue-write-model",
                 "close-as-issue-cancel",
                 "close-as-issue-submit",
             ] {

@@ -344,9 +344,9 @@ To keep track of a bug from a GitHub PR or GitLab merge request you’re closing
 choose **Close as issue…**. Edit the proposed issue title and body and the
 closing comment. The body links back to the source with `Found in #12.`
 on GitHub or `Found in !12.` on GitLab. In the closing comment, `{issue}`
-becomes the new issue number. Choose a model and click **Write with Claude**
-or the corresponding button for your selected agent to draft the issue on the
-base branch. Perch asks before replacing your edits.
+becomes the new issue number. Click **Write with** to draft the issue on
+the base branch using the model shown on the button. Use the arrow to
+change the model or effort. Perch asks before replacing your edits.
 
 Choose **Open issue and close** to create the issue, comment on the PR, and
 close it. If the forge refuses the comment or close after creating the issue, Perch
@@ -1113,13 +1113,15 @@ default. Clear it to publish only the commits already on your branch.
   from an issue, the description includes `Closes #12` for issue 12.
   Starting from GitLab merge request 12 adds `Follow-up to !12`. You can mention
   people with `@` or insert file paths as inline code.
-- **Base** starts with the branch you worked from. You can choose another base branch.
-- Turn on **Draft** to open a draft PR or merge request. On Bitbucket Data
-  Center this requires version 8.18 or later.
-- Choose a model, then click the button named for its agent, such as
-  **Write with Codex**, to draft a title and description from a read-only inspection of the branch. Perch asks
-  before replacing your edits. **Stop** cancels the request. These runs stay
-  out of the item’s run history.
+- Click **Write with** above the title to draft the title and description
+  with the model shown on the button. Use the arrow to change the model or
+  effort. The agent inspects the branch in read-only mode. Perch asks before
+  replacing your edits. **Stop** cancels the request. These runs stay out
+  of the item’s run history.
+- Select **Open as draft** below the description to open a draft PR or merge
+  request. On Bitbucket Data Center this requires version 8.18 or later.
+- **Base** at the bottom of the form starts with the branch you worked from.
+  You can choose another base branch.
 
 ### Push the branch and open the PR
 

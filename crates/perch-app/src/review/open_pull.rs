@@ -16,15 +16,16 @@ use std::rc::Rc;
 use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
+use floem::style::{FlexWrap, LengthAuto};
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, TextInput};
 use perch_core::Item;
 
 use crate::backend::{Backend, OpenStep, PullRequestReadiness};
 use crate::icons::SidebarIcon;
-use crate::review::draft_writer;
 use crate::review::model::{AgentChoice, ReviewState};
 use crate::review::threads::{resizable_editor_box, resize_cursor_sheet, Grip};
 use crate::review::timeline::count_of;
+use crate::review::{cards, draft_writer};
 use crate::state::{AppState, Checked};
 use crate::theme;
 use crate::ui::menu::{Menu, MenuExt};
@@ -326,13 +327,7 @@ pub fn surface(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
     .style(|s| s.width_full())
 }
 
-/// One line: what the branch has, and the way into the form.
-fn folded(
-    app: AppState,
-    state: ReviewState,
-    backend: Rc<Backend>,
-    item_id: String,
-) -> impl IntoView {
+fn heading(state: ReviewState) -> impl IntoView {
     Stack::horizontal((
         sidebar_glyph(SidebarIcon::PullRequest, theme::fg_muted)
             .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32)),
@@ -345,6 +340,19 @@ fn folded(
                     .flex_shrink(0.0_f32)
             },
         ),
+    ))
+    .style(|s| s.items_center().gap(8.0).flex_shrink(0.0_f32))
+}
+
+/// One line: what the branch has, and the way into the form.
+fn folded(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    item_id: String,
+) -> impl IntoView {
+    Stack::horizontal((
+        heading(state),
         Label::derived(move || standing_text(state))
             .debug_name("open-pull-request-ahead")
             .style(|s| {
@@ -473,54 +481,53 @@ fn form(app: AppState, state: ReviewState, backend: Rc<Backend>, item_id: String
 
     let body = body_editor(app, state, backend.clone(), item_id.clone(), submit.clone());
 
-    let controls = {
-        let (item_id, submit) = (item_id.clone(), submit.clone());
-        let cancel_id = item_id.clone();
-        Stack::horizontal((
-            base_chip(app, state, item_id.clone()),
-            draft_box(app, state, item_id.clone()),
-            writer(app, state, backend.clone(), item_id.clone()),
-            Empty::new().style(|s| s.flex_grow(1.0_f32)),
-            action_button(
-                || "Cancel".to_string(),
-                "open-pull-request-cancel",
-                false,
-                move || !pending.get(),
-                move || fold(app, &cancel_id),
-            ),
-            action_button(
-                move || match state.pull_step.get() {
-                    Some(step) => step_label(step).to_string(),
-                    None => format!("Open {}", state.presentation().change_request_name()),
-                },
-                "open-pull-request-submit",
-                true,
-                move || can_submit.get(),
-                move || submit(),
-            ),
-        ))
+    let header = Stack::horizontal((heading(state), writer(app, state, backend, item_id.clone())))
         .style(|s| {
             s.width_full()
                 .items_center()
-                .gap(8.0)
-                .flex_wrap(floem::taffy::FlexWrap::Wrap)
-        })
-    };
+                .gap(12.0)
+                .flex_wrap(FlexWrap::Wrap)
+        });
+
+    let cancel_id = item_id.clone();
+    let controls = Stack::horizontal((
+        base_chip(app, state, item_id.clone()),
+        action_button(
+            || "Cancel".to_string(),
+            "open-pull-request-cancel",
+            false,
+            move || !pending.get(),
+            move || fold(app, &cancel_id),
+        )
+        .style(|s| s.margin_left(LengthAuto::Auto).border(0.0)),
+        action_button(
+            move || match state.pull_step.get() {
+                Some(step) => step_label(step).to_string(),
+                None => format!("Open {}", state.presentation().change_request_name()),
+            },
+            "open-pull-request-submit",
+            true,
+            move || can_submit.get(),
+            move || submit(),
+        ),
+    ))
+    .style(|s| {
+        s.width_full()
+            .items_center()
+            .gap(8.0)
+            .border_top(1.0)
+            .border_color(theme::border_muted())
+            .padding_top(12.0)
+    });
 
     let escape_id = item_id.clone();
     Stack::vertical((
-        Label::derived(move || format!("Open a {}", state.presentation().change_request_name()))
-            .style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .font_weight(theme::weight_emphasis())
-                    .color(theme::fg())
-                    .selectable(false)
-            }),
+        header,
         title_input,
         body,
-        commit_box(app, state, item_id.clone()),
+        options(app, state, item_id.clone()),
         notes(app, state, title, item_id.clone()),
-        offer(app, state, item_id.clone()),
+        offer(app, state, item_id),
         error_line(state),
         controls,
         resize_cursor_sheet(pull_body_grip(state)),
@@ -642,47 +649,29 @@ fn writer(
         draft_writer::choice(app, state, explicit)
     });
     let choose_id = item_id.clone();
-    let enabled = move || !state.describing.get() && state.pull_step.with(Option::is_none);
     let stop_backend = backend.clone();
     let stop_id = item_id.clone();
-    Stack::horizontal((
-        draft_writer::picker(
-            app,
-            "open-pull-request-write-model",
-            selected,
-            move |choice| update_draft(app, &choose_id, |draft| draft.writer = Some(choice)),
-            enabled,
-        ),
-        action_button(
-            move || {
-                if state.describing.get() {
-                    return "Writing…".to_string();
-                }
-                format!("Write with {}", selected.with(|choice| choice.0.label()))
-            },
-            "open-pull-request-write",
-            false,
-            enabled,
-            move || {
-                let Some(base) = base_of(app, state, &item_id) else {
-                    return;
-                };
-                state.describing.set(true);
-                state.description_error.set(None);
-                state.description_offer.set(None);
-                backend.write_pull_request_description(&item_id, &base, selected.get_untracked());
-            },
-        ),
-        action_button(
-            || "Stop".to_string(),
-            "open-pull-request-write-stop",
-            false,
-            || true,
-            move || stop_backend.stop_pull_request_description(&stop_id),
-        )
-        .style(move |s| s.apply_if(!state.describing.get(), |s| s.hide())),
-    ))
-    .style(|s| s.items_center().gap(6.0))
+    draft_writer::Writer {
+        app,
+        debug: "open-pull-request-write",
+        selected,
+        writing: state.describing,
+    }
+    .view(
+        move || state.pull_step.with(Option::is_none),
+        move |choice| update_draft(app, &choose_id, |draft| draft.writer = Some(choice)),
+        move |choice| {
+            let Some(base) = base_of(app, state, &item_id) else {
+                return;
+            };
+            state.describing.set(true);
+            state.description_error.set(None);
+            state.description_offer.set(None);
+            backend.write_pull_request_description(&item_id, &base, choice);
+        },
+        move || stop_backend.stop_pull_request_description(&stop_id),
+    )
+    .style(|s| s.margin_left(LengthAuto::Auto))
 }
 
 /// An agent's answer waiting because the reader had typed: Replace takes
@@ -696,6 +685,7 @@ fn offer(app: AppState, state: ReviewState, item_id: String) -> impl IntoView {
         .style(|s| {
             s.font_size(theme::TEXT_META)
                 .color(theme::fg())
+                .text_wrap()
                 .min_width(0.0)
                 .flex_grow(1.0_f32)
         }),
@@ -728,30 +718,45 @@ fn offer(app: AppState, state: ReviewState, item_id: String) -> impl IntoView {
     })
 }
 
-/// The base, picked from the repository's branches on GitHub.
+/// The branch name yields room to the actions. Hover for the full name.
 fn base_chip(app: AppState, state: ReviewState, item_id: String) -> impl IntoView {
     let label_id = item_id.clone();
+    let name = move || base_of(app, state, &label_id).unwrap_or_else(|| "Select branch".into());
     let menu = move || base_menu(app, state, item_id.clone());
+    let branch = Label::derived(name.clone()).style(|s| {
+        s.font_size(theme::TEXT_BADGE)
+            .font_weight(theme::weight_emphasis())
+            .color(theme::fg())
+            .min_width(0.0)
+            .text_ellipsis()
+            .selectable(false)
+    });
     Stack::horizontal((
-        Label::derived(move || {
-            base_of(app, state, &label_id)
-                .map(|base| format!("into {base}"))
-                .unwrap_or_else(|| "Base".to_string())
-        })
-        .style(|s| {
+        sidebar_glyph(SidebarIcon::Branch, theme::fg_muted).style(|s| {
+            s.size(13.0, 13.0)
+                .flex_shrink(0.0_f32)
+                .pointer_events_none()
+        }),
+        Label::new("Base").style(|s| {
             s.font_size(theme::TEXT_BADGE)
-                .color(theme::fg())
+                .color(theme::fg_muted())
                 .selectable(false)
                 .pointer_events_none()
-                .margin_right(5.0)
+                .flex_shrink(0.0_f32)
         }),
-        sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle)
-            .style(|s| s.size(9.0, 9.0).pointer_events_none()),
+        cards::tip_on_overflow(branch, name),
+        sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_muted).style(|s| {
+            s.size(11.0, 11.0)
+                .flex_shrink(0.0_f32)
+                .pointer_events_none()
+        }),
     ))
     .dropdown(menu)
     .style(|s| {
         clickable(s)
             .items_center()
+            .min_width(0.0)
+            .gap(5.0)
             .height(30.0)
             .padding_horiz(9.0)
             .background(theme::canvas())
@@ -801,18 +806,58 @@ fn base_pick(own: Option<&str>, picked: &str) -> Option<String> {
     (own != Some(picked)).then(|| picked.to_string())
 }
 
-fn draft_box(app: AppState, state: ReviewState, item_id: String) -> impl IntoView {
+fn uncommitted_files(count: u32) -> String {
+    count_of(count as usize, "uncommitted file", "uncommitted files")
+}
+
+/// Only show the options that apply to this worktree and forge.
+fn options(app: AppState, state: ReviewState, item_id: String) -> impl IntoView {
+    let dirty = Memo::new(move |_| ready(state).map_or(0, |r| r.dirty_files));
+    let supports_draft = move || state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE);
+    let commit = option_box(
+        app,
+        item_id.clone(),
+        move || format!("Commit {}", uncommitted_files(dirty.get())),
+        |draft| !draft.leave_uncommitted,
+        |draft| draft.leave_uncommitted = !draft.leave_uncommitted,
+    )
+    .debug_name("open-pull-request-commit")
+    .style(move |s| s.apply_if(dirty.get() == 0, |s| s.hide()));
+    let draft = option_box(
+        app,
+        item_id,
+        || "Open as draft".to_string(),
+        |draft| draft.draft,
+        |draft| draft.draft = !draft.draft,
+    )
+    .debug_name("open-pull-request-draft")
+    .style(move |s| s.apply_if(!supports_draft(), |s| s.hide()));
+    Stack::horizontal((commit, draft)).style(move |s| {
+        s.width_full()
+            .items_center()
+            .col_gap(20.0)
+            .row_gap(4.0)
+            .flex_wrap(FlexWrap::Wrap)
+            .apply_if(dirty.get() == 0 && !supports_draft(), |s| s.hide())
+    })
+}
+
+fn option_box(
+    app: AppState,
+    item_id: String,
+    label: impl Fn() -> String + 'static,
+    checked: fn(&PullRequestDraft) -> bool,
+    toggle: fn(&mut PullRequestDraft),
+) -> impl IntoView {
     let checked_id = item_id.clone();
-    let toggle_id = item_id.clone();
-    let toggle = move || update_draft(app, &toggle_id, |draft| draft.draft = !draft.draft);
-    let click = toggle.clone();
-    Stack::horizontal((
+    let toggle = move || update_draft(app, &item_id, toggle);
+    let row = Stack::horizontal((
         checkbox(
             move || {
-                let on = app
+                if app
                     .pull_request_drafts
-                    .with(|drafts| drafts.get(&checked_id).is_some_and(|d| d.draft));
-                if on {
+                    .with(|drafts| drafts.get(&checked_id).is_some_and(checked))
+                {
                     Checked::Full
                 } else {
                     Checked::Empty
@@ -820,66 +865,18 @@ fn draft_box(app: AppState, state: ReviewState, item_id: String) -> impl IntoVie
             },
             toggle.clone(),
         ),
-        Label::derived(|| "Draft".to_string()).style(|s| {
-            s.font_size(theme::TEXT_BADGE)
+        Label::derived(label).style(|s| {
+            s.font_size(theme::TEXT_META)
                 .color(theme::fg())
                 .selectable(false)
-                .margin_left(6.0)
         }),
-    ))
-    .on_event_stop(el::Click, move |_, _| click())
-    .style(move |s| {
-        clickable(s).items_center().apply_if(
-            !state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE),
-            |s| s.hide(),
-        )
+    ));
+    widgets::on_press(row, toggle).style(|s| {
+        s.items_center()
+            .gap(2.0)
+            .margin_left(-5.0)
+            .border_radius(theme::RADIUS)
     })
-    .debug_name("open-pull-request-draft")
-}
-
-/// Commit the uncommitted files first, ticked unless the reader unticks
-/// it. Only there when some files are uncommitted.
-fn commit_box(app: AppState, state: ReviewState, item_id: String) -> impl IntoView {
-    let dirty = move || ready(state).map_or(0, |r| r.dirty_files);
-    let checked_id = item_id.clone();
-    let toggle = move || {
-        update_draft(app, &item_id, |draft| {
-            draft.leave_uncommitted = !draft.leave_uncommitted
-        })
-    };
-    let click = toggle.clone();
-    Stack::horizontal((
-        checkbox(
-            move || {
-                let left = app
-                    .pull_request_drafts
-                    .with(|drafts| drafts.get(&checked_id).is_some_and(|d| d.leave_uncommitted));
-                if left {
-                    Checked::Empty
-                } else {
-                    Checked::Full
-                }
-            },
-            toggle,
-        ),
-        Label::derived(move || {
-            let files = count_of(dirty() as usize, "uncommitted file", "uncommitted files");
-            format!("Commit {files}")
-        })
-        .style(|s| {
-            s.font_size(theme::TEXT_BADGE)
-                .color(theme::fg())
-                .selectable(false)
-                .margin_left(6.0)
-        }),
-    ))
-    .on_event_stop(el::Click, move |_, _| click())
-    .style(move |s| {
-        clickable(s)
-            .items_center()
-            .apply_if(dirty() == 0, |s| s.hide())
-    })
-    .debug_name("open-pull-request-commit")
 }
 
 /// A warning that stops nothing, and the reason Open pull request is off.
@@ -892,15 +889,12 @@ fn notes(
     let dirty = Memo::new(move |_| {
         ready(state)
             .filter(|r| r.dirty_files > 0 && !commits_dirt(app, &item_id, r))
-            .map(|r| match r.dirty_files {
-                1 => format!(
-                    "1 file has uncommitted changes. It won't be in the {}.",
+            .map(|r| {
+                format!(
+                    "{} won't be in the {}.",
+                    uncommitted_files(r.dirty_files),
                     state.presentation().change_request_name()
-                ),
-                n => format!(
-                    "{n} files have uncommitted changes. They won't be in the {}.",
-                    state.presentation().change_request_name()
-                ),
+                )
             })
     });
     let refused = Memo::new(move |_| {
@@ -914,31 +908,42 @@ fn notes(
             .debug_name("open-pull-request-dirty")
             .style(move |s| {
                 s.font_size(theme::TEXT_META)
-                    .color(theme::draft_yellow())
+                    .text_wrap()
+                    .color(theme::alert_warning())
                     .apply_if(dirty.with(Option::is_none), |s| s.hide())
             }),
         Label::derived(move || refused.get().unwrap_or_default())
             .debug_name("open-pull-request-refusal")
             .style(move |s| {
                 s.font_size(theme::TEXT_META)
-                    .color(theme::fg_subtle())
+                    .text_wrap()
+                    .color(theme::fg_muted())
                     .apply_if(refused.with(Option::is_none), |s| s.hide())
             }),
     ))
-    .style(|s| s.flex_col().gap(4.0))
+    .style(move |s| {
+        s.flex_col().width_full().gap(4.0).apply_if(
+            dirty.with(Option::is_none) && refused.with(Option::is_none),
+            |s| s.hide(),
+        )
+    })
 }
 
 fn error_line(state: ReviewState) -> impl IntoView {
+    let error = Memo::new(move |_| {
+        state
+            .pull_error
+            .get()
+            .or_else(|| state.description_error.get())
+    });
     dyn_container(
-        move || {
-            state
-                .pull_error
-                .get()
-                .or_else(|| state.description_error.get())
-        },
+        move || error.get(),
         |message| widgets::error_line(message, "open-pull-request-error"),
     )
-    .style(|s| s.width_full())
+    .style(move |s| {
+        s.width_full()
+            .apply_if(error.with(Option::is_none), |s| s.hide())
+    })
 }
 
 #[cfg(test)]
@@ -1173,11 +1178,21 @@ mod tests {
         click(&mut harness, "open-pull-request-unfold");
         assert_eq!(draft_of(app, "item-7").title, "My title");
 
-        update_draft(app, "item-7", |d| {
-            d.draft = true;
-            d.base = Some("develop".into());
-        });
-        settle(&mut harness);
+        let draft = named(harness.root_id(), "open-pull-request-draft").unwrap();
+        draft.request_focus();
+        harness.rebuild();
+        harness.dispatch_event(crate::ui::tests::key(
+            Code::Space,
+            Key::Character(" ".into()),
+            Modifiers::empty(),
+        ));
+        assert!(draft_of(app, "item-7").draft);
+        state
+            .pull_bases
+            .set(Some(Ok(vec!["main".into(), "develop".into()])));
+        click(&mut harness, "open-pull-request-base");
+        click(&mut harness, "menu-row:develop");
+        assert_eq!(draft_of(app, "item-7").base.as_deref(), Some("develop"));
         commands_of(&mut commands);
         state.pull_readiness.set(Some(Ok(PullRequestReadiness {
             base: "develop".into(),
@@ -1197,6 +1212,12 @@ mod tests {
         );
         assert_eq!(state.pull_step.get_untracked(), Some(OpenStep::Checking));
         assert!(find(harness.root_id(), "Checking…").is_some());
+
+        // Neither half of the writer is available while submitting.
+        click(&mut harness, "open-pull-request-write-model");
+        assert!(!crate::ui::menu::is_open());
+        click(&mut harness, "open-pull-request-write");
+        assert!(!state.describing.get());
 
         // A second press while it runs sends nothing.
         click(&mut harness, "open-pull-request-submit");
@@ -1312,7 +1333,7 @@ mod tests {
         click(&mut harness, "open-pull-request-commit");
         assert!(find(
             harness.root_id(),
-            "4 files have uncommitted changes. They won't be in the pull request."
+            "4 uncommitted files won't be in the pull request."
         )
         .is_some());
         assert_eq!(refusal(app, state, "Title"), None);
@@ -1386,11 +1407,13 @@ mod tests {
         state.pull_readiness.set(Some(Ok(readiness(1))));
         settle(&mut ui);
         click(&mut ui, "open-pull-request-unfold");
-        let picker =
-            |ui: &HeadlessHarness| named(ui.root_id(), "open-pull-request-write-model").unwrap();
-        assert!(find(picker(&ui), "Label: \"Sonnet\"").is_some());
+        let writer = |ui: &HeadlessHarness| named(ui.root_id(), "open-pull-request-write").unwrap();
+        assert!(find(writer(&ui), "Label: \"Sonnet\"").is_some());
         let open_menu = |ui: &mut HeadlessHarness| {
-            let at = picker(ui).get_visual_rect_no_clip().center();
+            let at = named(ui.root_id(), "open-pull-request-write-model")
+                .unwrap()
+                .get_visual_rect_no_clip()
+                .center();
             ui.pointer_down(at.x, at.y);
             settle(ui);
             ui.pointer_up(1., 1.);
@@ -1404,30 +1427,61 @@ mod tests {
             ui.click(at.x, at.y);
             settle(ui);
         };
-        open_menu(&mut ui);
+        let arrow = named(ui.root_id(), "open-pull-request-write-model").unwrap();
+        arrow.request_focus();
+        ui.rebuild();
+        ui.dispatch_event(crate::ui::tests::key(
+            Code::ArrowDown,
+            Key::Named(NamedKey::ArrowDown),
+            Modifiers::empty(),
+        ));
+        settle(&mut ui);
         choose(&mut ui, "Codex");
         choose(&mut ui, "Sol 6.1");
         open_menu(&mut ui);
         choose(&mut ui, "Effort");
         choose(&mut ui, "High");
+        assert!(!state.describing.get());
+        assert!(commands_of(&mut commands)
+            .iter()
+            .all(|command| !matches!(command, Command::WritePullRequestDescription { .. })));
         assert_eq!(state.agent_last.get_untracked(), Some(last));
         assert!(draft_of(app, "other-item").writer.is_none());
         click(&mut ui, "open-pull-request-cancel");
         state.agent_last.set(None);
         click(&mut ui, "open-pull-request-unfold");
-        assert!(find(picker(&ui), "Label: \"Sol 6.1\"").is_some());
-        assert!(find(picker(&ui), "Label: \"High\"").is_some());
-        click(&mut ui, "open-pull-request-write");
+        assert!(find(writer(&ui), "Label: \"Sol 6.1\"").is_some());
+        assert!(find(writer(&ui), "Label: \"High\"").is_some());
+        writer(&ui).request_focus();
+        ui.rebuild();
+        ui.dispatch_event(crate::ui::tests::key(
+            Code::Enter,
+            Key::Named(NamedKey::Enter),
+            Modifiers::empty(),
+        ));
+        settle(&mut ui);
         assert!(commands_of(&mut commands).iter().any(|c| matches!(
             c, Command::WritePullRequestDescription {
                 item_id, base, backend: Cli::Codex, model, effort: Effort::High,
             } if item_id == "item-7" && base == "main" && model == "gpt-6.1-sol"
         )));
-        open_menu(&mut ui);
-        assert!(
-            !crate::ui::menu::is_open(),
-            "the writer is locked during generation"
+        assert!(named(ui.root_id(), "open-pull-request-write-model").is_none());
+        assert!(named(ui.root_id(), "open-pull-request-write").is_none());
+        assert!(find(ui.root_id(), "Writing with Sol 6.1…").is_some());
+        click(&mut ui, "open-pull-request-write-stop");
+        assert!(commands_of(&mut commands).iter().any(|c| matches!(
+            c, Command::StopPullRequestDescription { item_id } if item_id == "item-7"
+        )));
+        app.apply_with_review(
+            crate::backend::Event::PullRequestDescription {
+                item_id: "item-7".into(),
+                outcome: crate::backend::DescriptionOutcome::Stopped,
+            },
+            state,
         );
+        settle(&mut ui);
+        assert!(find(writer(&ui), "Label: \"High\"").is_some());
+        assert!(named(ui.root_id(), "open-pull-request-write-stop").is_none());
     }
 
     #[test]
@@ -1442,7 +1496,9 @@ mod tests {
         settle(&mut harness);
         click(&mut harness, "open-pull-request-unfold");
         assert!(!typed(app, "item-7"), "Perch's own fill is not typing");
-        assert!(find(harness.root_id(), "Write with Claude").is_some());
+        let writer = named(harness.root_id(), "open-pull-request-write").unwrap();
+        assert!(find(writer, "Write with").is_some());
+        assert!(find(writer, "Label: \"Opus\"").is_some());
 
         commands_of(&mut commands);
         click(&mut harness, "open-pull-request-write");
@@ -1452,7 +1508,7 @@ mod tests {
             Command::WritePullRequestDescription { item_id, base, .. }
                 if item_id == "item-7" && base == "main"
         )));
-        assert!(find(harness.root_id(), "Writing…").is_some());
+        assert!(find(harness.root_id(), "Writing with Opus…").is_some());
 
         app.apply_with_review(written("Agent title", "Agent body"), state);
         settle(&mut harness);
@@ -1502,32 +1558,58 @@ mod tests {
             let state = state_on(branch());
             let view = surface(app, state, Rc::new(Backend::detached()));
             let mut harness = HeadlessHarness::new_with_size(root, view, width, 700.0);
-            state.pull_readiness.set(Some(Ok(readiness(2))));
+            state.pull_readiness.set(Some(Ok(PullRequestReadiness {
+                dirty_files: 2,
+                ..readiness(2)
+            })));
             settle(&mut harness);
             click(&mut harness, "open-pull-request-unfold");
             let form = named(harness.root_id(), "open-pull-request").unwrap();
             let outer = harness.get_layout_rect(form);
-            for name in [
-                "open-pull-request-base",
-                "open-pull-request-draft",
-                "open-pull-request-write",
-                "open-pull-request-write-model",
-                "open-pull-request-cancel",
-                "open-pull-request-submit",
-                "open-pull-request-title",
-            ] {
-                let id = named(harness.root_id(), name).unwrap();
+            assert!(
+                outer.x1 <= width + 0.5,
+                "the form spills past {width}: {outer:?}"
+            );
+            let bounds = |name: &str| {
+                let id = named(form, &format!("open-pull-request-{name}")).unwrap();
                 let rect = id.get_visual_rect_no_clip();
                 assert!(
-                    outer.x1 <= width + 0.5,
-                    "the form spills past {width}: {outer:?}"
-                );
-                assert!(
-                    rect.x1 <= outer.x1 + 0.5,
+                    rect.x0 >= outer.x0 && rect.x1 <= outer.x1 + 0.5,
                     "{name} spills past {width}: {rect:?}"
                 );
                 assert!(rect.width() > 20.0, "{name} squeezed at {width}: {rect:?}");
-            }
+                rect
+            };
+            let title = bounds("title");
+            assert_eq!(bounds("write").x1, bounds("write-model").x0);
+            assert!(bounds("write").y1 <= title.y0);
+            assert_eq!(bounds("draft").center().y, bounds("commit").center().y);
+            let submit = bounds("submit");
+            assert_eq!(bounds("base").center().y, submit.center().y);
+            assert_eq!(bounds("cancel").center().y, submit.center().y);
+            assert_eq!(submit.x1, title.x1);
+
+            update_draft(app, "item-7", |d| {
+                d.base = Some(format!("release/{}", "long-name".repeat(12)));
+            });
+            state.describing.set(true);
+            settle(&mut harness);
+            assert!(bounds("write-stop").y1 <= title.y0);
+            assert!(bounds("base").x1 <= bounds("cancel").x0);
+            assert_eq!(bounds("submit"), submit);
+
+            let model = format!("custom/{}", "long-name".repeat(12));
+            app.agent.update(|a| a.codex.models.push(model.clone()));
+            state.agent_last.set(Some((
+                perch_agent::Backend::Codex,
+                model.clone(),
+                perch_agent::Effort::High,
+            )));
+            state.describing.set(false);
+            settle(&mut harness);
+            let label = find(form, &model).unwrap().get_visual_rect_no_clip();
+            assert!(label.x1 <= bounds("write").x1);
+            assert_eq!(bounds("write").x1, bounds("write-model").x0);
         }
     }
 
@@ -1657,10 +1739,9 @@ mod tests {
         );
         state.pull_readiness.set(Some(Ok(readiness(1))));
         settle(&mut ui);
-        let picker =
-            |ui: &HeadlessHarness| named(ui.root_id(), "open-pull-request-write-model").unwrap();
-        assert!(find(picker(&ui), "Label: \"Sol 6.1\"").is_some());
-        assert!(find(picker(&ui), "Label: \"High\"").is_some());
+        let writer = |ui: &HeadlessHarness| named(ui.root_id(), "open-pull-request-write").unwrap();
+        assert!(find(writer(&ui), "Label: \"Sol 6.1\"").is_some());
+        assert!(find(writer(&ui), "Label: \"High\"").is_some());
 
         // Narrowing efforts clamps the displayed and dispatched effort immediately.
         app.agent.update(|agent| {
@@ -1670,7 +1751,7 @@ mod tests {
                 .insert("gpt-6.1-sol".into(), vec!["low".into(), "medium".into()]);
         });
         settle(&mut ui);
-        assert!(find(picker(&ui), "Label: \"Medium\"").is_some());
+        assert!(find(writer(&ui), "Label: \"Medium\"").is_some());
         click(&mut ui, "open-pull-request-write");
         assert!(commands_of(&mut commands).iter().any(|c| matches!(
             c,
@@ -1687,14 +1768,14 @@ mod tests {
         // Removing the saved writer's model falls back to agent_last, then defaults.
         app.agent.update(|agent| agent.codex.models.clear());
         settle(&mut ui);
-        assert!(find(picker(&ui), "Label: \"Sonnet\"").is_some());
-        assert!(find(picker(&ui), "Label: \"Low\"").is_some());
+        assert!(find(writer(&ui), "Label: \"Sonnet\"").is_some());
+        assert!(find(writer(&ui), "Label: \"Low\"").is_some());
 
         state
             .agent_last
             .set(Some((Cli::Codex, "missing-model".into(), Effort::Ultra)));
         settle(&mut ui);
-        assert!(find(picker(&ui), "Label: \"Opus\"").is_some());
+        assert!(find(writer(&ui), "Label: \"Opus\"").is_some());
         click(&mut ui, "open-pull-request-write");
         assert!(commands_of(&mut commands).iter().any(|c| matches!(
             c,

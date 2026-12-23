@@ -510,11 +510,10 @@ settings. For other summaries, Claude Code gets no tools. Codex and Gemini
 keep sandboxing enabled for summaries even when you turn it off for
 interactive runs. OpenCode uses its read-only tool permissions.
 
-To draft a PR or issue, choose the model and effort beside the drafting
-button. The button names the selected agent, for example **Write with Codex**.
-The picker starts with the model and effort you last used to ask an agent in
-that review, or your default agent settings on first use. Your choice applies
-to that draft.
+The **Write with** button on a PR or issue draft shows the selected model
+and effort. Use its arrow to change them without starting a run. The picker
+starts with the model and effort you last used to ask an agent in that review,
+or your default agent settings on first use. Your choice applies to that draft.
 
 For example, to use a model served by your company’s OpenCode gateway, use
 its ID from `opencode models` and enable your existing OpenCode configuration.
