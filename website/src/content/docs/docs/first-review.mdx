@@ -1,0 +1,59 @@
+---
+title: Review your first pull request
+description: Read a diff, follow a changed function to its callers, and send feedback to the author.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+## Open a pull request
+
+Press `Cmd-O` (`Ctrl-O` on Linux) and paste a pull request or GitLab merge
+request URL. If you’ve selected a repository in **Browse**, you can enter
+`#57` for a GitHub pull request or `!57` for a GitLab merge request.
+See [Open an item by URL or number](/docs/inbox/#open-an-item-by-url-or-number)
+for other ways to specify a change.
+
+You can also open a change from [Inbox](/docs/inbox/) on GitHub and GitLab, or
+from **Browse → Review requested** on any forge. In **Conversation**, read
+the description, timeline, and review threads.
+
+## Read the diff
+
+Click **Code** and pick a changed file. Press `Cmd-P` (`Ctrl-P` on Linux)
+to open any file on the branch.
+
+<Screenshot name="review" alt="Code view with a Rust diff, the file tree on the right, and the callers of start_compaction_job below the diff" />
+
+## Follow a symbol
+
+Hover over a name to see its signature and documentation. To see where a
+changed function is used, right-click it and choose **Show Call Hierarchy**.
+
+Expand a caller in the panel below the diff, or switch to **Callees**.
+**Go to Definition** (`F12`) also works in dependencies. See
+[Code navigation](/docs/code-navigation/) for references, implementations, and
+keyboard shortcuts.
+
+:::tip[If nothing opens]
+Check the status bar. Try **Go to Definition** again to install a missing
+language server, or choose **Trust and start** if you trust the checkout.
+:::
+
+## Ask an agent
+
+This step is optional. Click **+** beside a line or **Ask about this** on a
+comment. Choose a [signed-in agent](/docs/install/#tools) and ask your question.
+You can choose a different model for a second opinion in the same thread.
+
+<Screenshot name="ask" alt="The model picker in a line comment with Opus selected in the Claude submenu" />
+
+## Post your review
+
+To leave a line comment for the author, choose the repository’s forge in the
+dropdown, such as **GitLab**. Perch marks the comment **Draft** and saves it
+locally, even offline or across restarts.
+
+Click **Review**, open **Your review**, check your drafts, and choose an
+available verdict. You can also [ask agents to review the diff](/docs/worktree-reviews/)
+before posting. See [Posting and drafts](/docs/posting/#offline-review-drafts)
+for how your forge publishes the review.

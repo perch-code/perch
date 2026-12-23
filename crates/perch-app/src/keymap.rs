@@ -721,29 +721,22 @@ mod tests {
         }
     }
 
-    /// docs/reference.md's Keyboard shortcuts has a row for every action,
+    /// The keyboard shortcuts page has a row for every action,
     /// in Settings' order, with its defaults as config.toml writes them,
     /// and an example Perch reads with no warning.
     #[test]
     fn the_reference_lists_every_action_with_its_defaults() {
-        let reference = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/reference.md"
-        ));
-        let section = reference
-            .split("\n## Keyboard shortcuts\n")
-            .nth(1)
-            .expect("docs/reference.md has a Keyboard shortcuts section");
-        let section = section.split("\n## ").next().unwrap();
-        let example = section
+        let shortcuts =
+            include_str!("../../../website/src/content/docs/docs/keyboard-shortcuts.md");
+        let example = shortcuts
             .split("```toml\n[keybindings]\n")
             .nth(1)
             .and_then(|rest| rest.split("```").next())
-            .expect("the section has an example");
+            .expect("the page has an example");
         let keymap = with_bindings(example);
         assert_eq!(keymap.keys(Action::Pin), &[]);
         assert_eq!(keymap.keys(Action::Refresh).len(), 2);
-        let rows: Vec<(&str, String)> = section
+        let rows: Vec<(&str, String)> = shortcuts
             .lines()
             .filter_map(|line| {
                 let mut cells = line.strip_prefix("| `")?.split(" | ");

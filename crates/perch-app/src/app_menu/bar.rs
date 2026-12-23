@@ -26,8 +26,7 @@ use crate::windows::Focused;
 
 use super::chosen::{self, Command, To};
 
-/// The Field Guide, for Help.
-const GUIDE_URL: &str = "https://perch.chat/guide/";
+const DOCS_URL: &str = "https://perch.chat/docs/";
 
 /// The menus, in the bar's order after Perch's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -899,8 +898,8 @@ fn inbox_rows(menu: Menu, shown: Option<&Focused>, open: Option<&perch_core::Ite
 
 fn help() -> Menu {
     Menu::new()
-        .item("Perch Field Guide", |item| {
-            item.action(|| crate::ui::widgets::open_in_browser(GUIDE_URL))
+        .item("Perch Documentation", |item| {
+            item.action(|| crate::ui::widgets::open_in_browser(DOCS_URL))
         })
         .item("Keyboard Shortcuts", |item| {
             item.action(|| crate::windows::show_settings_at(Some(Section::KeyboardShortcuts)))
@@ -1022,7 +1021,7 @@ mod tests {
         assert_eq!(
             rows(&menu(Title::Help, None)),
             [
-                "Perch Field Guide",
+                "Perch Documentation",
                 "Keyboard Shortcuts",
                 "—",
                 "Send Feedback…",

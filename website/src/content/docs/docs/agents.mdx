@@ -1,0 +1,386 @@
+---
+title: Agent sandbox and approvals
+description: Choose whether an agent can read or edit your checkout and who can approve a command that needs more access.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+Choose **Ask** for a question about the code, **Work** to let an agent edit
+your branch, or **Review** to check a diff for bugs. Perch runs the agent CLI
+on the machine with your checkout. See [Agent context and history](/docs/agent-context/)
+for what goes into its prompt.
+
+## Asking questions and managing runs
+
+Click `+` beside a line, choose a model, and ask your question. Pick a different
+model for a follow-up or start another thread on the same line.
+
+When the model supports faster responses, open **Speed** in the model picker
+and choose **Fast** or **Ultrafast**. **Default** uses the provider's usual speed.
+Speed and reasoning effort can be set independently. Faster tiers can cost more.
+The settings and reviewer model lists show the speed in parentheses.
+
+<Screenshot name="ask" alt="Line comment with the model picker open to the Claude submenu" />
+
+**Ask** reads the code. On removed lines it reads the old version. On your own
+branch, [Work](#work-mode) can edit files. Your conversation stays in Perch until
+you [post a reply to the forge](/docs/posting/#choose-who-gets-your-message).
+
+### Finding an agent run
+
+While an agent runs on the open item, an activity strip sits beneath the
+document on both Conversation and Code without disturbing the Files or Search
+drawer. Click it to expand grouped **Activity** (reads and searches collapsed
+into expandable rows, with errors surfaced immediately) or switch to **Full
+log** to see individual tool calls and the agent’s narration alongside the
+request, response, and usage. Claude reviews show commands as they run. Some
+narration arrives when Claude finishes and appears beside the relevant call.
+The filter searches loaded commands, paths, and messages. Choose **Load earlier
+activity** to include older entries.
+
+An expanded log stays open after the run finishes
+until you fold it. A collapsed strip disappears once the item is idle. Use the
+picker on the bar to switch among concurrent or queued runs, and stop or cancel
+runs directly from the panel.
+
+Press `Cmd-Shift-A` or open the Agents button in the top bar to see runs across
+all items. An amber dot means a run needs your answer. Active runs appear first.
+The clock on the right shows how long a run has been active or how recently it
+finished. Hover over a shortened prompt to read the rest.
+
+Choose the open item's number or **This worktree** to see only its runs and
+reviews. **All items** also shows active runs and up to 15 recent completions
+elsewhere. Use Left and Right to switch scopes, Up and Down to select a run,
+Enter to open it, and Escape to dismiss the list.
+
+Click the repository and number (or worktree name) in the window bar to open
+the item’s details popover on either tab.
+**View** in a completion notice and **Full log** in Review also open a run.
+Switching items leaves it running.
+
+Each agent has its own concurrency limit and starts queued runs in order. By
+default, each agent runs up to four at a time. A queued run for one agent never
+holds back other agents.
+Stopping a run ends its processes. Quitting the local engine ends the runs it
+owns. After an unexpected exit, unfinished runs appear as **Interrupted**. You
+can retry them yourself.
+
+### Agent CLI settings
+
+Perch finds installed agent CLIs automatically. Set only the options you want to
+change.
+
+```toml
+[agent]
+binary = "claude"
+model = "opus"
+effort = "high"                # Claude Code default: low | medium | high | xhigh | max | ultra
+models = ["fable", "opus", "sonnet", "haiku"]
+max_concurrent_runs = 4
+sandbox = true
+
+[agent.codex]
+binary = "codex"
+effort = "high"
+models = ["gpt-6-astra"]       # omit to use Codex's own model catalog
+max_concurrent_runs = 4
+sandbox = true
+
+[agent.gemini]
+binary = "agy"
+effort = "high"
+models = ["gemini-4-carbon"]   # omit to use agy's own model catalog
+max_concurrent_runs = 4
+sandbox = true
+
+[agent.opencode]
+binary = "opencode"           # omit models to use OpenCode's provider/model catalog
+effort = "high"
+max_concurrent_runs = 4
+```
+
+If your configured model is a Claude model and Claude Code is missing, Perch
+uses `gpt-6.1-sol` at the same effort if Codex offers it. If you have only
+Gemini or only OpenCode, Perch uses that CLI’s first model.
+
+For OpenCode, [sign in to your model provider](/docs/configuration/#opencode).
+If you run frequent PR reviews with Gemini, use `GEMINI_API_KEY` or
+`GOOGLE_API_KEY` for `agy` instead of your personal subscription.
+
+`perch --agents [limit]` prints active runs and retained history without
+launching an agent. `perch --ask owner/repo#N path:start-end "question"`
+asks a question from a terminal. Omit the line range to ask about the whole
+item, or add `--print-prompt` to see the prompt without running an agent.
+You can also pass a full item URL. On GitLab, use `host/group/project#12`
+for the issue or `'host/group/project!12'` for the merge request, including
+any subgroups. To print a reviewed file, pass a PR or merge request to
+`perch --dump-file`, for example `perch --dump-file 'gitlab.example/team/app!12' src/lib.rs`.
+
+## Read-only sandbox and untrusted text
+
+A PR description, comment, or file can contain instructions written for an
+agent. Perch treats this material as untrusted and limits the tools available
+during an Ask run.
+
+- **Tools.** Claude Code may read and search files with `Read`, `Glob`, `Grep`,
+  and `LS`. It can use `Bash` for `git diff`, `git log`, `git show`, and
+  `git blame`. Perch explicitly denies `Edit`, `Write`, `MultiEdit`,
+  `NotebookEdit`, `WebFetch`, and `WebSearch`. Other unapproved tools are
+  refused and show up in the activity log. Codex runs under a read-only
+  permission profile: it can read files and write nothing.
+- **Private folders (macOS).** Ask runs, reviews, and verifiers by Claude Code
+  and Codex cannot read Desktop, Documents, Downloads, Movies, Music, Pictures,
+  iCloud Drive and other cloud storage, or other apps’ data, so macOS does not
+  ask you to let Perch into them. A folder stays readable when it holds the
+  repository, its Git directories, or a directory Perch shares with the run.
+  Work runs keep access to these folders.
+- **Shell commands.** By default, Claude’s and Gemini’s (`agy`) sandboxes block
+  network access and file writes, including writes inside the worktree. If the
+  sandbox cannot start, the run stops. Perch does not retry outside it. See
+  [Without the agent sandbox](#without-the-agent-sandbox) for the optional
+  setting.
+- **Settings.** For Ask, Claude Code uses `~/.claude/settings.json` and skips
+  the repository’s `.claude/settings*.json`, `.mcp.json`, and MCP servers.
+  Claude reviews also use `--safe-mode`. Codex treats the checkout as
+  untrusted, skips `.codex/` settings, hooks, and rules, and runs without
+  `~/.codex/config.toml`, plugins, or hooks.
+- **Credentials.** Perch always removes `GITHUB_TOKEN`, `GH_TOKEN`,
+  `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `PERCH_GIT_TOKEN`, and every variable named in a forge
+  account’s `auth.token_env` from the agent environment. By default it also
+  removes variables ending in `_TOKEN`, `_SECRET`, `_KEY`, `_APIKEY`,
+  `_PASSWORD`, `_PASSWD`, `_PASS`, `_PAT`, `_CREDENTIAL`, or `_CREDENTIALS`.
+  Built-in exceptions for CLI sign-in include `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
+  `CODEX_API_KEY`, `GEMINI_API_KEY`, and `GOOGLE_API_KEY`. OpenCode also
+  receives `OPENCODE_API_KEY`. For a gateway, use `env_passthrough` to
+  forward a named variable or `env_commands` to retrieve a value on demand.
+  The forge credential exclusions apply to both.
+  [Agent gateway configuration](/docs/configuration/#summary-provider-and-corporate-ai-gateways)
+- **Quoted text.** Perch strips HTML tags and comments, link titles, image alt
+  text, and invisible formatting characters from quoted material. It places the
+  visible text between `[BEGIN untrusted text: …]` and `[END untrusted text]`,
+  neutralizes lookalike markers inside the quote, and puts your question last.
+  It cleans the supporting files under `context/` the same way.
+- **Links.** Hover to see a destination. Clicking a web link opens HTTP or
+  HTTPS in your browser. Clicking a [worktree file](/docs/code-navigation/#links-to-code) opens it in
+  Code.
+
+These controls limit writes and tool use. An agent can still read files
+accessible to your account outside the worktree, other than the private
+folders above on macOS. The CLIs may also read
+instructions in `CLAUDE.md`, `AGENTS.md`, and your user settings.
+
+## Without the agent sandbox
+
+Claude Code’s, Codex’s, and Gemini’s (`agy`) sandboxes are on by default and
+can be toggled independently per agent. If you use a separate machine as your
+security boundary, such as a disposable VM or container, each agent’s card
+under **Settings → Agents** has its own **Sandbox** toggle (`[agent] sandbox =
+false` for Claude Code, `[agent.codex] sandbox = false` for Codex, and
+`[agent.gemini] sandbox = false` for Gemini). Perch only disables a sandbox
+when you choose to do so. Turning an agent’s sandbox off changes the following
+behavior for that agent alone. Automatic description summaries always use a
+private working directory and keep their provider's summary restrictions.
+
+With the Claude Code or Codex sandbox enabled, Perch denies shell reads of
+its credentials, config, database and backups, and the gh and glab credential
+directories. Claude Code also receives file-tool deny rules for those paths.
+Disabling the sandbox gives permitted shell commands access to files readable
+by your account.
+
+- **Claude Code (`[agent] sandbox = false`):**
+  - The Linux host check for `bwrap` and `socat` reads **Off**. Claude starts
+    with `sandbox.enabled` set to false.
+  - Ask runs, native reviews, and verifiers keep their tool restrictions.
+    Allowed read commands run with your account’s permissions and network
+    access. Perch denies Git’s `--output` option.
+  - Work still restricts its editing tools to allowed paths and checks Git
+    metadata when a run starts and ends. A shell command you approve can write
+    anywhere your account can and reach any host. **Ask me** sends command
+    requests to you, **Auto-review** asks Claude’s reviewer first, and **Allow
+    all** approves them automatically. The repository commit grant applies to
+    eligible Git commits.
+  - Perch turns shell allow rules in your Claude settings into ask rules. This
+    includes project and local settings for trusted Work runs, including the
+    main checkout’s settings for a linked worktree. An unreadable settings file
+    makes every command require approval. Ask runs and reviews refuse commands
+    that need approval. A broad rule such as `Bash(git *)` can therefore make
+    Git commands unavailable to them.
+- **Gemini (`[agent.gemini] sandbox = false`):**
+  - The Linux host check for Gemini’s sandbox reads **Off**.
+  - Ask runs, native reviews, and verifiers start with `enableTerminalSandbox`
+    false and `toolPermission` set to `request-review`. File-editing tools
+    (`write_file(*)`), web reads, and MCP tools stay denied, while read-only
+    Git commands (`git diff`, `git log`, `git show`, `git blame`, `git status`,
+    `git rev-parse`, `git merge-base`, `git ls-files`, `git grep`,
+    `git ls-tree`, `git cat-file`, both directly and with `-C <cwd>`) and basic
+    inspection commands (`ls`, `cat`, `head`, `tail`, `wc`, `echo`, `pwd`,
+    `grep`) are allowed. Because `agy`’s `command(...)` rules match literal
+    space-separated prefixes, Perch denies `--output` immediately after the Git
+    subcommand (`git diff --output ...`) but cannot block `--output=<path>` or
+    `--output` after other flags — so as with Claude Code, there is no OS write
+    or network boundary beneath the allowed commands.
+  - Gemini Work runs always use ACP without a sandbox. Gemini sends every
+    command to Perch for approval.
+- **Codex (`[agent.codex] sandbox = false`):**
+  - Ask runs, native reviews, and verifiers use `danger-full-access`. Because
+    Codex has no shell command allowlist, read-only runs (`approval_policy =
+    "never"`) run with full shell access.
+  - Work runs use `danger-full-access` with `approvalPolicy = "untrusted"`, so
+    untrusted commands still ask for approval.
+
+OpenCode has no OS sandbox (Perch restricts it through ACP tool permissions).
+
+## Work mode
+
+Choose the access level beside the model’s effort setting. **Read only** asks a
+question. On your own worktree or a PR you opened, you can also choose a
+[Work permission level](#approve-commands-and-set-repository-permissions) to let the agent edit. Other people’s PRs,
+issues, and saved review snapshots are read-only.
+
+On an issue, choose **New branch** and click **Start work** to prepare an
+editable worktree (`perch/issue-<n>`). Perch puts the issue number, title,
+link, description, any selected lines, and your message into the new message
+box. Edit or send it there. The next question on the issue opens in Ask.
+
+Perch remembers your choice for new questions on each item. On first use, a
+Perch-created worktree defaults to Work and other items to Ask. A follow-up uses
+the previous run’s mode. Switching between Ask and Work, or changing agents,
+starts a new session with the thread included.
+
+Work lets an agent edit project files and run commands in the worktree. The
+[rules for credentials and untrusted text](#read-only-sandbox-and-untrusted-text)
+still apply. Commands that need more access follow your
+[approval settings](#approve-commands-and-set-repository-permissions).
+
+- **Claude Code** can edit worktree files with `Edit`, `Write`, `MultiEdit`,
+  and `NotebookEdit`. Its sandbox allows writes in the worktree, the temporary
+  directory, and paths under `[repo.work] write`. It protects `.git`,
+  `.claude`, `.codex`, `.mcp.json`, and the Git metadata of a linked worktree.
+  By default, this stops `git commit`. Hosts in `[repo.work] network` are
+  reachable without another prompt. Perch handles permission requests over
+  standard input with `--input-format stream-json` and
+  `--permission-prompt-tool stdio`.
+- **Codex** runs through `codex app-server` with plugins, apps, hooks, and
+  configured MCP servers disabled. Its permissions allow reading files and
+  writing in the worktree, temporary directory, and configured write paths. The
+  same protected paths stay read-only. Network access requires permission.
+  Codex can make a plain `git commit`, but cannot change Git configuration or
+  hooks, or push.
+
+Perch removes configured forge token variables from the agents’ environments.
+One Work run can edit a worktree at
+a time. Another Work run waits without using an agent slot. Ask runs can
+continue alongside it.
+
+On Linux, Claude Code needs `bwrap` and `socat` on `PATH` for its sandbox, and
+Gemini (`agy`) needs unprivileged user namespaces with `sethostname` allowed
+for its `sbox` terminal sandbox. If a required capability is missing (for
+example under a Podman or Docker seccomp profile that blocks `sethostname`),
+runs for that agent refuse to start with its sandbox enabled.
+
+Perch checks nested Git repositories before and after a Work run. It fails the
+run and names the path if a new `.git` appears or an existing repository’s
+configuration, hooks, or Git directory changes. The check includes `.GIT`,
+`config.worktree`, `commondir`, and `gitdir`. It permits a submodule declared
+before the run whose Git file points into the repository’s `modules/`
+directory.
+
+The scan skips `node_modules`, `target`, `.venv`, and `venv`. It reads regular
+files, stays inside the worktree, and fails a run that exceeds its limit of
+200,000 directories and nested hooks.
+
+## Approve commands and set repository permissions
+
+The default, `[work] approvals = "auto"`, lets the CLI’s automatic reviewer
+decide requests first. Claude uses auto permission mode and Codex uses
+`auto_review`. The run’s activity shows the decision or which command ran
+outside the sandbox. If the reviewer defers, you get a request. Claude models
+with auto-review include Fable, Opus, and Sonnet (checked with Claude Code
+2.1.280). With Haiku, Gemini, and OpenCode, **Auto-review** works like
+**Ask me**.
+
+Set `approvals = "ask"` to decide each request yourself. A repository’s
+`[repo.work] approvals` overrides the global setting. Only the repository
+setting accepts `"never"`, which approves requests without asking and records
+each one in the run. The run still starts with its normal sandbox and protected
+paths.
+
+The access picker beside the model sets the default for new runs on this item
+until you quit. It starts with your configured level. Choosing **Read only**
+preserves your previous Work level for next time.
+
+To change a running Work agent’s permissions, open the shield beside **Stop**
+and choose **Ask me**, **Auto-review**, or **Allow all**. The change lasts for
+that run only. **Allow all** approves every waiting request for the run and
+answers new ones until you switch back or the run ends. It saves no repository
+grant. The run’s activity records each change.
+
+Switching the automatic reviewer on or off in Claude Code or Codex requires
+a CLI that supports live changes. Perch shows a notice if the CLI rejects
+the change. Switching to or from **Read only** requires a new run.
+
+When a run needs your decision, a card in the thread shows what the agent
+wants to do and its reason, if supplied. **Allow once** approves just this
+request. **Deny** tells the agent "The reader said no." The run continues.
+
+Open **More options** to see two other choices. Opening or dismissing the
+menu leaves the request pending.
+
+- **Allow this exact command** approves the command now and remembers it
+  for every run in this repository. The entire command must match, including
+  its arguments. For other requests, the menu names the permission you can
+  save for a host, path, or tool.
+- **Allow all requests** applies to this run only. It approves every pending
+  request and any new ones until you switch back or the run ends. It saves
+  no repository permission.
+
+An unanswered request expires after 15 minutes in the app or eight hours under
+`perchd`. Change the limit with `[work] approval_timeout_mins`. The engine
+keeps the request even if a window closes. Answer from any connected window.
+The first answer settles it for all windows. Ending the run clears pending
+requests. The activity log records the request and decision.
+
+To revoke a saved permission, open **Work may** in the item’s summary and
+click × beside the permission.
+The change applies to the next request. Perch keeps these permissions separate
+from the agent CLI’s own settings.
+
+**Commit permission.** By default, Perch tells Work to commit only when you
+ask. For plain `git add`, `git commit`, and `git tag` commands, the menu
+offers **Allow git add, commit and tag**. This permission covers all three
+in this repository. Commands with options that change configuration, run another
+program, or sign a commit need a separate decision. Examples include `-c`,
+`-C`, `-S`, `--exec`, and `--template`. The grant does not allow pushing.
+
+Later Claude Code Work runs can write the Git objects and refs needed for a
+commit. Git configuration, hooks, submodule repositories, and other worktrees
+remain protected. On Linux, a linked worktree gets its own Git directory plus
+`objects/`, `refs/`, and `logs/`. A normal commit there can succeed with a
+warning about locking `packed-refs`. An operation that needs to rewrite that
+file, such as deleting a packed branch, fails inside the sandbox.
+
+Claude Code and Codex still ask before running Git *outside* their sandbox, even
+with the commit grant. Gemini can use the grant for ordinary commits after Perch
+checks the worktree. Hooks, a new or changed nested repository, or an incomplete
+scan require a separate decision.
+
+**Nested repositories.** Work runs cannot create a nested `.git` in the
+worktree. Codex also cannot read one there. Use the temporary directory if the
+task needs its own repository. Linked worktrees of the same repository,
+including `.claude/worktrees/`, are recognized separately. Perch’s own Git
+status and diff check a submodule’s commit, not edits inside it. A submodule
+containing a `.git` directory prevents Perch from resetting or removing its
+worktree.
+
+**Repository settings.** Set `[repo.work] trust = true` only for repositories
+whose agent configuration you trust to run as your user. Claude Code then loads
+project and local settings and `.mcp.json`. Codex loads the checkout’s
+`.codex/` configuration. This setting applies to Work. Ask runs and reviews
+keep repository configuration disabled.
+
+Before and after each Work run, Perch saves the files as commits under
+`refs/perch/runs/<run>/`. This leaves your checkout, Git index, and `HEAD`
+alone. Click the run’s file count to see **What the run changed** in Code.
+**Last run** shows the latest Work run with changes and skips empty runs.
+Deleting the thread or item removes its saved refs.

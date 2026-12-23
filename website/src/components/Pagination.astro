@@ -1,0 +1,10 @@
+---
+const { prev, next } = Astro.locals.starlightRoute.pagination;
+---
+
+{(prev || next) && (
+  <nav class="pager" aria-label="Pages" data-pagefind-ignore>
+    {prev && <a rel="prev" href={prev.href}><span>← Previous</span>{prev.label}</a>}
+    {next && <a rel="next" href={next.href}><span>Next →</span>{next.label}</a>}
+  </nav>
+)}

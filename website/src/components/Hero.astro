@@ -1,0 +1,43 @@
+---
+import '../../tour.css';
+import github from '../../img/github.svg';
+import gitlab from '../../img/gitlab.svg';
+import bitbucket from '../../img/bitbucket.svg';
+import wren from '../../img/wren-pine.webp';
+import wrenSmall from '../../img/wren-pine-small.webp';
+import Tour from './Tour.astro';
+
+const { title, hero } = Astro.locals.starlightRoute.entry.data;
+---
+
+<section class="hero" aria-labelledby="_top">
+  <div class="site-wrap">
+    <div class="hero-copy">
+      <h1 id="_top" data-page-title set:html={hero?.title ?? title} />
+      <p>{hero?.tagline}</p>
+      <div class="hero-actions">
+        <a class="button primary" href="/docs/install/">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+          Install Perch
+        </a>
+        <a class="button" href="https://github.com/perch-code/perch">
+          <img class="icon" src={github.src} alt="">
+          View source
+        </a>
+      </div>
+      <div class="compatibility">
+        <span>Works with</span>
+        <ul class="forges" aria-label="Supported platforms">
+          <li><img class="icon" src={github.src} alt="">GitHub</li>
+          <li><img class="icon" src={gitlab.src} alt="">GitLab</li>
+          <li><img class="icon" src={bitbucket.src} alt="">Bitbucket</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+  <img class="wren" src={wren.src} width={wren.width} height={wren.height} alt="" fetchpriority="high"
+    srcset={`${wrenSmall.src} 768w, ${wren.src} 1536w`}
+    sizes="(max-width: 46rem) min(87vw, 26rem), min(45vw, 47rem)">
+</section>
+
+<Tour />

@@ -1,0 +1,29 @@
+---
+import SiteFooter from './SiteFooter.astro';
+
+const { hasSidebar } = Astro.locals.starlightRoute;
+---
+
+<script is:inline>
+  // WebKit can swap even optional fonts after paint. Choose once per page.
+  requestAnimationFrame(() => {
+    if ([...document.fonts].some(face => face.display === 'optional' && face.status !== 'loaded')) {
+      document.documentElement.classList.add('system-fonts');
+    }
+  });
+</script>
+
+<div class="site-page">
+  <slot name="header" />
+  {hasSidebar ? (
+    <div class="docs-page">
+      <div class="site-wrap docs-layout">
+        <slot name="sidebar" />
+        <div class="reading-column"><slot /></div>
+      </div>
+    </div>
+  ) : (
+    <div class="tour-page"><slot /></div>
+  )}
+</div>
+<SiteFooter />

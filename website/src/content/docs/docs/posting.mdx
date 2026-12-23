@@ -1,0 +1,202 @@
+---
+title: Posting and drafts
+description: Save line comments for a review, post a comment to the repository’s forge, or ask an agent a private question.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+## Timeline
+
+Conversation shows the description and the activity the forge supplies.
+When Markdown includes an image, Perch shows the site the engine will
+contact. Adjacent images from the same site share a prompt. Choose
+**Load once** for just those images or **Always load** to remember the site for
+all pull requests and issues on this device. This also applies to images in
+generated summaries. To revoke access, go to
+**Settings → General → Automatic image loading** and choose **Ask again**
+beside the site.
+
+Approval covers the exact host, protocol and port of the image URL.
+For images outside the configured forge endpoints, the engine connects
+directly to public addresses and checks each redirect. Click a linked
+image or its fallback text to open the link.
+
+GitLab system notes appear as timeline events alongside the discussion.
+On both Bitbucket editions, Perch shows PR comments, inline discussions,
+and activity such as approvals, declines, and merges. On GitHub, timeline events show who acted
+and when. You can see commits, label and
+assignment changes, review requests and dismissals, renames, milestones,
+force-pushes, linked issues and PRs, and when an item opened, merged, or closed.
+A commit shows its short SHA, subject, and the author name Git recorded.
+
+Comments and reviews each appear once. Perch skips unknown events and events
+GitHub hides from its own timeline, such as `mentioned` and `subscribed`. It
+reads up to ten pages of 100 entries per item.
+
+## Reactions
+
+Click a reaction below a description, comment, or review to add yours. Click it
+again to remove yours. Blue means you’ve reacted. Hover over the count to see
+who else reacted (up to ten names), or click the smiley to choose a reaction.
+The picker appears on GitHub and GitLab. Perch updates
+the count right away and restores it if the forge rejects the change.
+
+On GitHub, Perch fetches reactions with the discussion in batches of 100
+through GraphQL. On GitLab, reactions correspond to award emoji on the issue
+or merge request and its notes. Perch displays the eight emoji in its picker.
+Older cached discussions show reactions after their next refresh.
+
+## Choose who gets your message
+
+Choose a model to ask a private question or the repository’s forge to reach
+the author. A line comment becomes a review draft. At the bottom of
+Conversation, a forge comment posts when you confirm.
+
+If you follow a link or switch items, Perch keeps your unsent composer text,
+the destination you chose, and any unsent review summary or verdict. Return to
+the item in the same window to continue writing. Click **×** in the composer to
+discard composer text.
+
+Type `@` to mention a participant, another repository user, or a file, in that
+order. Your own account is excluded. Move with the arrows or `Ctrl-N` and
+`Ctrl-P`, select with Enter or Tab, or dismiss with Escape. People appear as
+`@login`. On Bitbucket Cloud, select the person from the list so the mention
+uses their account ID even if another member shares their nickname.
+In **Reviewers → Request**, you can also search the workspace by nickname or
+display name to find someone outside the initial list.
+Files appear as `@path` for agents or as a code-formatted path
+in a posted comment.
+
+Message boxes start at five lines and grow as you type. Drag the bottom edge
+to set a height (about 2–24 lines) for all boxes until you quit.
+
+### Offline review drafts
+
+In a Conversation diff, click a line number or the **+** that appears on
+hover to start a new thread below that line. On an open PR or merge request,
+choose the forge in the composer and click **Add to review**, or **Save draft**
+on Bitbucket Cloud.
+You can edit or delete the draft, close Perch, or work offline.
+The **Review** button counts your drafts. Open it to check the comments and
+choose a verdict. **Comment** needs a draft or a summary. **Approve** can
+stand alone. GitHub requires a summary for **Request changes**.
+
+On GitHub, comments on an older commit stay on that commit. For a comment
+on the current commit, GitHub requires the selection to fall within one diff
+hunk (changed lines or the three surrounding lines). Perch identifies out-of-range drafts and submits
+the rest. A draft stays local if GitHub rejects it or Perch cannot confirm it
+was posted.
+
+On GitLab, Perch publishes inline drafts together when the server supports
+draft notes and you have no pending draft notes on the server. Otherwise it
+posts the comments individually. **Request changes** depends on the GitLab
+server.
+
+Both Bitbucket editions support **Approve** and **Request changes**. Cloud
+accepts multiline inline comments and posts each draft before the verdict.
+Data Center accepts one line per inline comment and publishes pending comments
+together with the review. If you already have pending comments on Data Center,
+Perch posts its own comments individually and leaves your pending review intact.
+Private agent threads can span several lines on either edition.
+
+### Inline suggestions
+
+Select lines and click **Suggest**. Edit the prefilled `suggestion` block to
+show what the lines should say. On a worktree without a PR, sending just that
+block applies your edit directly to the file. The edit appears under
+**Uncommitted**. If the original lines have changed, Perch keeps your draft and
+explains why it couldn’t apply it. Add text outside the block to send it to the
+agent as a message instead.
+
+On an open PR or merge request, **Apply suggestion** lets you commit a
+suggestion when you can write to the source branch. GitLab suggestions can
+include line offsets such as `suggestion:-1+2`. Edit the default message
+(`Update <path>`), optionally add a description, and click **Commit changes**.
+Perch checks that the branch and target lines still match and resolves the
+thread if the forge permits. Pull to
+bring the commit into your local worktree.
+
+The button is disabled offline, on a resolved thread, or when the suggestion
+makes no change. It’s absent on drafts, outdated threads, and closed PRs.
+
+### Comments and closing items
+
+At the bottom of **Conversation**, choose the forge and click **Comment** to
+post after confirmation. Select text in the description, a review summary,
+or a comment and click **Quote Reply** beside the selection. To quote a
+whole message, choose **Quote Reply** from its **⋯** menu with nothing
+selected. Perch appends the quote to your draft.
+
+On GitHub and GitLab, **Close with comment** posts your comment and closes
+the PR or merge request when you have permission. On Bitbucket, choose
+**Decline with comment**, or decline the PR with an empty composer. Data
+Center also lets you reopen a declined PR. On Cloud, declining is final
+in Perch.
+
+On a GitLab issue, choose **Close issue**, or **Close with comment** if you’ve
+typed a message. On a GitHub issue you authored or can triage, the arrow
+beside **Close issue** offers **Close as completed**, **Close as not planned**,
+and **Close as duplicate**. For a duplicate, pick the original issue and
+check its number in the confirmation.
+
+To keep track of a bug from a GitHub PR or GitLab merge request you’re closing,
+choose **Close as issue…**. Edit the proposed issue title and body and the
+closing comment. The body links back to the source with `Found in #12.`
+on GitHub or `Found in !12.` on GitLab. In the closing comment, `{issue}`
+becomes the new issue number. Click **Write with** to draft the issue on
+the base branch using the model shown on the button. Use the arrow to
+change the model or effort. Perch asks before replacing your edits.
+
+Choose **Open issue and close** to create the issue, comment on the PR, and
+close it. If the forge refuses the comment or close after creating the issue, Perch
+reports which step failed. It won’t create a second issue.
+
+A PR that was closed without merging can still become an issue. Choose **Convert
+to issue…** from the **Closed** state menu, under the title. The form is the same,
+and its comment just points at the new issue. **Open issue** creates the issue
+and comments on the PR, which stays closed. With an empty comment, only the
+issue opens.
+
+### Review threads and Perch-only replies
+
+Hover over a posted comment and choose **Ask about this** for a private
+question. You can bring several agents into the same thread. Their replies
+carry the **Perch only** label. To reply to an existing review thread on
+the forge, choose **Reply**. Sending the reply posts it immediately.
+
+<Screenshot name="guide/agent-thread" alt="One review thread with private replies from Claude and Codex and a Follow up box" />
+
+The agent answer’s menu offers **Post to GitHub**, **Post to GitLab**, or
+**Post to Bitbucket**. Edit the answer and check its destination before sending
+under your name. **Quote Reply** opens a private follow-up with the selected
+text or the whole answer. **Copy** puts an answer’s markdown on the clipboard,
+including while the agent is still answering or after a stopped or failed run.
+[Agent review findings](/docs/worktree-reviews/) start as drafts.
+
+In Code, the thread sits under the relevant lines. Conversation shows the file
+and line numbers. In a split diff, `L12` refers to the old file and `R12` to
+the new one. Threads, agent review findings, and drafts anchored to test code
+carry a **Test** badge, using the same test-path and enclosing-scope detection
+as [Show Call Hierarchy](/docs/code-navigation/#language-server-navigation) (`tests/`, `*.spec.ts`,
+`#[cfg(test)]` modules, `@Test`, `describe(…)` blocks, and similar scopes) so
+production comments stay unmarked.
+
+When a review has comments on test code, choose **All**, **Non-test**, or
+**Tests** above the Conversation timeline. The counts include each thread
+once, with its replies. Click a **Test** badge on a thread to show only test
+comments. Click it again to return to **All**. General discussion stays visible.
+
+The same filter appears in the Code tab’s comment menu and above the findings
+in an expanded agent review. Each new item starts on **All**. Filtering leaves
+every draft in **Review → Your review** for submission. Following a link to a
+hidden thread or a draft’s location clears the filter to show it.
+
+**Resolve** and **Unresolve** take effect immediately on all four forges
+when you have permission. Perch restores the previous state
+if the forge rejects the change.
+Resolving a Perch-only thread affects only Perch. Review findings use
+**Dismiss** and **Reopen**.
+
+Resolved threads collapse. Use **Show resolved** or **Hide resolved** separately
+in Code and Conversation, or use a thread’s chevron to collapse just that
+thread.

@@ -1,0 +1,29 @@
+---
+import wren from '../../img/wren.svg';
+---
+
+<footer class="foot">
+  <div class="site-wrap">
+    <div class="closing-spread">
+      <section class="install" id={Astro.url.pathname === '/' ? 'install' : undefined} aria-labelledby="install-title">
+        <h2 id="install-title">Install <em>Perch</em></h2>
+        <p>Run this command in your terminal on macOS or Linux.</p>
+        <div class="cmd">
+          <pre id="install-cmd"><code>curl -fsSL https://perch.chat/install.sh | sh</code></pre>
+          <button type="button" data-copy="install-cmd" aria-label="Copy install command" title="Copy install command">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <g class="copy-icon"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></g>
+              <path class="copied-icon" d="m4 12 5 5L20 6"/>
+            </svg>
+          </button>
+        </div>
+        <span class="copy-status" role="status"></span>
+        <p class="install-links"><a href="/docs/install/">Setup instructions</a> · <a href="https://github.com/perch-code/perch/releases/latest">Download a release ↗</a></p>
+      </section>
+      <a id="docs" class="docs-cover" href="/docs/">
+        <span class="cover-title">Perch <em>Docs</em></span>
+        <img src={wren.src} alt="" width="128" height="128">
+      </a>
+    </div>
+  </div>
+</footer>

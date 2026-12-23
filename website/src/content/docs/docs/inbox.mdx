@@ -1,0 +1,169 @@
+---
+title: The inbox
+description: Read GitHub notifications and GitLab To-Dos from your connected accounts, set a reminder, or clear finished work.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+## When the inbox refreshes
+
+Open **Inbox** to see GitHub notifications and GitLab To-Dos from connected
+accounts in activity order. Perch shows cached threads immediately and remembers
+Done and Snooze per account. GitLab groups pending To-Dos for the same issue or
+merge request. Marking the row done completes each To-Do in that group.
+For Bitbucket pull requests, open **Browse**. Inbox shows local agent and review
+activity for Bitbucket worktrees.
+
+<Screenshot name="guide/inbox" alt="Inbox with thread titles, unread dots, repositories, and diff counts" />
+
+Click **Refresh** to bring new notifications into the list. Read indicators
+update in place. If the open discussion changes, Perch offers to reload it.
+CI results update automatically for the commit you’re viewing.
+
+Choose **Pin** or **Unpin** from an inbox row’s menu, or press `P` while
+hovering over the row. Pinned rows appear at the top, most recently pinned
+first. Issues and pull requests share their pin with **Worktrees › Recent**.
+
+Perch polls each account separately. The default interval is 60 seconds
+(`poll_interval_secs`). GitHub can request a longer interval with
+`X-Poll-Interval`. Perch fetches all GitHub notification pages at startup and
+on the first eligible poll after 15 minutes. Between full checks it tests the
+first page’s `ETag`. A change further down the list can take until the next
+full check to appear. On GitLab, each poll reads all pages of pending To-Dos
+and compares the resulting list with the previous one.
+
+## Read state, Done, and snoozing
+
+- **Read.** Opening a GitHub issue or PR from any sidebar tab marks it read on
+  GitHub. Perch highlights the latest activity covered by an unread
+  notification, opening a resolved thread if needed. Scroll to keep your
+  place. Read threads reopen where you left them.
+- **Mark Unread** on a GitHub notification sets a local reminder until you open the item. GitHub’s API
+  cannot mark a thread unread. Perch remembers which update you read until
+  new unread activity arrives.
+- **Done** clears a GitHub notification in Perch and on GitHub. New unread activity
+  brings it back. Your own comments and updates you’ve read leave it under
+  Done. Perch checks for newer activity before clearing, but a comment arriving
+  between that check and GitHub accepting Done can still be cleared.
+- **Unsubscribe** tells GitHub to ignore future activity on that thread.
+- **Snooze** hides a thread in Perch until the time you choose or new unread
+  activity arrives. Later today means 6 PM. The other presets use 8 AM. If no
+  update arrives, the thread returns with its previous read state.
+
+**Move to Inbox** restores a thread from **View › Snoozed** or **View › Done**.
+Done lists cleared threads GitHub still returns. Restoring one affects Perch
+only, until it qualifies for Done again.
+
+When you merge or close a PR or close an issue, Perch treats the next minute’s
+activity as part of the close and marks the thread Done. Later unread comments
+bring it back. When someone else closes the item, its notification stays put.
+
+To clear finished items together, choose **State › Merged or Closed**, then
+**Mark N Done**. Perch skips threads with newer unread activity and reports
+failures together. Unknown states, releases, and CI runs count as open.
+In Done and Snoozed, the bulk action is **Move N to Inbox**.
+
+GitLab To-Dos offer **Done** and **Snooze**. Opening one leaves it pending
+in GitLab. **Mark Unread** and **Unsubscribe** are unavailable on To-Dos.
+Issues, PRs, and merge requests with an item number open inside Perch.
+Other notifications open in the browser on the owning forge. Perch uses the
+repository page when it has no link to the specific activity.
+
+To keep your current view open, right-click an **Inbox** or **Browse** row
+and choose **Open in New Window**. In **Worktrees**, choose **Open in ›
+New Window**. The new Perch window uses the same environment. Browser-only
+notifications don’t offer this command.
+
+## The sidebar's filter menus
+
+Use the filter beside the search box to choose a view, repository, state, or sort order.
+Each space-separated search term can match part of a field on the same row.
+All terms must match, but order and capitalization don’t matter. In Browse,
+the search box filters only the results loaded so far.
+
+- **Inbox** shows active, snoozed, or done notifications. Filter by reason
+  (review requested, yours, assigned, or mentioned), or by unread status when
+  the inbox has read/unread state (GitHub notifications or local activity rows).
+  **Yours** includes items you opened. Sort newest or oldest first.
+  Search for `from:ada` or `author:ada` to find items opened by anyone whose
+  login starts with `ada`. Use `from:@me` to find items you opened.
+- **Worktrees** lists your worktrees. **Recent** lists everything you’ve
+  opened. Each view remembers its sort order (last activity, last opened, or
+  created). Both have an unread filter.
+- **Browse** offers **Review requested**, **Yours**, and **All** on every
+  forge. GitHub and GitLab also offer **Assigned** and **Mentioned**. Enter
+  text to narrow the results or sort by last activity or creation date.
+
+With **All repositories** selected, the **All** view searches the repositories
+declared in Settings. For an account-wide involvement search, Bitbucket Data
+Center uses your PR dashboard. Bitbucket Cloud checks up to 32 workspaces and
+searches up to 32 accessible repositories per account. Background polls can reuse
+the first page of a multi-repository search for up to five minutes. Refreshing
+manually or opening the next page fetches current results. Browse shows a notice
+when discovery reaches its limit. Select a repository to search it directly.
+On Data Center, when sorting by creation date, if more than 200 pull requests
+match a repository or dashboard state, narrow the search or sort by last activity
+to page through the results.
+
+The repository filter applies across tabs and includes repositories known from
+Inbox or Worktrees. State defaults to **Any** in Inbox and Worktrees and
+**Open** in Browse. Choose **Merged or Closed** for finished items.
+
+GitLab’s **Mentioned** view reads up to 1,000 pending and 500 completed To-Dos for each mention
+action, per selected project or across the account when no project is selected.
+A continuation keeps its original set of mentioned subjects for up to 15 minutes.
+
+Clearing a notification keeps its worktree and conversation. GitHub’s API can
+return Done history without identifying which threads are in its web inbox, so
+the two Done views can differ.
+
+## Open an item by URL or number
+
+Choose **Open…** (`Cmd-O` on macOS, `Ctrl-O` on Linux) or paste an item URL
+in the **Browse** search box. **Open…** shows recently opened items, inbox
+notifications, and local worktrees right away, and searches both local items
+and your forge as you type — by number, `owner/repo#42`, `group/project!42`,
+title text, or URL — with arrow keys or `Ctrl-N`/`Ctrl-P` to pick a result
+and `Enter` to open it. A full URL identifies the repository, item type,
+and number, including on a configured self-hosted forge.
+
+- **GitHub.** Enter `owner/repo#42` for github.com or `host/owner/repo#42`
+  for Enterprise. GitHub tells Perch whether 42 is an issue or a pull request.
+- **GitLab.** Enter `host/group/project#42` for an issue or
+  `host/group/project!42` for a merge request. Include any subgroups in
+  the path. When only one GitLab host is active (built-in `gitlab.com`
+  alone, or a single self-hosted instance while `gitlab.com` is signed out),
+  `group/project!42` also works. An issue and a merge request can have the
+  same number.
+- **Bitbucket.** Use the PR’s URL or enter `host/workspace/repo#42` for Cloud
+  or `host/PROJECT/repo#42` for Data Center.
+
+For a bare `42` or `#42`, Perch uses the open item’s remote repository,
+then the repository selected in Browse, then your sole configured remote
+repository. If none of those identifies the repository, include it in the
+reference. On GitLab, `42` and `#42` open the issue. Use `!42` for the
+merge request.
+
+## Finished runs on your own work
+
+When an agent finishes an Ask, Work, or review run on a worktree without a pull
+request, or on a Bitbucket worktree with a PR, Perch adds a local notification.
+The row names the repository, pull request number or branch,
+and result, such as `Claude · Work · 3 files` or `Review · 2 findings`.
+Failures use the error color. Perch skips runs you were watching in the
+foreground, canceled runs, runs interrupted when you quit, and sessions started
+outside Perch.
+
+Each worktree gets one inbox row for its most recent result. Open the item to
+mark it read, choose **Mark Unread** for a reminder, or choose **Done** to hide
+it until another run finishes. Look under **View › Inbox** with **Yours** or
+**All** selected. Local rows appear in time order alongside forge notifications
+and have no Snooze option.
+
+Once a GitHub or GitLab worktree has a PR or merge request, its local row
+disappears. The forge supplies its inbox notifications from then on. Perch still
+shows a notice when a run finishes.
+
+Perch fetches a pull request or issue when you open a notification or open
+the item by repository and number. For agents, you can also enable
+[repository history sync](/docs/configuration/#repository-history) per repository.

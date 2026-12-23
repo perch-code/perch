@@ -1,0 +1,12 @@
+@font-face {
+  font-family: "Newsreader"; font-weight: 400 600; font-display: optional;
+  src: url(./newsreader.woff2) format("woff2");
+}
+@font-face {
+  font-family: "Newsreader"; font-weight: 400 420; font-style: italic; font-display: optional;
+  src: url(./newsreader-italic.woff2) format("woff2");
+}
+@font-face {
+  font-family: "Hanken Grotesk"; font-weight: 400 700; font-display: optional;
+  src: url(./hanken-grotesk.woff2) format("woff2");
+}

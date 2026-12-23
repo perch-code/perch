@@ -1,0 +1,102 @@
+---
+title: Install Perch
+description: Install the desktop app, sign in to GitHub, GitLab, or Bitbucket, and open a repository.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+Perch runs on macOS and Linux. Install Git first. On Linux, you also need
+glibc 2.35 or later, GTK 3, and ALSA.
+
+## Install
+
+Run this command in a terminal to install the latest release.
+
+```sh
+curl -fsSL https://perch.chat/install.sh | sh
+```
+
+The installer puts the signed and notarized `Perch.app` in `/Applications`
+on macOS. On Linux, it installs Perch in `~/.local/share/perch`.
+On both platforms it creates a launcher at `~/.local/bin/perch`.
+Set `PERCH_NO_MODIFY_PATH=1` if you manage your shell’s `PATH` yourself.
+
+You can also download an archive directly.
+
+| Operating system | Downloads |
+| --- | --- |
+| macOS | [Apple silicon](https://github.com/perch-code/perch/releases/latest/download/Perch-macos-arm64.tar.gz) · [Intel](https://github.com/perch-code/perch/releases/latest/download/Perch-macos-x86_64.tar.gz) |
+| Linux | [x86_64](https://github.com/perch-code/perch/releases/latest/download/Perch-linux-x86_64.tar.gz) · [ARM64](https://github.com/perch-code/perch/releases/latest/download/Perch-linux-arm64.tar.gz) |
+
+:::note[Using SSH?]
+Install Perch on your desktop, then [set up the host](/docs/remote-engine/#setting-up-a-host)
+where your code lives.
+:::
+
+## Sign in
+
+Open **Perch** from Applications on macOS or run `perch` on Linux.
+If you haven’t connected an account, Perch shows sign-in commands and a
+**Source forge settings…** button.
+
+Sign in on the machine running Perch’s engine. Perch picks up CLI logins on
+its next poll.
+
+- **GitHub.com** — Run `gh auth login` with the [GitHub CLI](https://cli.github.com/)
+  or set `GITHUB_TOKEN` or `GH_TOKEN`.
+- **GitLab.com** — Run `glab auth login` or set `GITLAB_TOKEN` or
+  `GITLAB_ACCESS_TOKEN`.
+- **GitHub Enterprise or self-hosted GitLab** — Run `gh auth login --hostname <host>`
+  or `glab auth login --hostname <host>`. In **Settings → General → Source forges**,
+  choose **Connect** beside the detected host or **Add…** to select its preset.
+- **Bitbucket or another account using a token** — Choose **Use token…** beside
+  an unconfigured public account, or **Add…** under **Add a forge account**.
+  Select a preset. Under **Access token**, choose **Create token ↗** and paste
+  the new token. For a Bitbucket Cloud personal API token, enter your Atlassian
+  account email too.
+
+Perch saves pasted tokens in `$PERCH_HOME/credentials.toml` on the engine.
+See [Authentication](/docs/authentication/) for required permissions and token
+lookup order. [Source forges](/docs/configuration/#source-forges) covers multiple
+accounts on one host, custom endpoints, and configuration examples.
+
+## Add a repository
+
+Press `Cmd-,` (`Ctrl-,` on Linux) and choose **Repositories**. Enter a URL
+to clone a repository or choose the folder of an existing checkout. A local
+repository can also have no remote. To select an account, prefix the project
+path with its ID, as in `work-gitlab:team/subgroup/service`.
+
+<Screenshot name="guide/inbox" alt="Inbox selected beside Worktrees and Browse, above a list of GitHub notifications" />
+
+**Inbox** collects GitHub notifications and GitLab To-Dos. For Bitbucket,
+choose **Browse → Review requested** or paste a pull request URL into **Open…**.
+See [supported features by host](/docs/authentication/#forge-capability-matrix).
+
+## Tools
+
+Coding agents are optional. To use one, install its CLI and sign in on the
+machine with your checkout.
+
+| CLI | Minimum version | Setup |
+| --- | --- | --- |
+| [Claude Code](https://claude.com/claude-code) | 2.1.223 | On Linux, also install `bubblewrap` and `socat` for the sandbox. |
+| [Codex CLI](https://github.com/openai/codex) | 0.155.1 | Sign in with `codex`. |
+| [Antigravity CLI](https://antigravity.google/docs/cli/reference) | 1.5.5 | Run `agy` to use Gemini. |
+| [OpenCode](/docs/configuration/#opencode) | 2.3.0 | Perch uses a separate profile. |
+
+For [code navigation](/docs/code-navigation/), Perch offers to install a language
+server when you need one. It supports Rust, Go, TypeScript, JavaScript, Java,
+and Python. On external pull requests, Perch
+[asks before starting a Rust or Java server](/docs/configuration/#work-language-servers-and-appearance).
+
+## Next steps
+
+Choose a repository under **Browse** (`Ctrl-3` on macOS, `Alt-3` on Linux).
+Then [review your first pull request](/docs/first-review/) or
+[start work on an issue](/docs/first-branch/).
+
+## Updates
+
+Perch checks for updates in the background. Click **Restart to update** when
+a release is ready.

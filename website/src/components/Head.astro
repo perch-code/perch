@@ -1,0 +1,20 @@
+---
+import Head from '@astrojs/starlight/components/Head.astro';
+import fontFaces from '../../fonts/faces.css?inline';
+import body from '../../fonts/hanken-grotesk.woff2?url';
+import display from '../../fonts/newsreader.woff2?url';
+import italic from '../../fonts/newsreader-italic.woff2?url';
+---
+
+<Head />
+<meta name="color-scheme" content="light dark" />
+<meta name="theme-color" content="#faf8f1" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#19241f" media="(prefers-color-scheme: dark)" />
+{[body, display, italic].map((font) => (
+  <link rel="preload" href={font} as="font" type="font/woff2" crossorigin />
+))}
+<style is:inline set:html={fontFaces} />
+<script is:inline>
+  // Start decoding the preloaded faces while the main stylesheet is in flight.
+  Promise.allSettled([...document.fonts].map(face => face.load()));
+</script>

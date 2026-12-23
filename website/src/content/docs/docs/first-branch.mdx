@@ -1,0 +1,48 @@
+---
+title: Start work on an issue
+description: Give an agent an issue to work on, check its changes, and open a pull request.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+## Create a worktree
+
+Open a GitHub or GitLab issue, choose **Start Work** from its details menu,
+and confirm with **Create worktree**. Perch gives the issue its own branch,
+such as `perch/issue-2233`.
+
+<Screenshot name="guide/issue-worktree" alt="Confirmation showing the issue title and the Create worktree button" />
+
+To start without an issue, press `Cmd-N` (`Ctrl-N` on Linux) to open the
+[new worktree form](/docs/starting-work/).
+
+## Ask an agent to make the change
+
+Describe the fix. **Auto-review** is the default permission mode. When a
+command needs your approval, read it in the thread and choose whether to
+allow it once, save an approval, or deny it. See
+[agent permissions](/docs/agents/#approve-commands-and-set-repository-permissions)
+for the other modes.
+
+## Inspect the diff
+
+In **Code**, choose **Last run** to inspect the agent’s diff. You can also
+[have other agents review it](/docs/worktree-reviews/).
+
+<Screenshot name="work" alt="Worktree conversation showing the pull request status bar and a completed Codex run" />
+
+The **Pull request** bar counts uncommitted files and commits ahead of the
+base. If you want to publish only some files, commit those changes in the
+worktree before opening the pull request.
+
+## Open the pull request
+
+Click **Open pull request…** and check the title, description, and base
+branch. If the worktree has uncommitted files, **Commit N uncommitted files**
+is selected by default. Clear it to publish only commits already ahead of the
+base.
+
+When you submit, Perch pushes the branch and opens a pull request on the
+repository’s forge (a merge request on GitLab). See
+[Open a pull request](/docs/opening-a-pull-request/) for drafting options and
+push errors.

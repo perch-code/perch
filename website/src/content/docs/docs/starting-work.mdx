@@ -1,0 +1,100 @@
+---
+title: Worktrees
+description: Give a branch its own checkout so an agent can make changes while you keep working in yours.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+## Create a worktree
+
+Click `+` in the sidebar or press `Cmd-N` to give a branch its own checkout.
+Choose a repository and base, then describe the task.
+
+<Screenshot name="new-work" alt="New worktree form with repository, base, new branch, task, and agent controls" />
+
+**Start** creates the worktree and sends your task to the agent. The first
+line names the item. For an empty checkout, leave the message blank and click
+**Create worktree**. Closing the form keeps your draft until you quit. The form
+is a step in Back and Forward: `Cmd-[` returns to what you had open, and
+`Cmd-]` brings the form back.
+
+- **Repository** defaults to the current or last-used repository. The menu
+  follows configuration order, marks local-only repositories, and lets you add a folder.
+- **Base** lists local and remote-tracking branches from your clone, or
+  branches from the forge when there’s no local clone.
+- **New branch** combines `branch_prefix` and the first five words of your
+  task. Perch adds a suffix to resolve a generated name conflict. If you typed
+  the name, it asks you to choose another.
+
+Worktrees go under `~/.perch/worktrees/` by default, named for the
+repository and the branch. Existing worktrees reopen at their saved paths.
+On `github.com`, Perch keeps the `owner__repo__branch` layout. On other
+hosts, new worktree names include the host and repository path so that
+identically named projects have separate checkouts. Changing which account
+owns a repository reuses its existing checkout. To put new worktrees elsewhere, set
+[`worktrees_dir`](/docs/configuration/#worktree-directory).
+
+When you choose a repository with a local root in **New worktree**, Perch
+creates the branch in your clone. Run `git worktree list` there to find the
+checkout. It shares your remotes and Git configuration. Perch fetches the base
+branch using your credentials. If Git needs an interactive password or
+passphrase, Perch uses the base already on disk and tells you its age.
+
+In your clone, Perch creates the branch and worktree record, fetches the base,
+deletes the branch when you choose **Delete**, and pushes and sets its upstream
+when you open a PR or choose **Push**. A remote repository without a local root
+uses a clone managed by Perch. **Start Work** on an issue or PR also uses
+Perch’s clone. Starting from a local worktree uses that repository.
+
+## Start work from an item
+
+Open an item’s details and choose **Start Work** on the Worktree row or its
+menu. You can also use the sidebar row’s menu, including on an issue or PR
+notification. The starting branch depends on the item.
+
+- **Issue.** Perch creates `perch/issue-<n>` from the default branch.
+- **Pull request or merge request.** Perch creates `perch/pr-<n>-work` (or
+  `perch/mr-<n>-work` on GitLab) from the PR checkout,
+  including unpushed commits, or from the head on the forge if there’s no
+  checkout. The diff uses the original PR’s base, so it includes the original
+  changes. This also works on forks and other people’s PRs.
+- **Worktree.** Perch starts from its current commit and adds a suffix such as
+  `-2` to the branch name.
+
+For an issue or PR, Perch prepares a prompt in the new worktree. To reopen
+the worktree, choose its branch under **Linked work** in the original item’s
+details or click **Start Work** again. If you open a pull or merge request
+from the branch, **Linked work** shows its number and title.
+
+Check the closing reference in the proposed description, especially on GitLab
+where an issue and a merge request can share a number. Merged PRs and archived
+items have no **Start Work** action.
+
+Starting from a notification opens or creates its Perch item first. The action
+is disabled once Perch sees that the PR merged or the issue closed. If you
+removed the PR’s worktree, open the PR to restore it first.
+
+## Keeping work safe
+
+Before removing or updating a worktree, check for files and commits that exist
+only there.
+
+- **Delete** asks for confirmation and counts commits with no other branch,
+  tag, remote-tracking branch, or Perch ref pointing to them. For branches
+  pushed from Perch’s clone, Perch recognizes the push when the PR brings its
+  head commit back.
+- **Archive** keeps the branch and commits but removes the checkout. Perch
+  names ignored files such as `.env` and asks before removing them. It can
+  archive PR checkouts unopened for 14 days. Worktrees without PRs have no age
+  limit.
+- A PR checkout follows the PR head only when its current commit belonged to
+  the PR. Unpushed commits or uncommitted changes keep it in place. Perch marks
+  it stale.
+- Your own worktree stays at the commit you checked out. The Branch row shows
+  `3 unpushed`, `2 behind PR`, both, or `PR head not fetched`. Counts use local
+  Git data. Before you submit a review or merge through Perch, bring the
+  checkout up to date with the remote PR head.
+- **Update branch** fetches a missing PR head or fast-forwards a worktree that
+  is only behind. Perch uses your credentials in your clone and the account’s
+  configured Git transport in a managed clone. Unpushed commits stay in place. If the update would overwrite
+  a changed file, Perch stops.

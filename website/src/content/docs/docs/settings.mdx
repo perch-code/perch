@@ -1,0 +1,76 @@
+---
+title: Settings window
+description: Change preferences for your desktop or the machine running your agents. Settings shows which changes need a restart.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+## Sections and search
+
+Click the sidebar gear or press `Cmd-,` (`Ctrl-,` on Linux). Search across all
+settings or choose a section.
+
+<Screenshot name="guide/settings-menu" alt="Settings sidebar with search and sections for Environment, Keyboard shortcuts, Agents, Repositories, and more" />
+
+Escape clears a search, then closes Settings. Back and Close also dismiss it
+(`Cmd-[` and `Cmd-W` by default). See [Keyboard shortcuts](/docs/keyboard-shortcuts/)
+to change a binding.
+
+## Save or reset a setting
+
+**This window** changes the environment for that window alone. Other
+preferences save to `config.toml`, while pasted forge access tokens save to
+`$PERCH_HOME/credentials.toml` on the engine. Perch changes just the key you
+edit and preserves your comments. Press Enter or leave a text field to save.
+Escape restores the saved value. The reset arrow removes the key so its default
+applies again.
+
+Under **General**, **Source forges** lists your built-in and configured
+accounts, shows detected self-hosted `gh` and `glab` hosts with a **Connect**
+button, and lets you add accounts or manage saved tokens. **Sync** sets the
+refresh interval and legacy GitHub Enterprise host. **Automatic image loading**
+lists sites you approved with **Always load**. Choose **Ask again** to remove
+a site. **Configuration files** shows where each `config.toml` lives.
+Use **Repositories** to add or remove a clone. Under **Knowledge**, add
+or remove directories and choose which
+repositories can use them.
+
+You can also edit `config.toml` directly. Perch checks `config.toml`,
+`credentials.toml`, and `gh` and `glab` host files every two seconds. If it
+finds invalid TOML in `config.toml`, it keeps your last working settings and
+pauses edits in Settings. Choose **Open in editor** to fix the file.
+
+Most changes take effect immediately. Perch checks installed agents again when
+you change an executable or model list. Lowering **Runs at once** lets active
+runs finish before starting more. Turning off **Start language servers without
+asking** restores prompts for code that needs trust. Zoom and code font
+changes take effect after a restart. Settings marks them and offers to restart
+Perch.
+
+## Voice input
+
+Click the microphone in a comment, prompt, review, or description to dictate
+in English. You can also press `Cmd-Shift-D` (`Ctrl-Shift-D` on Linux) while
+writing. Tap again to finish, or hold the shortcut while speaking and release
+it to finish. Each recording lasts up to five minutes. Press `Escape` to
+discard the recording and keep your edits.
+
+Perch inserts the transcript at the caret or replaces the selected text.
+You can keep typing during dictation. Review the draft before sending it or
+use `Cmd-Z` (`Ctrl-Z` on Linux) to undo the insertion.
+
+The first time, Perch asks before installing [Parakeet Unified English
+0.6B](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf)
+and [Silero VAD](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf).
+Perch reuses matching files from T3 Code when available and downloads missing
+files from Hugging Face (about 700 MB for both). The models live in
+`$PERCH_HOME/voice/models/` on your desktop. Removing them in Perch leaves
+T3 Code’s copies in place.
+
+On macOS, grant Perch microphone access when prompted. Dictation works offline
+after setup. Your audio stays on this computer, even in a window connected
+over SSH.
+
+Open **Settings → Voice** to download or delete the models, choose a microphone,
+set how the shortcut works, or turn off silence filtering. To change the
+shortcut itself, find **Voice Input** in **Settings → Keyboard shortcuts**.

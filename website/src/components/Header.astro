@@ -1,0 +1,36 @@
+---
+import book from '../../img/book.svg';
+import github from '../../img/github.svg';
+
+const inDocs = Astro.url.pathname.startsWith('/docs/');
+---
+
+<header class="bar">
+  <div class="site-wrap">
+    <a class="brand" href="/"><img src="/favicon.svg" alt="">Perch</a>
+    <nav aria-label="Main">
+      <a class="nav-features" href="/#features">Features</a>
+      <a class="nav-docs" href="/docs/" aria-label="Docs" aria-current={inDocs ? 'location' : undefined}>
+        <img class="icon" src={book.src} alt="">
+        <span>Docs</span>
+      </a>
+      <a class="nav-github" href="https://github.com/perch-code/perch" aria-label="GitHub" title="Perch on GitHub">
+        <img class="icon" src={github.src} alt="">
+      </a>
+      <form class="header-search" action="/docs/" role="search" aria-label="Site header">
+        <button class="submit-query" type="submit" aria-label="Submit search" title="Search" hidden>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></svg>
+        </button>
+        <input id="header-query" type="search" name="q" aria-label="Search the docs" placeholder="Search the docs" enterkeyhint="search" required hidden>
+        <button type="button" class="search-toggle" aria-label="Search docs" title="Search docs" aria-expanded="false" aria-controls="header-query" aria-keyshortcuts="Meta+K Control+K /">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <g class="magnifier"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></g>
+            <path class="close-search" d="m6 6 12 12M18 6 6 18"/>
+          </svg>
+        </button>
+      </form>
+    </nav>
+  </div>
+</header>
+
+<script src="../../site.js"></script>

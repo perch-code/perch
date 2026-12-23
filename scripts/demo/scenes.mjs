@@ -874,7 +874,7 @@ function worktree(t) {
     () => {
       at(x, y, 0.91, () => {
         box(0, 0, 1800, 1100, '#ffffff');
-        // Use the Field Guide's crop of the worktree, keeping the header pinned.
+        // Use the worktree screenshot from the docs, keeping the header pinned.
         shot('work', 0, 0, 1794, 92);
         clip(0, 92, 1794, 1000, () => {
           at(-326, -430 * a - 42, 1, () => {

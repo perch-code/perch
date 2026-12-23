@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "website/**"
+      - "install.sh"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -25,12 +26,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Stage site
-        run: |
-          mkdir -p _site
-          cp -a website/. _site/
-          rm -rf _site/build_guide.py _site/build_social_cards.py _site/templates _site/img/.gitignore
-          touch _site/.nojekyll
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - run: npm ci
+        working-directory: website
+
+      - run: npm run build
+        working-directory: website
 
       - uses: actions/configure-pages@v5
 
@@ -41,7 +47,7 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           name: ${{ steps.artifact.outputs.name }}
-          path: _site
+          path: website/dist
 
   deploy:
     needs: build

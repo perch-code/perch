@@ -1,0 +1,96 @@
+---
+title: Opening a pull request
+description: Open a pull request or GitLab merge request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with it.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+## Fill in the pull request
+
+Check the **Pull request** row in Conversation or in the item’s details
+popover. It shows how many commits your branch is ahead of the base and how
+many files have uncommitted changes. Opening it from details switches back to
+Conversation when needed and scrolls the form into view.
+
+<Screenshot name="guide/branch-status" alt="Pull request status showing one commit ahead of main, one uncommitted file, and Open pull request" />
+
+Click **Open pull request…** to prepare a PR, or a merge request on GitLab.
+With uncommitted files, the form selects **Commit N uncommitted files** by
+default. Clear it to publish only the commits already on your branch.
+
+- **Title** starts with the commit subject for a single commit or the item’s
+  name for several.
+- **Description** uses your forge’s template, such as
+  `.github/PULL_REQUEST_TEMPLATE.md`, `.gitlab/merge_request_templates/Default.md`,
+  or `.bitbucket/PULL_REQUEST_TEMPLATE.md`. Without a template, it uses the
+  single commit’s body or a list of commit subjects. When you **Start Work**
+  from an issue, the description includes `Closes #12` for issue 12.
+  Starting from GitLab merge request 12 adds `Follow-up to !12`. You can mention
+  people with `@` or insert file paths as inline code.
+- Click **Write with** above the title to draft the title and description
+  with the model shown on the button. Use the arrow to change the model or
+  effort. The agent inspects the branch in read-only mode. Perch asks before
+  replacing your edits. **Stop** cancels the request. These runs stay out
+  of the item’s run history.
+- Select **Open as draft** below the description to open a draft PR or merge
+  request. On Bitbucket Data Center this requires version 8.18 or later.
+- **Base** at the bottom of the form starts with the branch you worked from.
+  You can choose another base branch.
+
+## Push the branch and open the PR
+
+Perch keeps your edits when you collapse the form or switch items, until you
+quit. Click **Open pull request** or press `Cmd-Enter` in the description to
+submit.
+
+1. Perch checks for an open PR or merge request from the branch and opens it
+   if found, skipping the push.
+2. If you selected the commit option, Perch commits the files with the title
+   you entered as the commit message. It pushes the branch without force. In
+   your clone, Git uses your credentials and sets the upstream branch. In a
+   managed clone, Perch uses the repository’s configured Git transport.
+3. The forge creates the PR. The worktree item becomes that PR in the same window,
+   with its threads and agent runs intact.
+
+Finish any active Work run, switch back to the worktree’s branch, and enter
+a title to enable the button. When opening a PR or merge request from a fork,
+use the same Perch account for the source and target repositories. On Bitbucket
+Data Center, Perch follows the fork parent when the server supplies it.
+
+If the remote has commits you don’t have, pull or rebase in a terminal. If Git
+needs a password or SSH passphrase, push from the terminal, then click **Open
+pull request** again. Perch skips the completed push. The agent drafts text. You
+authorize the push and PR by submitting the form.
+
+## Add commits to an open PR
+
+When your PR branch is ahead of the remote branch, click **Push** beside the unpushed
+commit count on the Branch row, or **Push 3 commits** in the merge box. Perch
+refreshes the PR afterwards so you can submit a review or merge. If the branches
+have diverged or you’re behind, update the branch first. Perch never
+force-pushes.
+
+## Merge immediately
+
+On an open PR or merge request, use the chevron beside **Merge** to choose
+a method the repository allows. Open the merge button, review the commit
+message, then choose **Confirm merge**. GitLab controls the merge and squash
+options at the project level and enforces its merge checks.
+
+On both Bitbucket editions, Perch fetches the PR immediately before submitting
+the merge and compares its source commit with the one you reviewed. If they
+differ, refresh the PR and review the new head. This check and the merge are
+separate requests. Data Center also receives the PR version. If Cloud accepts
+the merge as a background task, Perch polls for its result.
+
+## Queue a merge
+
+When a change is waiting on requirements, choose **Enable auto-merge**, then
+**Confirm auto-merge**. GitHub, GitLab, and Bitbucket Data Center 9.x and
+later offer this action when the repository allows it. Bitbucket Cloud offers
+only immediate merge in Perch.
+
+On Data Center, Perch performs the same head check and asks Bitbucket to
+auto-merge. If the PR is ready, Bitbucket can merge it immediately. Otherwise,
+an accepted request stays open in Bitbucket’s auto-merge queue until the
+required checks pass.

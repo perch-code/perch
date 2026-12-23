@@ -50,7 +50,7 @@ if (footer && "IntersectionObserver" in window) {
   scheme.addEventListener("change", syncTheme);
 }
 
-// Search from any page using the guide's existing GET endpoint.
+// Search from any page using the docs search form.
 const headerNav = document.querySelector('.bar nav');
 const headerSearch = headerNav.querySelector(".header-search");
 const toggleSearch = headerSearch.querySelector(".search-toggle");
@@ -60,7 +60,7 @@ const submitQuery = headerSearch.querySelector(".submit-query");
 function expandHeaderSearch(open) {
   headerNav.classList.toggle("search-open", open);
   toggleSearch.setAttribute("aria-expanded", String(open));
-  toggleSearch.title = open ? "Close search" : "Search guide";
+  toggleSearch.title = open ? "Close search" : "Search docs";
   toggleSearch.setAttribute("aria-label", toggleSearch.title);
   headerQuery.hidden = submitQuery.hidden = !open;
   const target = open ? headerQuery : toggleSearch;

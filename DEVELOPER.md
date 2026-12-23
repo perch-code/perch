@@ -30,6 +30,9 @@ link-time optimization and builds incrementally, for a slightly slower app.
 cargo run --profile local -p perch-app
 ```
 
+For a debug build, run `cargo run -p perch-app`. Run the workspace tests
+with `cargo test --workspace`.
+
 ## Engines for hosts
 
 The app carries `perchd` for every host it can reach, inside its own
@@ -54,7 +57,7 @@ engine, builds `perchd` up to four times before the app.
   workflow does.
 
 See [How an app gets its
-engines](docs/reference.md#how-an-app-gets-its-engines).
+engines](website/src/content/docs/docs/perchd.md#how-an-app-gets-its-engines).
 
 ## Local dictation
 
@@ -85,6 +88,26 @@ focusing it can load installed models before recording starts.
 up after capture ended (`drain_ms`) and finishing the transcript
 (`finish_ms`). `stop_to_insert_ms` measures the full wait in the editor.
 These timings contain no audio or transcript text.
+
+## Documentation website
+
+[perch.chat](https://perch.chat/) uses Astro Starlight. Edit the Markdown
+and MDX pages under [docs](website/src/content/docs/docs/). The
+[homepage](website/src/content/docs/index.md) uses Starlight’s splash
+template and a [custom hero](website/src/components/Hero.astro).
+Add new pages to the sidebar in [astro.config.mjs](website/astro.config.mjs).
+
+With Node.js 24 or newer and npm, run
+
+```sh
+cd website
+npm ci
+npm run dev
+```
+
+To try search, run `npm run build` and then `npm run preview`. The build
+creates the search index and serves the repository’s [install.sh](install.sh)
+at `/install.sh`. GitHub Pages publishes `website/dist/` from `main`.
 
 ## README animation
 

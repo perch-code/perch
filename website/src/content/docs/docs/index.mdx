@@ -1,0 +1,43 @@
+---
+title: Perch documentation
+description: Install Perch on macOS or Linux, review a pull request, and work on an issue in a Git worktree.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+Perch is a desktop app for reviewing code and working with coding agents on
+macOS and Linux. You can connect GitHub, GitLab, or Bitbucket accounts, or
+open a local Git repository.
+
+## Install
+
+Install Git, then run the following command in a terminal.
+
+```sh
+curl -fsSL https://perch.chat/install.sh | sh
+```
+
+Open **Perch** from Applications on macOS or run `perch` on Linux.
+See [Install Perch](/docs/install/) for system requirements, direct downloads,
+and account setup.
+
+## Review a pull request
+
+Press `Cmd-O` (`Ctrl-O` on Linux) and paste a pull request or merge request
+URL. Open **Code** to read the diff. Click **+** next to a line to draft
+a comment or ask an agent a question.
+
+<Screenshot name="tour/overview" alt="Perch showing the inbox, a Rust diff with an inline review thread, and the file tree" />
+
+[Review your first pull request](/docs/first-review/) walks you through following a
+function to its callers, checking your drafts, and posting a review.
+
+## Work on an issue
+
+Open a GitHub or GitLab issue and choose **Start Work**. Perch creates a
+[Git worktree](/docs/starting-work/) so you can change files on a separate branch
+without disturbing your current checkout.
+
+You can [set up a coding agent](/docs/install/#tools), [give it the issue](/docs/first-branch/),
+and [review its changes](/docs/worktree-reviews/) before opening a pull request.
+If your code lives on another machine, [connect over SSH](/docs/remote-engine/).

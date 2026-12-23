@@ -1,0 +1,25 @@
+---
+const { sidebar } = Astro.locals.starlightRoute;
+---
+
+<details class="toc" open>
+  <summary>Docs</summary>
+  <script is:inline>
+    const toc = document.currentScript.parentElement;
+    const narrow = matchMedia('(max-width: 58rem)');
+    toc.open = !narrow.matches;
+    narrow.addEventListener('change', () => { toc.open = !narrow.matches; });
+  </script>
+  <nav aria-label="Documentation">
+    {sidebar.map((group) => group.type === 'group' && (
+      <>
+        <h2>{group.label}</h2>
+        <ul>
+          {group.entries.map((link) => link.type === 'link' && (
+            <li><a href={link.href} aria-current={link.isCurrent ? 'page' : undefined}>{link.label}</a></li>
+          ))}
+        </ul>
+      </>
+    ))}
+  </nav>
+</details>

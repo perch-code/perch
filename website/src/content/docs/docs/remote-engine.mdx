@@ -1,0 +1,231 @@
+---
+title: Remote hosts (SSH)
+description: Keep the Perch window on your desktop and run Git, language servers, and agents on the machine where your code lives.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+
+## Setting up a host
+
+Use a Linux or macOS host (x86_64 or arm64) that you can reach with
+`ssh <host>`. Perch uploads and starts [its own engine](/docs/perchd/#the-apps-own-engine)
+on your first connection. Prepare the host under the account you use for SSH.
+
+1. If you use Claude Code on Linux, install its sandbox dependencies with
+   `apt install bubblewrap socat` or your distribution’s equivalent. See
+   [Without the agent sandbox](/docs/agents/#without-the-agent-sandbox) if you run on a
+   dedicated VM or container.
+2. Make your forge credentials available on the host. For GitHub.com or
+   GitLab.com, run `gh auth login` or `glab auth login` there. For GitHub
+   Enterprise or self-hosted GitLab, sign in on the host with
+   `gh auth login --hostname <host>` or `glab auth login --hostname <host>`
+   and choose **Connect** beside the detected host in **Settings → General →
+   Source forges** after connecting. You can also add any forge account and
+   paste an access token in Settings, which saves it to
+   `$PERCH_HOME/credentials.toml` on the host. Sign in to each agent CLI you
+   plan to use there (`claude`, `codex`, `agy`, or `opencode`).
+
+Open the account menu at the bottom of the sidebar. Choose a saved host or
+**Connect to SSH host…**. You can also enter a host under **Settings →
+Environment** and click **Connect**.
+
+<Screenshot name="guide/environment" alt="Account menu showing the current local environment, two saved SSH hosts, and Connect to SSH host" />
+
+While Perch connects, the main pane shows the current step. Choose
+**Connection details** to see the SSH address and, during installation, the
+`perchd` build. If you already have work open, click the progress ring beside
+the environment in the sidebar. The percentage measures the upload. Perch
+then verifies the file and connects to the engine.
+
+Switching closes the current item in this window and opens the host’s
+repositories and agent runs. Other windows keep their place. Choose **Use
+local environment** in Settings to switch back. The menu includes hosts open
+in other windows. Click × beside an unused host to forget it. Perch saves the
+list in your local `hosts.json`.
+
+Perch reopens the windows from your previous session, including each
+window’s environment, size and open item. A remote window reopens its item
+when its host connects. Closing one window removes it from the session.
+Closing the last window keeps it for the next launch.
+
+**New Window** inherits the environment of the window in front. On a first
+launch with no saved windows, Perch uses the existing `[remote] host` in
+the local config if one is set, or opens locally.
+
+Enter an SSH config alias, `user@host`, or an SSH URL. For a custom port, use
+`chris@devbox:2222` or `ssh://chris@devbox:2222`. Put IPv6 addresses in
+brackets when specifying a port, as in `[fe80::1]:2222`. Perch uses the port
+for the engine, installation, and **Open in Terminal**. For **Open in Editor**
+with a custom port or IPv6 address, use Zed or give the host an alias in
+`~/.ssh/config`.
+
+Connect once from a terminal to accept the host key. Perch connects in batch
+mode, so your SSH credentials must work without a prompt.
+
+On a Mac host, `perchd` runs `caffeinate -i` to prevent idle sleep while the
+engine runs. Closing a laptop’s lid still puts it to sleep.
+
+You can [add or clone a repository](#adding-a-repository-on-a-host) from Perch
+after you connect.
+
+## Adding a repository on a host
+
+In a remote window, choose **Add repository…** to open **Settings →
+Repositories**. The host uses the accounts configured in its own
+**Settings → General → Source forges**.
+
+- **Clone a repository.** Enter a repository URL for GitHub.com, GitLab.com, or
+  any configured host. You can also enter `owner/name` for GitHub.com,
+  `gitlab.com/group/project` for GitLab.com, or `account:path` to select an
+  account explicitly. For example, `work:platform/services/api` selects the
+  GitLab account named `work` for a project in a subgroup. The engine clones
+  into the directory under **Clone into** (`clone_root`, which defaults to
+  your home directory). It can reuse an existing clone of the same repository.
+- **Use an existing clone.** Enter its path on the host, starting with `/` or
+  `~/`.
+
+Press Enter or click **Add**. Perch keeps your entry while the clone runs and
+shows any error so you can correct it.
+
+## Connecting
+
+Windows on the same host share one SSH connection. Perch starts its local engine
+only when a window uses the local environment. For a remote window it runs this
+command.
+
+```sh
+ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 -o ForwardAgent=no -o ForwardX11=no \
+    -o ClearAllForwardings=yes -- <host> <command>
+```
+
+Perch sends engine traffic over SSH’s standard input and output. The host runs
+`~/.perch/bin/perchd-<build> bridge` in your login shell, so it uses the `PATH`
+you set for Git, credential helpers, and agent CLIs. You can override the command for your
+default host with `[remote] command`. See
+[The app’s own engine](/docs/perchd/#the-apps-own-engine).
+
+SSH uses your usual configuration, keys, and agent to log in. Perch disables
+agent, X11, and port forwarding. If your key has a passphrase, load it into
+your SSH agent or macOS keychain first. SSH errors go to the log. To use a
+different SSH program, set `PERCH_SSH` in the app’s environment.
+
+In a remote window, paths belong to the host. For example, `~` refers to your
+home directory on that host.
+
+- **Open in Terminal** starts a shell in the remote directory with
+  `ssh -t -- <host> 'cd -- <path> && exec $SHELL -l'`. Use an absolute path.
+  Perch refuses paths with a quote, backslash, `!`, or control character
+  because shells interpret these differently.
+- **Open in Editor** replaces **Reveal in Finder**. For an absolute path,
+  Perch opens Zed with `zed ssh://<host>/<path>` if the command or app is
+  installed. Otherwise it tries Visual Studio Code with
+  `code --remote ssh-remote+<host> <path>` and tells you if neither can open.
+- **Copy Path** copies the path on the host.
+
+If the connection drops, the window keeps your place and shows the last SSH
+error and a **Reconnect** button, even with the sidebar closed. After a steady
+connection drops, Perch retries immediately in the background, then backs off
+from one second up to 10 seconds. It also retries right away when a window
+gains focus, when macOS wakes from sleep, or when you click **Reconnect**. An
+attempt times out after 30 seconds. A connection that drops within a minute
+keeps its retry delay.
+
+While disconnected, Perch tells you when it cannot send a comment or command. If
+you ask to open an item during the first connection attempt, Perch opens it if
+that attempt succeeds. If you lose the connection *after* sending a request,
+check the list before trying again. The engine might already have created the
+worktree. Perch never repeats that request automatically.
+
+When you reconnect, Perch refreshes the inbox, runs, settings, and open item. It
+keeps text you typed into the composer or review, retries missing images, and
+updates which window has keyboard focus.
+
+If the app and engine use incompatible protocol versions, Perch pauses retries.
+For a bundled engine, the window offers to
+[restart it with a compatible build](/docs/perchd/#when-the-engine-is-another-build). For a
+custom `[remote] command`, it tells you which side needs an update. Click
+**Reconnect** when ready.
+
+In a remote window, repositories, agents and forge settings belong to the
+host. Appearance, display, voice and keyboard shortcuts come from the app’s
+local configuration. **General → Configuration files**
+shows where each file lives. If a file cannot be read, Perch keeps its
+last settings and disables edits to that file. You can still switch the
+window’s environment.
+
+## What runs where
+
+The host keeps forge credentials (including `$PERCH_HOME/credentials.toml`),
+`perch.db`, repositories, worktrees, and engine settings. It runs Git, language
+servers, and agents, and records approvals. Your desktop draws the windows and
+keeps window positions and the `[ui]`, `[display]`, `[voice]`, `[keybindings]`,
+and `[remote]` settings in its local Perch home.
+
+You can close Perch or put your laptop to sleep during a remote run. The host
+finishes active runs, starts queued ones, polls the inbox, and watches checks.
+If a Work run needs your answer, it waits up to eight hours by default. Answer
+in the window when you reconnect.
+
+An engine started by the app stops after 15 minutes with no connected clients,
+queued or active runs, or clones in progress. A run waiting for an answer still
+counts as active. Perch restarts the engine and refreshes your windows when you
+reconnect. An engine you start yourself with `perchd serve` runs until you stop
+it. Stopping the engine interrupts active runs.
+
+## What the app checks
+
+Open **Settings → Environment → Host setup** for failed checks and instructions
+you can copy. **Show details** includes passed checks and optional tools. Each
+affected window also offers **Open Settings**. To see the same list in a
+terminal, run `perch --connect`.
+
+The remote engine checks the host at startup, after a configuration change, and
+when an account connects.
+
+- **Source forge authentication** (`Forge token` in `perch --connect`). The
+  engine looks for a credential for a connected account, including configured
+  Bitbucket and self-hosted accounts. To connect Bitbucket, set its access
+  token in **Settings → General → Source forges**. GitHub and GitLab can also
+  use a `gh` or `glab` login on the host.
+- **Git.** The engine runs `git --version`. If Git is missing, Perch shows the
+  install command for the host’s package manager (apt-get, dnf, yum, pacman,
+  zypper, or apk).
+- **Repositories.** At least one `[[repo]]` entry needs a `root` directory on
+  the host. Perch lists missing directories and provides an **Add repository…**
+  button. When it can determine the repository’s clone URL, it also suggests
+  a Git command.
+- **Coding agents.** Perch shows the path and version for Claude Code, Codex,
+  agy (Gemini), and OpenCode. Any one is enough. If all are missing, the panel
+  prompts you to install Claude Code. It offers
+  `curl -fsSL https://claude.ai/install.sh | bash` for Claude Code,
+  `npm install -g @openai/codex` for Codex, `npm install -g @opencode/cli`
+  for OpenCode, and a link to the agy documentation.
+- **Claude Code’s sandbox.** On Linux, install `bubblewrap` and `socat` on the
+  host’s `PATH`. When you disable Claude Code’s sandbox in config (`[agent]
+  sandbox = false`), this check reads **Off**.
+- **Gemini’s (`agy`) sandbox.** On Linux, `agy`’s `sbox` needs unprivileged
+  user namespaces with `sethostname` allowed (container seccomp profiles such
+  as Podman’s default block `sethostname`). When blocked, Perch surfaces the
+  reason here and refuses sandboxed Gemini print runs up front; turn off
+  Gemini’s sandbox alone (`[agent.gemini] sandbox = false`) on a container or
+  VM host where the machine is already the boundary.
+- **Linux login sessions.** Where logind is available, Perch uses
+  `loginctl show-session` to check whether logging out kills your processes. If
+  it does, add the SSH user to `KillExcludeUsers` in a logind drop-in and
+  restart `systemd-logind`. Perch skips this check on hosts without `loginctl`
+  or logind.
+
+Checks run in the background. Token lookup allows up to 26 seconds (for CLI
+credential checks and a login-shell fallback); each other command has ten
+seconds to respond before the engine reports it as missing. These checks run
+only on remote hosts.
+
+## Limits
+
+- If you set `[remote] command`, you manage engine updates. When Perch reports
+  an incompatible protocol version, install the matching `perchd` on the host
+  and restart it.
+- Use a Linux or macOS host. Windows hosts are unsupported.
+
+To check or restart the engine yourself, see [The remote engine (perchd)](/docs/perchd/).

@@ -1,0 +1,30 @@
+---
+import DocsSearch from './DocsSearch.astro';
+
+const { entry, sidebar, headings } = Astro.locals.starlightRoute;
+const group = sidebar.find((item) =>
+  item.type === 'group' && item.entries.some((link) => link.type === 'link' && link.isCurrent)
+);
+const sections = headings.filter(({ depth }) => depth === 2);
+---
+
+<header class="chapter-head">
+  {group && (
+    <p class="crumb" data-pagefind-ignore>
+      <a href="/docs/">Docs</a><span aria-hidden="true"> / </span>{group.label}
+    </p>
+  )}
+  <h1 id="_top">{entry.data.title}</h1>
+  {entry.data.description && <p class="lede">{entry.data.description}</p>}
+</header>
+{Astro.url.pathname === '/docs/' && <DocsSearch />}
+{group && sections.length > 1 && (
+  <nav class="on-page" aria-label="On this page" data-pagefind-ignore>
+    <details>
+      <summary>On this page</summary>
+      <ul>
+        {sections.map(({ slug, text }) => <li><a href={`#${slug}`}>{text}</a></li>)}
+      </ul>
+    </details>
+  </nav>
+)}

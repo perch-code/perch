@@ -1,0 +1,104 @@
+---
+import tourScript from '../../tour.js?raw';
+
+const captures = import.meta.glob<ImageMetadata>('../../img/tour/*-{light,dark}.webp', {
+  eager: true,
+  import: 'default',
+});
+
+const features = [
+  {
+    id: 'overview',
+    title: 'Review a pull request',
+    description: 'Paste a pull request or merge request URL to open it in Perch. Read comments alongside the lines they refer to and draft your replies as you go.',
+    alt: 'Perch with the GitHub inbox, an inline Rust review thread, and the file tree.',
+    href: '/docs/first-review/',
+  },
+  {
+    id: 'thread',
+    title: 'Ask about a line',
+    description: 'Ask Claude about a change, then bring Codex into the same thread. Their replies stay in Perch until you choose to share them.',
+    alt: 'Two developers, Claude, and Codex discuss snapshot retention in one inline thread.',
+    href: '/docs/posting/#review-threads-and-perch-only-replies',
+  },
+  {
+    id: 'code',
+    title: 'Follow a function beyond the diff',
+    description: 'Jump to its definition, see who calls it, and go back to your review without losing your place.',
+    alt: 'The SlateDB repository tree beside the Rust editor, with the callers of start_compaction_job open below.',
+    href: '/docs/code-navigation/',
+  },
+  {
+    id: 'review',
+    title: 'Get a second opinion',
+    description: 'Ask several agents to review the same changes. Their findings arrive as drafts you can edit, post, or discard.',
+    alt: 'The Review menu with Claude and Codex checked, each with its own model and effort setting.',
+    href: '/docs/worktree-reviews/',
+  },
+  {
+    id: 'issue',
+    title: 'Start work from an issue',
+    description: 'Give an agent its own Git worktree. Check the changes alongside the original issue before opening a pull request.',
+    alt: 'The Create worktree confirmation above SlateDB issue 2233.',
+    href: '/docs/first-branch/',
+  },
+  {
+    id: 'agents',
+    title: 'Bring your coding agents',
+    description: 'Connect Claude Code, Codex, Gemini through Antigravity, or OpenCode. Set a default agent and choose which models to use.',
+    alt: 'Perch’s Agents settings showing default models, Claude Code, and Codex configuration.',
+    href: '/docs/install/#tools',
+  },
+  {
+    id: 'environment',
+    title: 'Work over SSH',
+    description: 'Keep Perch on your desktop while Git, language servers, and agents run on the machine where your code lives.',
+    alt: 'The account menu with the current computer selected and two saved SSH hosts.',
+    href: '/docs/remote-engine/',
+  },
+];
+---
+
+<section id="features" class="tour site-wrap" aria-label="Explore Perch">
+  <div class="tour-controls">
+    <div class="tour-tabs" role="group" aria-label="Features">
+      <a href="#tour-overview"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0V8a3 3 0 0 0-3-3h-4m3-3-3 3 3 3"/></svg>Overview</a>
+      <a href="#tour-thread"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14a3 3 0 0 1-3 3H9l-6 4V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3zM7 8h9M7 12h5"/></svg>Inline chat</a>
+      <a href="#tour-code"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/></svg>Code navigation</a>
+      <a href="#tour-review"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13c4.8-.9 6-2.5 7-8 1 5.5 2.2 7.1 7 8-4.8.9-6 2.5-7 8-1-5.5-2.2-7.1-7-8Zm15-11v6m-3-3h6M19 17v4m-2-2h4"/></svg>Agent reviews</a>
+      <a href="#tour-issue"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 8v8m12-7.5c0 5.5-12 1-12 8"/></svg>Worktrees</a>
+      <a href="#tour-agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="7" width="16" height="13" rx="3"/><path d="M2 12v3m20-3v3M12 7V3H9m0 9v2m6-2v2"/></svg>Agent setup</a>
+      <a href="#tour-environment"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>Remote SSH</a>
+    </div>
+    <div class="appearance" role="group" aria-label="Screenshot appearance" hidden>
+      <button type="button" value="light" aria-label="Light screenshots" title="Light screenshots">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+      </button>
+      <button type="button" value="dark" aria-label="Dark screenshots" title="Dark screenshots">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 0 1 11 3 9 9 0 1 0 21 13Z"/></svg>
+      </button>
+    </div>
+  </div>
+  {features.map(({ id, title, description, alt, href }, i) => {
+    const light = captures[`../../img/tour/${id}-light.webp`];
+    const dark = captures[`../../img/tour/${id}-dark.webp`];
+    return (
+      <div class="tour-panel" id={`tour-${id}`}>
+        <a class="tour-still" title="Open full screenshot" href={light.src}>
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset={dark.src} />
+            <img src={light.src} width={light.width} height={light.height} loading={i === 0 ? 'eager' : 'lazy'} alt={alt} />
+          </picture>
+        </a>
+        <div class="tour-caption">
+          <h2>{title}</h2>
+          <p>{description}</p>
+          <a href={href}>Read the docs <span aria-hidden="true">→</span></a>
+        </div>
+      </div>
+    );
+  })}
+</section>
+
+<!-- Set the active panel and mobile controls without waiting for deferred modules. -->
+<script is:inline set:html={tourScript} />
