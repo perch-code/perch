@@ -1,6 +1,7 @@
 //! Window layout.
 
 pub mod agents;
+pub(crate) mod bottom_drawer;
 pub mod browse;
 pub mod drawer;
 pub mod feedback;
@@ -437,7 +438,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         // Over everything, and only while a drawer's edge is being dragged.
         sidebar::resize_cursor_sheet(state),
         drawer::resize_cursor_sheet(state),
-        agents::monitor::resize_cursor_sheet(state),
+        bottom_drawer::resize_cursor_sheet(state),
     ));
     let root_id = root.view_id();
     // These overlays cover the composer without closing its OS window.
@@ -719,14 +720,8 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                         return EventPropagation::Stop;
                     }
                 }
-                // Cmd-Shift-A opens the Agents dropdown from the bar, and
-                // shuts it, from anywhere; whatever had the keyboard gets it
-                // back as it shuts.
                 if keymap::pressed(Action::ToggleAgents, key, in_box) {
-                    let opener = (!review.agents_dropdown_open.get_untracked())
-                        .then(|| focused_descendant(cx, root_id))
-                        .flatten();
-                    agents::dropdown::toggle(review, key_backend, opener);
+                    agents::toggle(review, focused_descendant(cx, root_id));
                     return EventPropagation::Stop;
                 }
                 let item_shown = review.is_open() && !new_work_open;
@@ -767,15 +762,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     }
                     return EventPropagation::Stop;
                 }
-                // Escape shuts the Agents dropdown wherever the keyboard is.
-                if key.code == Code::Escape
-                    && key.modifiers.is_empty()
-                    && review.agents_dropdown_open.get_untracked()
-                {
-                    agents::dropdown::close(review, true);
-                    return EventPropagation::Stop;
-                }
-                // And the usage popover.
+                // Escape dismisses the usage popover.
                 if key.code == Code::Escape
                     && key.modifiers.is_empty()
                     && review.usage_open.get_untracked()
@@ -1083,9 +1070,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                         return EventPropagation::Stop;
                     }
                 }
-                // Escape closes the panel under the editor, references or
-                // the call hierarchy, when nothing else claims it: a
-                // composer, or something open under a sidebar row.
+                // Leave other drawer tabs open when Escape closes the active one.
                 let claimed = review.composer.with(Option::is_some)
                     || state.renaming.with(Option::is_some)
                     || state.confirm_delete.with(Option::is_some)
@@ -1093,22 +1078,14 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 if key.code == Code::Escape
                     && key.modifiers.is_empty()
                     && !claimed
-                    && review.panel_open()
-                {
-                    review.close_panel();
-                    return EventPropagation::Stop;
-                }
-
-                if key.code == Code::Escape
-                    && key.modifiers.is_empty()
-                    && !claimed
                     && !menu::is_open()
                     && !review.merge_open.get_untracked()
                     && review.close_menu.with_untracked(Option::is_none)
-                    && review.agent_output.with_untracked(Option::is_some)
                 {
-                    agents::detail::close(review);
-                    return EventPropagation::Stop;
+                    if let Some(tab) = review.bottom_tab() {
+                        bottom_drawer::close(review, tab);
+                        return EventPropagation::Stop;
+                    }
                 }
 
                 // `a` opens a composer for the selection, or for the worktree when
@@ -1312,9 +1289,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         })
 }
 
-/// The main pane with nothing open in it: a bar with the Agents button,
-/// and the lights and the drawer control while the drawer is shut, then
-/// the message.
+/// With nothing open, the pane keeps the usual navigation above the message.
 fn empty_pane(
     state: AppState,
     review: ReviewState,
@@ -1336,10 +1311,8 @@ fn pane_with_bar(
     message: impl IntoView + 'static,
 ) -> impl IntoView {
     Stack::vertical((
-        // A bar like an item's, with nothing open in it: the lights and
-        // the drawer control while the drawer is shut, and the Agents
-        // button where it sits on an item, so every item's runs are a
-        // click away from here too.
+        // Like the item bar, take over the lights and drawer control
+        // while the sidebar is closed.
         titlebar::title_bar(
             Stack::horizontal((
                 Stack::horizontal((
@@ -1355,7 +1328,6 @@ fn pane_with_bar(
                         .min_width(0.0)
                         .pointer_events_none()
                 }),
-                agents::dropdown::button(state, review, backend),
                 close,
             ))
             .debug_name("empty bar"),
@@ -1364,6 +1336,7 @@ fn pane_with_bar(
         Container::new(message)
             .debug_name("pane-body")
             .style(|s| s.width_full().flex_grow(1.0_f32).min_height(0.0)),
+        bottom_drawer::view(state, review, backend),
     ))
     .style(|s| s.size_full().flex_col().min_height(0.0))
 }
@@ -1408,11 +1381,6 @@ fn dismiss_popovers(state: AppState, review: ReviewState, hit_path: Option<&[flo
     }
     if review.details_open.get_untracked() && !inside(review.details_anchor.get_untracked()) {
         crate::review::header::close_details(review, false);
-    }
-    if review.agents_dropdown_open.get_untracked()
-        && !inside(review.agents_dropdown_anchor.get_untracked())
-    {
-        agents::dropdown::close(review, false);
     }
     if review.usage_open.get_untracked() && !inside(review.usage_anchor.get_untracked()) {
         usage::close(review, false);
@@ -1766,9 +1734,6 @@ pub(crate) mod tests {
             .find_map(|child| named(child, name))
     }
 
-    /// The window with nothing open has a bar like an item's with the
-    /// Agents button at its end; with the drawer shut, the lights and the
-    /// drawer control sit in it too.
     /// A config with no repositories puts Add repository under "Nothing
     /// open"; one with a repository, or a window the backend has not told
     /// yet, has the words alone.
@@ -1923,7 +1888,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn with_nothing_open_the_bar_has_the_agents_and_with_the_drawer_shut_the_lights() {
+    fn with_nothing_open_agents_works_with_or_without_the_sidebar() {
         let state = AppState::new();
         let review = ReviewState::new();
         state.sidebar_open.set(false);
@@ -1943,14 +1908,8 @@ pub(crate) mod tests {
             .unwrap()
             .get_visual_rect_no_clip();
         assert_eq!(toggle.x0, theme::ACTIVITY_RAIL_WIDTH, "after the lights");
-        let agents = named(harness.root_id(), "agents-button")
-            .unwrap()
-            .get_visual_rect_no_clip();
-        assert_eq!(
-            agents.x1,
-            1400.0 - theme::REVIEW_HEADER_PADDING,
-            "at the bar's end"
-        );
+        assert!(named(harness.root_id(), "agents-button").is_none());
+        assert!(named(harness.root_id(), "agents heading").is_none());
 
         // Beside the lights is the bar's own surface: the window drags
         // from it.
@@ -1959,14 +1918,20 @@ pub(crate) mod tests {
             .expect("nothing under the lane");
         assert_eq!(hit.owning_id(), bar, "the lane took the press");
 
-        // The dropdown opens from the button with nothing open.
-        harness.click(agents.center().x, agents.center().y);
+        // The keyboard can still reach history with the sidebar hidden.
+        let agents = key(
+            Code::KeyA,
+            Key::Character("a".into()),
+            OS_MOD | Modifiers::SHIFT,
+        );
+        harness.dispatch_event(agents.clone());
         harness.rebuild();
         harness.paint();
-        assert!(review.agents_dropdown_open.get());
+        assert!(review.agents_open());
         assert!(named(harness.root_id(), "\"No agent runs yet\"").is_some());
-        harness.click(agents.center().x, agents.center().y);
+        harness.dispatch_event(agents);
         harness.rebuild();
+        assert!(!review.agents_open());
 
         harness.click(toggle.center().x, toggle.center().y);
         harness.rebuild();
@@ -1989,6 +1954,10 @@ pub(crate) mod tests {
             0.0,
             "the drawer's strip has the lights now"
         );
+        assert!(named(bar, "agents-button").is_none());
+        crate::ui::agents::test_support::click(&mut harness, "agents-button");
+        assert!(review.agents_open());
+        assert!(named(harness.root_id(), "agents-list").is_some());
     }
 
     /// New work is titled in the bar, where an item's title goes, and its
@@ -2009,11 +1978,11 @@ pub(crate) mod tests {
         let close = named(bar, "new-work-close")
             .expect("no X in the bar")
             .get_visual_rect_no_clip();
-        let agents = named(bar, "agents-button")
-            .unwrap()
-            .get_visual_rect_no_clip();
-        assert!(title.get_visual_rect_no_clip().x1 <= agents.x0);
-        assert!(agents.x1 <= close.x0, "the X is last");
+        assert!(named(bar, "agents-button").is_none());
+        assert!(
+            title.get_visual_rect_no_clip().x1 <= close.x0,
+            "the X is last"
+        );
         assert_eq!(close.x1, 1400.0 - theme::REVIEW_HEADER_PADDING);
 
         harness.click(close.center().x, close.center().y);
@@ -3007,7 +2976,7 @@ pub(crate) mod tests {
     }
 
     /// Cmd-Shift-B opens the tree in the drawer on the right and shuts it,
-    /// and Cmd-Shift-A opens the Agents dropdown and shuts it, both from
+    /// and Cmd-Shift-A opens the Agents panel and shuts it, both from
     /// the editor. The pane keeps the open file and its editor through all
     /// of it, and the editor gets the keyboard back each time.
     #[test]
@@ -3086,16 +3055,13 @@ pub(crate) mod tests {
         );
         assert_eq!(review.active.get().as_deref(), Some("src/x.rs"));
 
-        // Cmd-Shift-A opens the dropdown and Escape shuts it, giving the
+        // Cmd-Shift-A opens the panel and Escape shuts it, giving the
         // keyboard back; so does Cmd-Shift-A again.
         harness.dispatch_event(agents.clone());
         harness.rebuild();
         harness.paint();
-        assert!(
-            review.agents_dropdown_open.get(),
-            "Cmd-Shift-A did not open the dropdown"
-        );
-        assert!(named(harness.root_id(), "agents-dropdown").is_some());
+        assert!(review.agents_open(), "Cmd-Shift-A did not open the panel");
+        assert!(named(harness.root_id(), "agents-list").is_some());
         harness.dispatch_event(key(
             Code::Escape,
             Key::Named(NamedKey::Escape),
@@ -3103,8 +3069,8 @@ pub(crate) mod tests {
         ));
         harness.rebuild();
         harness.paint();
-        assert!(!review.agents_dropdown_open.get());
-        assert!(named(harness.root_id(), "agents-dropdown").is_none());
+        assert!(!review.agents_open());
+        assert!(named(harness.root_id(), "agents-list").is_none());
         assert!(
             harness.is_focused(editor),
             "Escape did not give the editor the keyboard back"
@@ -3113,7 +3079,7 @@ pub(crate) mod tests {
         harness.rebuild();
         harness.dispatch_event(agents);
         harness.rebuild();
-        assert!(!review.agents_dropdown_open.get());
+        assert!(!review.agents_open());
         assert!(harness.is_focused(editor));
         assert_eq!(review.active.get().as_deref(), Some("src/x.rs"));
     }
@@ -3549,11 +3515,11 @@ pub(crate) mod tests {
             harness.paint();
         };
         press(&mut harness, Code::KeyT, "t", Modifiers::empty());
-        assert!(review.agents_dropdown_open.get(), "`t` is the Agents key");
+        assert!(review.agents_open(), "`t` is the Agents key");
         press(&mut harness, Code::KeyT, "t", Modifiers::empty());
-        assert!(!review.agents_dropdown_open.get(), "`t` again shuts it");
+        assert!(!review.agents_open(), "`t` again shuts it");
         press(&mut harness, Code::KeyA, "a", OS_MOD | Modifiers::SHIFT);
-        assert!(!review.agents_dropdown_open.get(), "Cmd-Shift-A is not");
+        assert!(!review.agents_open(), "Cmd-Shift-A is not");
 
         let control = named(harness.root_id(), "review-control")
             .expect("no Review in the bar")
@@ -3568,10 +3534,7 @@ pub(crate) mod tests {
         harness.rebuild();
         harness.paint();
         press(&mut harness, Code::KeyT, "t", Modifiers::empty());
-        assert!(
-            !review.agents_dropdown_open.get(),
-            "`t` in the box was taken"
-        );
+        assert!(!review.agents_open(), "`t` in the box was taken");
         assert_eq!(review.review_launcher_instructions.get(), "t");
     }
 

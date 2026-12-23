@@ -247,14 +247,19 @@ fn toggle_button(state: AppState) -> impl IntoView {
     })
 }
 
-/// The drawer's footer lines up with the agent strip beneath the document.
-/// It holds the environment switch, any pending update, bug reports, plan
-/// usage and settings.
+/// Leave room for the four footer buttons beside the environment switch.
+pub(super) fn compact_footer(state: AppState) -> bool {
+    state.sidebar_width.get() < 380.0
+}
+
+/// The footer holds the environment switch, any pending update, bug reports,
+/// plan usage, Agents and settings.
 fn footer(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     let controls = match state.review.get_untracked() {
         Some(review) => Stack::horizontal((
             crate::ui::feedback::button(state, review, backend.clone()),
             crate::ui::usage::button(state, review, backend.clone()),
+            crate::ui::agents::button(state, review),
         ))
         .style(|s| s.items_center().gap(4.0))
         .into_any(),
@@ -366,10 +371,12 @@ fn environment_switch(
                     .text_ellipsis()
                     .min_width(0.0)
                     .max_width_full()
-                    // Leave room beside the host for connection progress.
-                    .apply_if(login.with(String::is_empty) || connecting.get(), |s| {
-                        s.hide()
-                    })
+                    // Keep the host legible when space is tight. The avatar
+                    // and switch menu still identify the account.
+                    .apply_if(
+                        login.with(String::is_empty) || connecting.get() || compact_footer(state),
+                        |s| s.hide(),
+                    )
             }),
         Label::derived(environment)
             .debug_name("window-environment-name")

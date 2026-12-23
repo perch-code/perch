@@ -120,7 +120,7 @@ offers **Copy**.
 | Find All References | `Shift-F12` |
 | Show Call Hierarchy | `Shift-Alt-H` |
 | Back, Forward | `Cmd-[`, `Cmd-]` |
-| Close the panel | `Escape` |
+| Close the selected drawer tab | `Escape` |
 
 You can [change these shortcuts](/docs/keyboard-shortcuts/) or assign one to **Go to
 Type Definition**. `Cmd-click` and `Escape` are fixed.
@@ -130,6 +130,11 @@ arrow to see up to ten places in that direction, nearest first. Click a row
 or drag to it and release to jump there.
 
 A single match opens immediately. Pick from the results when several match.
+Results and **Call Hierarchy** open in separate tabs in the bottom drawer,
+alongside [Agents](/docs/agents/#finding-an-agent-run) if it’s open. Switch
+tabs to revisit results or a call tree you’ve expanded. Click **×** on any
+tab to close it. Closing the last tab hides the drawer.
+
 In **Show Call Hierarchy**, expand a caller or switch to **Callees** to follow
 calls in the other direction. Perch shows likely test callers in grey. It looks
 for test paths such as `tests/` and `*.spec.ts`, test annotations such as

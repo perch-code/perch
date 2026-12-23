@@ -176,7 +176,7 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
                         .min_height(0.0)
                         .width_full()
                 }),
-                crate::ui::agents::monitor::strip(app, state, backend.clone()),
+                crate::ui::bottom_drawer::view(app, state, backend.clone()),
             ))
             .style(|s| {
                 s.flex_col()

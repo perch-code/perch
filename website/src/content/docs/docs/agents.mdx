@@ -28,35 +28,44 @@ you [post a reply to the forge](/docs/posting/#choose-who-gets-your-message).
 
 ### Finding an agent run
 
-While an agent runs on the open item, an activity strip sits beneath the
-document on both Conversation and Code without disturbing the Files or Search
-drawer. Click it to expand grouped **Activity** (reads and searches collapsed
-into expandable rows, with errors surfaced immediately) or switch to **Full
-log** to see individual tool calls and the agent’s narration alongside the
-request, response, and usage. Claude reviews show commands as they run. Some
-narration arrives when Claude finishes and appears beside the relevant call.
-The filter searches loaded commands, paths, and messages. Choose **Load earlier
-activity** to include older entries.
+Click the **Agents** sparkle next to Settings at the bottom of the sidebar.
+It opens past runs even when nothing is running. With the sidebar hidden,
+press `Cmd-Shift-A` on macOS or `Ctrl-Shift-A` on other platforms. On macOS
+you can also choose **View → Show Agents**.
 
-An expanded log stays open after the run finishes
-until you fold it. A collapsed strip disappears once the item is idle. Use the
-picker on the bar to switch among concurrent or queued runs, and stop or cancel
-runs directly from the panel.
+The sparkle animates while agents work. Its number counts each task or review
+once, even when several agents are reviewing the same change. An amber dot
+means an agent needs your answer. A blue dot means you have unread results.
 
-Press `Cmd-Shift-A` or open the Agents button in the top bar to see runs across
-all items. An amber dot means a run needs your answer. Active runs appear first.
-The clock on the right shows how long a run has been active or how recently it
-finished. Hover over a shortened prompt to read the rest.
+**Agents** opens in the bottom drawer beneath Conversation or Code, even
+when no agents are running. In Code, switch between **Agents**, **References**,
+and **Call Hierarchy** without losing your place. Drag the drawer’s top edge
+to resize it for all tabs.
 
-Choose the open item's number or **This worktree** to see only its runs and
-reviews. **All items** also shows active runs and up to 15 recent completions
-elsewhere. Use Left and Right to switch scopes, Up and Down to select a run,
-Enter to open it, and Escape to dismiss the list.
+**All items** shows active work first, then unread results marked with a blue
+dot, then history. Open a result to clear its dot. Choose the item number or
+**This worktree** to narrow the list. Use Left and Right to switch scopes, Up
+and Down to select a row, and Enter to open it.
 
-Click the repository and number (or worktree name) in the window bar to open
-the item’s details popover on either tab.
-**View** in a completion notice and **Full log** in Review also open a run.
-Switching items leaves it running.
+- Select an **Ask** or **Work** run to inspect it. Choose **Open thread** to
+  jump to the conversation. Selecting a waiting run opens the request.
+- Each **review** has one row, even with multiple reviewers. Open it to see
+  each reviewer’s progress and the findings. Choose a reviewer for **Activity**
+  or select **Full log** beside their name. The back arrow returns to the
+  review, then to the list.
+
+**Activity** groups reads and searches and shows errors as they happen.
+**Full log** shows individual tool calls, narration, the request, the response,
+and usage. Claude reviews show commands as they run. Some narration arrives
+when Claude finishes and appears beside the relevant call. The filter searches
+loaded commands, paths, and messages. Choose **Load earlier activity** to
+include older entries.
+
+Use **Stop** to end a running task or **Cancel** to remove a queued one.
+The tab stays open when a run finishes. Click **×** beside **Agents** or
+press Escape while the tab is selected to close it. Closing the tab or
+switching items leaves the work running.
+Click a completion notice to jump to the result.
 
 Each agent has its own concurrency limit and starts queued runs in order. By
 default, each agent runs up to four at a time. A queued run for one agent never

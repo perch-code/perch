@@ -501,7 +501,7 @@ fn new_state(shared: Option<&AppState>) -> AppState {
     state
 }
 
-/// Every run ID currently open in `review.agent_output` across all windows
+/// Every run ID currently open in `review.agent_output()` across all windows
 /// sharing `state`'s environment-wide `agent_run_events` store.
 pub(crate) fn open_agent_outputs(state: AppState) -> Vec<String> {
     let target = state.agent_run_events.id();
@@ -511,7 +511,7 @@ pub(crate) fn open_agent_outputs(state: AppState) -> Vec<String> {
                 .borrow()
                 .iter()
                 .filter(|w| w.state.agent_run_events.id() == target)
-                .filter_map(|w| w.review.agent_output.try_get_untracked().flatten())
+                .filter_map(|w| w.review.agent_output())
                 .collect()
         })
         .unwrap_or_default()
@@ -3142,7 +3142,9 @@ mod tests {
                 has_more: false,
             },
         );
-        win.review.agent_output.set(Some("open-in-win".into()));
+        win.review
+            .agent_panel
+            .set(crate::review::model::AgentPanel::Run("open-in-win".into()));
         for i in 0..6 {
             deliver_as_is(
                 &env,

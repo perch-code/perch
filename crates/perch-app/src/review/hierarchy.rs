@@ -14,15 +14,13 @@
 use std::rc::Rc;
 
 use floem::prelude::*;
-use floem::reactive::{Effect, Memo, SignalGet, SignalUpdate, SignalWith};
-use floem::views::{
-    dyn_container, dyn_stack, Container, Decorators, Empty, Label, ScrollExt, Stack,
-};
+use floem::reactive::{Effect, SignalGet, SignalUpdate, SignalWith};
+use floem::views::{dyn_stack, Container, Decorators, Empty, Label, ScrollExt, Stack};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
 use crate::review::model::{Direction, Hierarchy, HierarchyAsk, Located, ReviewState, Symbol};
-use crate::review::references::{self, close_button, line_text, panel_frame};
+use crate::review::references::{self, line_text};
 use crate::theme;
 use crate::ui::widgets::{clickable, sidebar_glyph};
 
@@ -168,71 +166,28 @@ fn indent(depth: usize) -> f64 {
 /// sends the asks the tree queued, since it holds the backend and the
 /// events that queue them do not.
 pub fn panel(state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    {
-        let backend = backend.clone();
-        Effect::new(move |_| {
-            let asks = state.pending_calls.get();
-            if asks.is_empty() {
-                return;
-            }
-            state.pending_calls.set(Vec::new());
-            for (token, item, direction) in asks {
-                backend.calls(token, item, direction);
-            }
-        });
-    }
-    // Keyed on whether there is a panel, not on what is in it: the answer
-    // landing must not rebuild the handle under a drag.
-    let open = Memo::new(move |_| state.hierarchy.with(Option::is_some));
-    dyn_container(
-        move || open.get(),
-        move |open| {
-            if open {
-                panel_frame(state, header(state), tree(state)).into_any()
-            } else {
-                Empty::new().into_any()
-            }
-        },
-    )
-    .style(|s| s.width_full().flex_shrink(0.0_f32))
+    Effect::new(move |_| {
+        let asks = state.pending_calls.get();
+        if asks.is_empty() {
+            return;
+        }
+        state.pending_calls.set(Vec::new());
+        for (token, item, direction) in asks {
+            backend.calls(token, item, direction);
+        }
+    });
+    tree(state)
 }
 
-/// "Callers of `run`", the direction toggle, and the close glyph.
-fn header(state: ReviewState) -> impl IntoView {
-    let heading = move || {
-        state.hierarchy.with(|h| {
-            h.as_ref()
-                .map(|h| h.direction.heading().to_string())
-                .unwrap_or_default()
-        })
-    };
+pub(crate) fn toolbar(state: ReviewState) -> impl IntoView {
     let symbol = move || {
         state
             .hierarchy
             .with(|h| h.as_ref().map(|h| h.root.name.clone()).unwrap_or_default())
     };
 
-    Stack::horizontal((
-        Label::derived(heading).style(|s| {
-            s.font_size(theme::TEXT_META)
-                .color(theme::fg_muted())
-                .selectable(false)
-                .flex_shrink(0.0_f32)
-        }),
-        Label::derived(symbol).style(|s| {
-            s.font_family(theme::CODE_FONT_STACK.to_string())
-                .font_size(theme::TEXT_BADGE)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
-                .margin_left(5.0)
-                .text_ellipsis()
-                .min_width(0.0)
-                .flex_grow(1.0_f32)
-                .selectable(false)
-        }),
-        toggle(state),
-        close_button(move || state.close_panel()).style(|s| s.margin_left(8.0)),
-    ))
+    Stack::horizontal((references::symbol_label(symbol), toggle(state)))
+        .style(|s| s.items_center().min_width(0.0).gap(10.0))
 }
 
 /// Callers | Callees: the direction, as two pills with the chosen one
@@ -365,14 +320,16 @@ fn item_row(
                 } else {
                     theme::fg()
                 })
-                .flex_shrink(0.0_f32)
+                .text_ellipsis()
+                .min_width(0.0)
                 .selectable(false)
         }),
         Label::derived(move || place.clone()).style(|s| {
             s.font_size(theme::TEXT_BADGE)
                 .color(theme::fg_subtle())
                 .margin_left(8.0)
-                .flex_shrink(0.0_f32)
+                .text_ellipsis()
+                .min_width(0.0)
                 .selectable(false)
         }),
         if text.is_empty() {
@@ -637,6 +594,80 @@ mod tests {
     }
 
     #[test]
+    fn drawer_tabs_share_the_same_space_and_close_independently() {
+        use crate::review::model::{BottomTab, ItemTab, Locations, References};
+        use crate::ui::agents::test_support::{click, rect, settle, shown};
+
+        let (mut h, app, state) = crate::review::header::tests::pull_request_harness();
+        state.show_tab(ItemTab::Code);
+        app.bottom_drawer_height.set(Some(235.0));
+        settle(&mut h);
+        let full = rect(&h, "pane-body");
+        click(&mut h, "agents-button");
+        let body = rect(&h, "pane-body");
+        let drawer = rect(&h, "bottom drawer");
+        assert_eq!(drawer.height(), crate::theme::BOTTOM_BAR_HEIGHT + 235.0);
+        assert_eq!(body.y1, drawer.y0);
+        assert!(!shown(&h, "drawer tab References"));
+
+        state.open_references(References {
+            kind: Locations::References,
+            symbol: "run".into(),
+            locations: vec![],
+            pending: true,
+            token: 2,
+            failed: None,
+            asked: None,
+        });
+        settle(&mut h);
+        assert_eq!(state.bottom_tab(), Some(BottomTab::References));
+        let mut tree = Hierarchy::new(item("run", 0), root_place(), Direction::Callers, 1);
+        tree.fill(1, vec![call("main", 8, "run()")]);
+        state.open_hierarchy(tree);
+        settle(&mut h);
+        assert_eq!(state.bottom_tab(), Some(BottomTab::CallHierarchy));
+        assert_eq!(rect(&h, "pane-body"), body);
+        for name in ["Agents", "References", "Call Hierarchy"] {
+            let label = rect(&h, &format!("drawer tab {name}"));
+            let close = rect(&h, &format!("close {name} tab"));
+            assert!(label.width() > 0.0 && close.x0 >= label.x1 && close.width() >= 20.0);
+            assert!(rect(&h, "drawer tabs").contains(close.center()));
+        }
+
+        // A result arriving for another tab doesn't bring it to the front.
+        state.finish_references(2, Ok(vec![root_place()]));
+        settle(&mut h);
+        assert_eq!(state.bottom_tab(), Some(BottomTab::CallHierarchy));
+        click(&mut h, "drawer tab Agents");
+        assert!(shown(&h, "agents-list"));
+        assert_eq!(rect(&h, "bottom drawer"), drawer);
+        click(&mut h, "drawer tab References");
+        assert_eq!(state.references.get().unwrap().locations.len(), 1);
+        assert_eq!(rect(&h, "pane-body"), body);
+        click(&mut h, "close References tab");
+        assert!(state.references.get().is_none());
+        assert!(
+            state.agents_visible(),
+            "return to the previously selected tab"
+        );
+
+        click(&mut h, "drawer tab Call Hierarchy");
+        assert_eq!(state.hierarchy.get().unwrap().rows.len(), 2);
+        click(&mut h, "close Agents tab");
+        assert_eq!(state.bottom_tab(), Some(BottomTab::CallHierarchy));
+        assert_eq!(rect(&h, "pane-body"), body);
+        h.dispatch_event(crate::ui::tests::key(
+            Code::Escape,
+            Key::Named(NamedKey::Escape),
+            Modifiers::empty(),
+        ));
+        settle(&mut h);
+        assert!(state.bottom_tab().is_none());
+        assert!(!shown(&h, "bottom drawer"));
+        assert_eq!(rect(&h, "pane-body"), full);
+    }
+
+    #[test]
     fn the_panel_opens_when_the_server_names_a_function_and_not_otherwise() {
         let state = ReviewState::new();
         state.set_server_status(
@@ -684,7 +715,10 @@ mod tests {
         let open = state.hierarchy.get().expect("the panel opened");
         assert_eq!(open.direction, Direction::Callers);
         assert_eq!(open.rows.len(), 1);
-        assert!(state.references.get().is_none(), "one panel at a time");
+        assert!(
+            state.references.get().is_some(),
+            "references should stay open"
+        );
         let queued = state.pending_calls.get();
         assert_eq!(queued.len(), 1);
         assert_eq!(
@@ -708,10 +742,10 @@ mod tests {
             Some(Direction::Callees)
         );
 
-        // Escape closes whichever panel is open.
-        assert!(state.panel_open());
-        state.close_panel();
-        assert!(!state.panel_open());
+        state.close_hierarchy();
+        assert!(state.hierarchy.get().is_none());
+        assert!(state.pending_calls.get().is_empty());
+        assert!(state.references.get().is_some());
     }
 
     /// Asked while the server loads: the prepare says so in a notice, as a

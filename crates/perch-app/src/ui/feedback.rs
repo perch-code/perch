@@ -131,7 +131,6 @@ pub fn open(app: AppState, review: ReviewState, kind: FeedbackKind, opener: Opti
     app.show_sidebar(true);
     crate::review::review_menu::close(review, false);
     crate::review::header::close_details(review, false);
-    crate::ui::agents::dropdown::close(review, false);
     crate::ui::usage::close(review, false);
     if app.feedback.with_untracked(Option::is_none) {
         app.feedback.set(Some(FeedbackDraft::new(kind)));
@@ -1546,12 +1545,11 @@ mod tests {
             "{bug:?} {gauge:?}"
         );
         assert!(footer.contains(bug.center()) && footer.contains(gauge.center()));
-        // Settings' gear comes last, on the gutter.
+        // Agents sits between plan usage and the gear on the gutter.
+        let agents = rect(&harness, "agents-button");
         let gear = rect(&harness, "settings-button");
-        assert!(
-            gauge.x1 <= gear.x0 && gear.x0 - gauge.x1 < 16.0,
-            "{gauge:?} {gear:?}"
-        );
+        assert!(gauge.x1 <= agents.x0 && agents.x1 <= gear.x0);
+        assert!(footer.contains(agents.center()));
         assert!(
             (footer.x1 - theme::NAV_GUTTER - gear.x1).abs() < 1.0,
             "on the gutter: {footer:?} {gear:?}"
@@ -1712,16 +1710,16 @@ mod tests {
     }
 
     #[test]
-    fn the_dropdowns_shut_each_other_and_the_draft_waits() {
+    fn the_agents_panel_preserves_the_feedback_draft() {
         let (mut harness, app, review, _commands) = empty_window();
         click(&mut harness, "feedback-button");
         update(app, |d| d.title = "Half a report".into());
         click(&mut harness, "agents-button");
-        assert!(review.agents_dropdown_open.get());
+        assert!(review.agents_open());
         assert!(!review.feedback_open.get());
         click(&mut harness, "feedback-button");
         assert!(review.feedback_open.get());
-        assert!(!review.agents_dropdown_open.get());
+        assert!(review.agents_open());
         assert_eq!(
             draft_with(app, |d| d.title.clone()).as_deref(),
             Some("Half a report")

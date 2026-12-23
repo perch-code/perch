@@ -7,15 +7,19 @@ import Screenshot from '../../../components/Screenshot.astro';
 
 ## Choose your reviewers
 
-Open **Review → Settings**. Check the agents you want, choose a model and
-effort for each, then click **Run review**. An unavailable agent shows the reason.
+On a PR, open **Review → Agent review**. On a worktree without a PR, open
+**Review**. Check the agents you want, choose a model and effort for each,
+then click **Run review**. An unavailable agent shows the reason.
 
 <Screenshot name="guide/reviewers" alt="Review menu with Claude and Codex selected, model and effort controls, a Changes selector, and Run review" />
 
-On a PR, switch between **Your review** and **Agents** in the Review popover to
-check drafts, edit the summary, and choose a verdict. The Review button counts
-your drafts, while active review progress appears in the bottom activity strip.
-Worktrees without a PR show only agent settings.
+Click the sparkle beside Settings at the bottom of the sidebar, then select
+the review. You can also choose **View in Agents** in the review form. The
+[Agents panel](/docs/agents/#finding-an-agent-run) shows each reviewer’s latest
+action, log, and findings. Select a finding to jump to its line or discussion.
+
+On a PR, the Review button counts your drafts. Open **Review → Your review**
+to check them, edit the summary, and choose a verdict.
 
 ## Choose what to review
 
@@ -47,8 +51,9 @@ in unresolved threads and identify whose requested changes are still missing.
 
 ## Reopen or repeat a review
 
-Perch saves a read-only copy of the diff, commits, and files used for each
-review. You can reopen the exact lines a reviewer saw after the branch moves or
+Open **Agents**, select the review, and choose **Open snapshot**. Perch saves
+a read-only copy of the diff, commits, and files used for each review.
+You can reopen the exact lines a reviewer saw after the branch moves or
 an external worktree is deleted. Opening an old review leaves your current
 checkout alone.
 
@@ -58,14 +63,15 @@ unavailable in Perch. Gemini (Antigravity CLI 1.5.5+) and OpenCode (2.3.0+) use
 Perch’s review instructions. OpenCode reads the saved diff with file tools and
 no shell. The menu explains why a missing or incompatible CLI cannot run.
 
-**Retry** runs the same review against the saved snapshot with the same
-settings. **Review latest** takes a new snapshot of the branch. When multiple
-reviewers or repeat reviews report the same problem, Perch runs an automatic
-consolidation pass to group duplicates and pick the clearest version as the
-primary comment and PR draft. Other reviewers’ reports and verification notes
-stay collapsed in an **other reviews** drawer underneath it, where you can
-expand to compare, copy, swap into the draft, or unlink. Later reviews that repeat a dismissed finding
-are linked under it without reopening or re-drafting it. Configure which model
+**Retry** reruns failed or incomplete reviewers against the saved snapshot
+with the same settings. **Run review** takes a new snapshot of the branch.
+When multiple reviewers or repeat reviews report the same problem, Perch
+runs an automatic consolidation pass to group duplicates and pick the
+clearest version as the primary comment and PR draft. Other reviewers’ reports
+and verification notes stay collapsed in an **other reviews** drawer underneath
+it, where you can expand to compare, copy, swap into the draft, or unlink.
+Later reviews that repeat a dismissed finding are linked under it without
+reopening or re-drafting it. Configure which model
 runs consolidation under **Settings → Agents → Review consolidation model**
 (or set it to **Off** to keep heuristic matching only). History includes each
 attempt, including failures and reviews that found nothing.

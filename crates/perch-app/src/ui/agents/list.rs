@@ -1,32 +1,21 @@
-//! Global agent history. Working runs lead the list, then finished ones.
-//! Within each, the open item's come first. The scope switch can narrow
-//! the list to just that item.
-//!
-//! A question's run goes to its thread on Conversation, where its answer
-//! is; a reviewer's run, or a review's row, to the review in the Review
-//! popover, where its findings are. Under the pointer a row offers Stop
-//! while its run works and Retry once it failed.
-//!
-//! The button sits before the item's one action, where Review opens its
-//! popover, and on the pane with nothing open, so the runs can be reached
-//! from anywhere. Its count is every item's running and queued work, and a
-//! dot says a run is waiting on the reader.
+//! The Agents panel lists active work, unread results, and then history.
+//! Within each section, the open item's runs come first. Reviews
+//! get one row each, including while preparing or reconciling findings.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use floem::event::EventPropagation;
 use floem::prelude::*;
-use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalTrack, SignalUpdate, SignalWith};
-use floem::style::Position;
+use floem::reactive::{Memo, RwSignal, SignalGet, SignalTrack, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, ScrollExt, Stack};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
-use crate::review::cards::{hover_action, tip_on_overflow, tip_with, track_hover};
+use crate::review::cards::{hover_action, tip_on_overflow, track_hover};
 use crate::review::model::ReviewState;
-use crate::review::{header, review_launch, run_view, threads};
-use crate::state::AppState;
+use crate::review::{header, run_view, threads};
+use crate::state::{AgentTarget, AppState};
 use crate::ui::widgets::{clickable, on_press, sidebar_glyph};
 use crate::{theme, timefmt};
 
@@ -35,193 +24,21 @@ use super::model::{
     history_runs_with_reviews, item_runs, seconds_between, with_every_review, AgentReviewRunGroup,
     AgentRunEntry, AgentRunPurpose, AgentRunStatus, AgentRunSummary,
 };
-use super::{detail, queue_position, reviews, run_actions};
+use super::{close, detail, queue_position, reviews, run_actions};
 
-/// How many finished runs the dropdown lists.
-pub const RECENT_RUNS: usize = 15;
-const HEADER_HEIGHT: f64 = 48.0;
-const ROW_HEIGHT: f64 = 54.0;
-const ROW_GAP: f64 = 2.0;
-const LIST_PADDING: f64 = 5.0;
-
-/// Leave room below the bar and open on whole rows.
-fn list_height(window_height: f64) -> f64 {
-    let room = (window_height - theme::REVIEW_HEADER_HEIGHT - 12.0)
-        .min(theme::AGENTS_DROPDOWN_MAX_HEIGHT)
-        - HEADER_HEIGHT;
-    let padding = 2.0 * LIST_PADDING - ROW_GAP;
-    let stride = ROW_HEIGHT + ROW_GAP;
-    let count = ((room - padding) / stride).floor().max(1.0);
-    count * stride + padding
-}
-
-/// The button, and the dropdown under it while it is open.
-pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    let count = Memo::new(move |_| {
-        let (running, queued) = app.active_agent_counts();
-        running + queued
-    });
-    let waiting = move || review.approvals.with(|pending| !pending.is_empty());
-    // The glyph alone, with the count and the dot pinned to its corners.
-    let button = Stack::new((
-        sidebar_glyph(SidebarIcon::Agents, theme::fg_muted).style(|s| s.pointer_events_none()),
-        Label::derived(move || count.get().to_string())
-            .debug_name("agents count")
-            .style(move |s| {
-                s.position(Position::Absolute)
-                    .inset_top(-1.0)
-                    .inset_right(-3.0)
-                    .font_size(10.0)
-                    .font_weight(theme::weight_emphasis())
-                    .color(theme::running())
-                    .height(15.0)
-                    .min_width(15.0)
-                    .padding_horiz(3.0)
-                    .border(1.5)
-                    .border_color(theme::canvas())
-                    .border_radius(7.5)
-                    .background(theme::github_bg())
-                    .items_center()
-                    .justify_center()
-                    .selectable(false)
-                    .pointer_events_none()
-                    .apply_if(count.get() == 0, |s| s.hide())
-            }),
-        Empty::new().debug_name("agents waiting").style(move |s| {
-            s.position(Position::Absolute)
-                .inset_bottom(3.0)
-                .inset_right(3.0)
-                .size(8.0, 8.0)
-                .border(1.5)
-                .border_color(theme::canvas())
-                .border_radius(4.0)
-                .background(theme::draft_yellow())
-                .pointer_events_none()
-                .apply_if(!waiting(), |s| s.hide())
-        }),
-    ));
-    let button_id = button.view_id();
-    let click_backend = backend.clone();
-    let key_backend = backend.clone();
-    let button = button
-        .on_event_stop(el::Click, move |_, _| {
-            toggle(review, &click_backend, Some(button_id))
-        })
-        .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-            if matches!(key.code, Code::Enter | Code::Space) {
-                toggle(review, &key_backend, Some(button_id));
-                EventPropagation::Stop
-            } else {
-                EventPropagation::Continue
-            }
-        })
-        .style(move |s| {
-            clickable(s)
-                .size(30.0, 30.0)
-                .items_center()
-                .justify_center()
-                .border_radius(9.0)
-                .keyboard_navigable()
-                .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
-                .hover(|s| s.background(theme::canvas_hover()))
-                .apply_if(review.agents_dropdown_open.get(), |s| {
-                    s.background(theme::canvas_hover())
-                })
-        })
-        .debug_name("agents-button");
-
-    let stack = Stack::new((
-        tip_with(button, || {
-            crate::keymap::tip("Agents", crate::keymap::Action::ToggleAgents)
-        }),
-        dyn_container(
-            move || review.agents_dropdown_open.get(),
-            move |open| {
-                if open {
-                    popover(app, review, backend.clone()).into_any()
-                } else {
-                    Empty::new().into_any()
-                }
-            },
-        )
-        .style(|s| {
-            s.position(Position::Absolute)
-                .inset_top(34.0)
-                .inset_right(0.0)
-                .z_index(100)
-        }),
-    ));
-    // A press outside the button and what hangs from it shuts it: see
-    // `ui::dismiss_popovers`.
-    let anchor = stack.view_id();
-    Effect::new(move |_| {
-        if review.agents_dropdown_open.get() {
-            review.agents_dropdown_anchor.set(Some(anchor));
-        }
-    });
-    stack
-        .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-            if key.code == Code::Escape
-                && key.modifiers.is_empty()
-                && review.agents_dropdown_open.get_untracked()
-            {
-                close(review, true);
-                EventPropagation::Stop
-            } else {
-                EventPropagation::Continue
-            }
-        })
-        // The bar it sits in lets the pointer through everywhere but its
-        // controls; this is one.
-        .style(|s| {
-            s.position(Position::Relative)
-                .flex_shrink(0.0_f32)
-                .pointer_events_auto()
-        })
-}
-
-/// Open the dropdown, or shut it when it is open. `opener` gets the
-/// keyboard back when it shuts.
-pub fn toggle(review: ReviewState, backend: &Backend, opener: Option<floem::ViewId>) {
-    if review.agents_dropdown_open.get_untracked() {
-        close(review, true);
-    } else {
-        open(review, backend, opener);
-    }
-}
-
-/// Open the dropdown over whatever else hangs from the bar, and ask for
-/// the runs it lists.
-pub fn open(review: ReviewState, backend: &Backend, opener: Option<floem::ViewId>) {
-    crate::review::header::close_details(review, false);
-    crate::review::review_menu::close(review, false);
-    crate::ui::usage::close(review, false);
-    crate::ui::feedback::close(review, false);
-    review.agents_dropdown_opener.set(opener);
-    review.agents_dropdown_open.set(true);
-    backend.load_agent_runs(RECENT_RUNS);
-}
-
-/// Shut the dropdown, giving the keyboard back to what had it when it
-/// opened when `restore_focus`.
-pub fn close(review: ReviewState, restore_focus: bool) {
-    if !review.agents_dropdown_open.get_untracked() {
-        return;
-    }
-    review.agents_dropdown_open.set(false);
-    let opener = review.agents_dropdown_opener.get_untracked();
-    review.agents_dropdown_opener.set(None);
-    if restore_focus {
-        if let Some(opener) = opener {
-            opener.request_focus();
-        }
-    }
-}
+/// Finished runs from other items. The open item also has pagination.
+const RECENT_RUNS: usize = 15;
+const ROW_HEIGHT: f64 = 48.0;
 
 /// Go to a run where it is read: see `super::reveal`. A run on the item
 /// open is brought into view in place; another item is opened first, and
 /// the run brought into view once its discussion has landed.
-pub fn go_to_run(app: AppState, review: ReviewState, backend: &Backend, run: &AgentRunSummary) {
+pub(super) fn go_to_run(
+    app: AppState,
+    review: ReviewState,
+    backend: &Backend,
+    run: &AgentRunSummary,
+) {
     close(review, false);
     let Some(item_id) = run
         .item_id
@@ -245,13 +62,13 @@ pub fn go_to_run(app: AppState, review: ReviewState, backend: &Backend, run: &Ag
         return;
     }
     let navigation_id = backend.view_agent_owner(&item_id);
-    app.begin_agent_run_navigation(item_id, run.id.clone(), navigation_id);
+    app.begin_agent_run_navigation(item_id, AgentTarget::Run(run.id.clone()), navigation_id);
     app.begin_review(review, "Reading the discussion");
 }
 
-/// Compare runs on the fields a dropdown row displays or acts on, ignoring
+/// Compare runs on the fields a list row displays or acts on, ignoring
 /// streaming progress (`latest_activity`, `last_event_sequence`, `steps`,
-/// `response`, usage) so live output does not rebuild the whole dropdown.
+/// `response`, usage) so live output does not rebuild the whole list.
 fn run_row_eq(a: &AgentRunSummary, b: &AgentRunSummary) -> bool {
     a.id == b.id
         && a.item_id == b.item_id
@@ -308,30 +125,31 @@ impl PartialEq for ThisItem {
     }
 }
 
-/// What the dropdown lists: the open item's runs, what is working on
-/// the other items, and the runs that finished last on them.
+/// The open item's runs, active work elsewhere, and recent completions.
 #[derive(Clone)]
 struct Listing {
+    starting: Vec<String>,
     this: Option<ThisItem>,
-    working: Vec<AgentRunSummary>,
-    finished: Vec<AgentRunSummary>,
+    working: Vec<AgentRunEntry>,
+    finished: Vec<AgentRunEntry>,
 }
 
 impl PartialEq for Listing {
     fn eq(&self, other: &Self) -> bool {
-        self.this == other.this
+        self.starting == other.starting
+            && self.this == other.this
             && self.working.len() == other.working.len()
             && self
                 .working
                 .iter()
                 .zip(&other.working)
-                .all(|(a, b)| run_row_eq(a, b))
+                .all(|(a, b)| entry_eq(a, b))
             && self.finished.len() == other.finished.len()
             && self
                 .finished
                 .iter()
                 .zip(&other.finished)
-                .all(|(a, b)| run_row_eq(a, b))
+                .all(|(a, b)| entry_eq(a, b))
     }
 }
 
@@ -339,6 +157,17 @@ fn listing(app: AppState, review: ReviewState, this_only: bool) -> Listing {
     let this_id = review
         .item
         .with(|item| item.as_ref().map(|item| item.id.clone()));
+    // Launch precedes the first group record. Keep the panel in step
+    // with the footer badge during that interval.
+    let starting = app.review_launching.with(|launches| {
+        let mut ids = launches
+            .keys()
+            .filter(|id| !this_only || this_id.as_ref().is_none_or(|here| here == *id))
+            .cloned()
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    });
     let elsewhere = |run: &AgentRunSummary| this_id.is_none() || run.item_id != this_id;
     app.agent_runs.with(|runs| {
         let this = this_id.clone().map(|id| {
@@ -354,6 +183,7 @@ fn listing(app: AppState, review: ReviewState, this_only: bool) -> Listing {
         });
         if this_only && this.is_some() {
             return Listing {
+                starting,
                 this,
                 working: Vec::new(),
                 finished: Vec::new(),
@@ -364,17 +194,42 @@ fn listing(app: AppState, review: ReviewState, this_only: bool) -> Listing {
                 .flat_map(|groups| groups.iter().cloned())
                 .collect::<Vec<_>>()
         });
-        let working = active_groups_with_reviews(runs, None, &review_groups)
+        let active = active_groups_with_reviews(runs, None, &review_groups)
             .into_iter()
             .flat_map(|group| group.runs)
-            .filter(|run| elsewhere(run))
-            .collect();
-        let finished = history_runs_with_reviews(runs, &review_groups)
-            .into_iter()
-            .filter(|run| elsewhere(run))
-            .take(RECENT_RUNS)
-            .collect();
+            .filter(elsewhere)
+            .collect::<Vec<_>>();
+        let active_reviews = review_groups
+            .iter()
+            .filter(|s| s.group.status.is_active() && Some(&s.group.item_id) != this_id.as_ref())
+            .cloned()
+            .collect::<Vec<_>>();
+        let working =
+            with_every_review(group_review_runs(&active, &review_groups), &active_reviews);
+        // An unread result must stay reachable even if a newer page of
+        // history has pushed it out, or no reviewer run was admitted.
+        let finished = app.unread_agent_results.with(|unread| {
+            let recent = history_runs_with_reviews(runs, &review_groups)
+                .into_iter()
+                .filter(elsewhere)
+                .enumerate()
+                .filter_map(|(i, run)| {
+                    (i < RECENT_RUNS || unread.contains(&AgentTarget::Run(run.id.clone())))
+                        .then_some(run)
+                })
+                .collect::<Vec<_>>();
+            let unread_reviews = review_groups
+                .iter()
+                .filter(|s| {
+                    Some(&s.group.item_id) != this_id.as_ref()
+                        && unread.contains(&AgentTarget::Review(s.group.id.clone()))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            with_every_review(group_review_runs(&recent, &review_groups), &unread_reviews)
+        });
         Listing {
+            starting,
             this,
             working,
             finished,
@@ -384,7 +239,7 @@ fn listing(app: AppState, review: ReviewState, this_only: bool) -> Listing {
 
 /// Keep a reference to another item short enough to read alongside the
 /// agent and duration, even when the item's title is a whole sentence.
-fn item_label(app: AppState, item: &perch_core::Item) -> String {
+pub(super) fn item_label(app: AppState, item: &perch_core::Item) -> String {
     if let Some(subject) = &item.subject {
         let repo = subject.repo();
         let reference = subject
@@ -404,7 +259,7 @@ struct Rows {
     selected: RwSignal<Option<String>>,
     /// Whether the arrows have been used. The first row has the keyboard
     /// from the start, but is lit for it only once the keys are in use,
-    /// so a click that opens the dropdown doesn't light a row it isn't on.
+    /// so a click that opens the list doesn't light a row it isn't on.
     keyed: RwSignal<bool>,
 }
 
@@ -436,45 +291,81 @@ impl Rows {
     }
 }
 
-fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+/// Keep the scope and position when returning from a review or a log.
+#[derive(Clone, Copy)]
+pub(super) struct Selection {
+    pub this_only: RwSignal<bool>,
+    pub row: RwSignal<Option<String>>,
+}
+
+pub(super) fn page(
+    app: AppState,
+    review: ReviewState,
+    backend: Rc<Backend>,
+    selection: Selection,
+) -> impl IntoView {
+    backend.load_agent_runs(RECENT_RUNS);
     let rows = Rows {
         ids: Rc::new(RefCell::new(Vec::new())),
-        selected: RwSignal::new(None),
+        selected: selection.row,
         keyed: RwSignal::new(false),
     };
-    // The open item's runs, the first page, the first time it is listed.
-    if let Some(id) = review
-        .item
-        .with_untracked(|item| item.as_ref().map(|item| item.id.clone()))
-    {
-        super::load_item_runs(app, &backend, &id);
-    }
-    let this_only = RwSignal::new(false);
+    let this_only = selection.this_only;
     let listing = Memo::new(move |_| {
         let current = this_only.get();
-        (listing(app, review, current), current)
+        (
+            listing(app, review, current),
+            current,
+            app.unread_agent_results.get(),
+        )
     });
     let build_rows = rows.clone();
     let body = dyn_container(
         move || listing.get(),
-        move |(listing, current)| {
+        move |(listing, current, unread)| {
             build_rows.ids.borrow_mut().clear();
             let rows = &build_rows;
             let this_empty = listing.this.as_ref().is_none_or(|this| {
                 this.entries.is_empty() && this.page.is_none_or(|(more, _)| !more)
             });
-            if this_empty && listing.working.is_empty() && listing.finished.is_empty() {
+            if this_empty
+                && listing.starting.is_empty()
+                && listing.working.is_empty()
+                && listing.finished.is_empty()
+            {
                 let loading = listing
                     .this
                     .is_some_and(|this| this.page.is_some_and(|(_, loading)| loading));
                 return empty_state(loading, current).into_any();
             }
             let mut sections = Vec::new();
-            let other = |run: AgentRunSummary| {
-                row(app, review, backend.clone(), rows, run, false).into_any()
-            };
-            // What is working, the open item's first; then what finished,
-            // its own again first.
+            for item_id in listing.starting {
+                let label = app.item(&item_id).map_or_else(
+                    || "Starting review…".to_string(),
+                    |item| format!("Starting review… · {}", item_label(app, &item)),
+                );
+                sections.push(
+                    Stack::horizontal((
+                        run_view::spinner(theme::running)
+                            .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32)),
+                        Label::new(label).style(|s| {
+                            s.font_size(theme::TEXT_META)
+                                .color(theme::fg())
+                                .min_width(0.0)
+                                .text_ellipsis()
+                        }),
+                    ))
+                    .debug_name("agents-list-starting")
+                    .style(|s| {
+                        s.height(ROW_HEIGHT)
+                            .width_full()
+                            .items_center()
+                            .padding_horiz(17.0)
+                            .gap(17.0)
+                    })
+                    .into_any(),
+                );
+            }
             let (id, page, (this_working, this_finished)) = match listing.this {
                 Some(this) => (
                     Some(this.id),
@@ -483,45 +374,60 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
                 ),
                 None => (None, None, (Vec::new(), Vec::new())),
             };
-            let mine = |entries: Vec<AgentRunEntry>, sections: &mut Vec<floem::AnyView>| {
-                for entry in entries {
-                    sections.push(match entry {
-                        AgentRunEntry::Run(run) => {
-                            row(app, review, backend.clone(), rows, run, true).into_any()
-                        }
-                        AgentRunEntry::ReviewGroup(group) => {
-                            review_row(app, review, backend.clone(), rows, group).into_any()
-                        }
-                    });
+            let entry = |entry, current, unread| match entry {
+                AgentRunEntry::Run(run) => {
+                    row(app, review, backend.clone(), rows, run, current, unread).into_any()
+                }
+                AgentRunEntry::ReviewGroup(group) => {
+                    review_row(app, review, backend.clone(), rows, group, current, unread)
+                        .into_any()
                 }
             };
-            mine(this_working, &mut sections);
-            sections.extend(listing.working.into_iter().map(other));
-            mine(this_finished, &mut sections);
+            let is_unread = |entry: &AgentRunEntry| match entry {
+                AgentRunEntry::Run(r) => unread.contains(&AgentTarget::Run(r.id.clone())),
+                AgentRunEntry::ReviewGroup(g) => {
+                    unread.contains(&AgentTarget::Review(g.key.clone()))
+                }
+            };
+            let (new_here, history): (Vec<_>, Vec<_>) =
+                this_finished.into_iter().partition(is_unread);
+            let (new_elsewhere, recent): (Vec<_>, Vec<_>) =
+                listing.finished.into_iter().partition(is_unread);
+            sections.extend(this_working.into_iter().map(|r| entry(r, true, false)));
+            sections.extend(listing.working.into_iter().map(|r| entry(r, false, false)));
+            sections.extend(new_here.into_iter().map(|r| entry(r, true, true)));
+            sections.extend(new_elsewhere.into_iter().map(|r| entry(r, false, true)));
+            sections.extend(history.into_iter().map(|r| entry(r, true, false)));
             if let (Some(id), Some((true, loading))) = (id, page) {
                 sections.push(older(app, backend.clone(), rows, id, loading).into_any());
             }
-            sections.extend(listing.finished.into_iter().map(other));
+            sections.extend(recent.into_iter().map(|r| entry(r, false, false)));
             Stack::vertical_from_iter(sections)
-                .style(|s| s.flex_col().width_full().padding(LIST_PADDING).gap(ROW_GAP))
+                .style(|s| {
+                    s.flex_col()
+                        .width_full()
+                        .padding_horiz(6.0)
+                        .padding_vert(4.0)
+                        .gap(2.0)
+                })
                 .into_any()
         },
     )
     .style(|s| s.width_full().max_width_full());
 
-    let panel = Stack::vertical((
-        heading(review, this_only),
-        body.scroll()
-            .scroll_to(move || {
-                this_only.track();
-                Some(floem::kurbo::Point::ZERO)
-            })
-            .style(move |s| {
-                s.width_full()
-                    .scrollbar_width(crate::ui::menu::GUTTER)
-                    .max_height(list_height(app.window_height.get()))
-            }),
-    ));
+    let panel = Stack::vertical((body
+        .scroll()
+        .scroll_to(move || {
+            this_only.track();
+            Some(floem::kurbo::Point::ZERO)
+        })
+        .style(move |s| {
+            s.width_full()
+                .flex_grow(1.0_f32)
+                .flex_basis(0.0)
+                .min_height(0.0)
+                .scrollbar_width(crate::ui::menu::GUTTER)
+        }),));
     // Start at the top when opening or changing scope. When a run ends
     // and the rows move, keep the keyboard on the same run. An empty
     // scope keeps focus on the panel so Left can switch back.
@@ -529,7 +435,10 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
     let previous = Cell::new(None);
     let keys = rows.clone();
     panel
-        .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+        .on_event_cont(el::UpdatePhaseLayout, move |cx, _| {
+            if !review.agents_visible() {
+                return;
+            }
             let scope = this_only.get_untracked();
             let ids = rows.ids.borrow();
             let first = ids.first().map_or(panel_id, |(_, id)| *id);
@@ -537,7 +446,14 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
             if last == Some((scope, first)) {
                 return;
             }
-            if last.is_some_and(|(old, _)| old == scope) && rows.keyed.get_untracked() {
+            if last.is_some_and(|(old, _)| old == scope)
+                && !cx.window_state.is_focus_within(panel_id)
+                && cx.window_state.is_focus_within(panel_id.root())
+            {
+                // A background update must not take focus from the document.
+                return;
+            }
+            if last.is_none_or(|(old, _)| old == scope) {
                 if let Some(i) = rows.index() {
                     ids[i].1.request_focus();
                     ids[i].1.scroll_to(None);
@@ -574,13 +490,8 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
             rows[next].1.scroll_to(None);
             EventPropagation::Stop
         })
-        .style(|s| {
-            s.width(theme::AGENTS_DROPDOWN_WIDTH)
-                .focusable()
-                .flex_col()
-                .apply(crate::ui::menu::panel_surface(floem::style::Style::new()))
-        })
-        .debug_name("agents-dropdown")
+        .style(|s| s.size_full().min_height(0.0).focusable().flex_col())
+        .debug_name("agents-list")
 }
 
 /// Whether one of the open item's rows is working: its run, or any of a
@@ -592,7 +503,7 @@ fn is_working(entry: &AgentRunEntry) -> bool {
     }
 }
 
-fn heading(review: ReviewState, this_only: RwSignal<bool>) -> impl IntoView {
+pub(crate) fn scope_switch(review: ReviewState, this_only: RwSignal<bool>) -> impl IntoView {
     let segment = move |current: bool, label: floem::AnyView| {
         on_press(Container::new(label), move || this_only.set(current))
             .debug_name(if current {
@@ -646,7 +557,7 @@ fn heading(review: ReviewState, this_only: RwSignal<bool>) -> impl IntoView {
         }),
     ))
     .style(|s| s.gap(4.0).items_center().pointer_events_none());
-    let switch = Stack::horizontal((
+    Stack::horizontal((
         segment(
             false,
             Label::new("All items")
@@ -662,25 +573,6 @@ fn heading(review: ReviewState, this_only: RwSignal<bool>) -> impl IntoView {
             .background(theme::badge_bg())
             .border_radius(8.0)
             .apply_if(review.item.with(Option::is_none), |s| s.hide())
-    });
-    Stack::horizontal((
-        Label::new("Agents").style(|s| {
-            s.font_size(theme::TEXT_SECTION_TITLE)
-                .font_weight(theme::weight_strong())
-                .color(theme::fg())
-                .selectable(false)
-        }),
-        switch,
-    ))
-    .style(|s| {
-        s.width_full()
-            .height(HEADER_HEIGHT)
-            .padding_left(16.0)
-            .padding_right(12.0)
-            .items_center()
-            .justify_between()
-            .border_bottom(1.0)
-            .border_color(theme::menu_separator())
     })
 }
 
@@ -716,6 +608,7 @@ struct Mark {
     status: AgentRunStatus,
     waiting: Memo<bool>,
     incomplete: bool,
+    unread: bool,
 }
 
 impl Mark {
@@ -764,7 +657,20 @@ impl Mark {
         } else {
             Empty::new().into_any()
         };
-        Stack::new((icon, ring)).style(move |s| {
+        let unread = Empty::new()
+            .debug_name("agent result unread")
+            .style(move |s| {
+                s.absolute()
+                    .inset_right(-1.0)
+                    .inset_top(-1.0)
+                    .size(10.0, 10.0)
+                    .border_radius(5.0)
+                    .border(1.5)
+                    .border_color(theme::canvas())
+                    .background(theme::unread())
+                    .apply_if(!self.unread, |s| s.hide())
+            });
+        Stack::new((icon, ring, unread)).style(move |s| {
             s.size(28.0, 28.0)
                 .border_radius(14.0)
                 .flex_shrink(0.0_f32)
@@ -931,6 +837,7 @@ fn row(
     rows: &Rows,
     run: AgentRunSummary,
     current: bool,
+    unread: bool,
 ) -> impl IntoView {
     let owner = run.item_id.as_deref().and_then(|id| app.item(id));
     let available = run.source_available && owner.is_some();
@@ -953,12 +860,13 @@ fn row(
             .map_or(SidebarIcon::Agents, SidebarIcon::Agent)
     };
     let row = Row {
-        name: format!("agents-dropdown-run:{}", run.id),
+        name: format!("agents-list-run:{}", run.id),
         subject: run.subject(),
         mark: Mark {
             icon,
             status,
             waiting,
+            unread,
             incomplete: false,
         },
         when: Some(run.ended_at.unwrap_or_else(|| run.ran_at())),
@@ -1018,39 +926,44 @@ fn row(
         row,
         detail,
         move |hovered| run_actions(hovered, actions_backend, &run).into_any(),
-        Rc::new(move || go_to_run(app, review, &backend, &go_run)),
+        Rc::new(move || {
+            if waiting.get_untracked() && go_run.thread_id.is_some() {
+                go_to_run(app, review, &backend, &go_run);
+            } else {
+                super::expand(
+                    app,
+                    review,
+                    &backend,
+                    &go_run.id,
+                    !go_run.status.is_active(),
+                );
+            }
+        }),
     )
 }
 
-/// One of the open item's reviews, as one row for its reviewers: which
-/// review it was, and who ran it and what it found or how it runs. It goes
-/// to the review in the Review popover.
+/// A review opens its reviewers and findings on the same panel.
 fn review_row(
     app: AppState,
     review: ReviewState,
     backend: Rc<Backend>,
     rows: &Rows,
     group: AgentReviewRunGroup,
+    current: bool,
+    unread: bool,
 ) -> impl IntoView {
     let status = reviews::group_status(&group);
-    // Which review and who ran it, over how it stands: a commit's hash
-    // says nothing a reader goes by.
-    let subject = [
-        group.summary.as_ref().map_or_else(
-            || "Review".to_string(),
-            |summary| format!("Review #{}", summary.group.number),
-        ),
-        reviews::reviewers_label(&group),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join(" \u{b7} ");
-    let detail = match &group.summary {
-        Some(summary) if status.is_active() => review_launch::progress_label(summary),
-        None if status.is_active() => status.label().to_owned(),
-        _ => reviews::how_label(&group, || app.agent_now.get()),
-    };
+    let subject = reviews::title(&group);
+    let mut detail = reviews::status_label(&group);
+    let item_id = group
+        .summary
+        .as_ref()
+        .map(|s| s.group.item_id.clone())
+        .or_else(|| group.runs.first()?.item_id.clone());
+    let owner = item_id.as_deref().and_then(|id| app.item(id));
+    if let Some(owner) = owner.as_ref().filter(|_| !current) {
+        detail.push_str(&format!(" · {}", item_label(app, owner)));
+    }
     let ids = group.runs.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
     let waiting = Memo::new(move |_| {
         status.is_active()
@@ -1060,20 +973,22 @@ fn review_row(
     });
     let summary = group.summary.as_ref();
     let row = Row {
-        name: format!("agents-dropdown-review:{}", group.key),
+        name: format!("agents-list-review:{}", group.key),
         subject,
         mark: Mark {
             icon: SidebarIcon::TaskList,
             status,
             waiting,
+            unread,
             incomplete: status == AgentRunStatus::Completed
                 && summary.is_some_and(reviews::has_incomplete_ingestion),
         },
         when: summary
             .and_then(|s| s.group.ended_at)
             .or_else(|| group.ran_at()),
-        available: true,
+        available: current || owner.is_some(),
     };
+    let go_backend = backend.clone();
     let retry = reviews::retryable_attempts(&group);
     let stop = reviews::stoppable(&group);
     let actions = move |hovered: RwSignal<bool>| -> floem::AnyView {
@@ -1105,8 +1020,18 @@ fn review_row(
     };
     let key = group.key.clone();
     let go: Rc<dyn Fn()> = Rc::new(move || {
-        close(review, false);
-        super::open_review(review, key.clone());
+        if current {
+            super::open_review(review, key.clone());
+        } else if let Some(id) = &item_id {
+            close(review, false);
+            let navigation_id = go_backend.view_agent_owner(id);
+            app.begin_agent_run_navigation(
+                id.clone(),
+                AgentTarget::Review(key.clone()),
+                navigation_id,
+            );
+            app.begin_review(review, "Reading the discussion");
+        }
     });
     frame(app, rows, row, move || detail.clone(), actions, go)
 }
@@ -1153,13 +1078,14 @@ fn older(
             .keyboard_navigable()
             .hover(|s| s.background(theme::canvas_hover()))
     });
-    rows.add("agents-dropdown-older".into(), view)
+    rows.add("agents-list-older".into(), view)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::review::model::AgentPanel;
     use floem::headless::HeadlessHarness;
     use perch_core::RunStatus;
 
@@ -1172,15 +1098,7 @@ mod tests {
     };
 
     fn key(code: Code, name: Key) -> floem::event::Event {
-        floem::event::Event::Key(KeyboardEvent {
-            state: KeyState::Down,
-            key: name,
-            code,
-            location: Default::default(),
-            modifiers: Modifiers::empty(),
-            repeat: false,
-            is_composing: false,
-        })
+        crate::ui::tests::key(code, name, Modifiers::empty())
     }
 
     /// The pull request open, `pr`, and another item, `other`, in the
@@ -1223,12 +1141,12 @@ mod tests {
     }
 
     /// The button counts every item's working runs and marks one waiting
-    /// on the reader. Its dropdown is one list under Agents: what works,
+    /// on the reader. The panel lists active runs,
     /// the open pull request's first, then what finished, the pull
     /// request's first and a review's reviewers as one row for the
     /// review. A working run's row turns a spinner.
     #[test]
-    fn the_dropdown_is_one_list_working_first_and_this_items_before_the_others() {
+    fn the_panel_lists_working_runs_first_and_this_items_before_the_others() {
         let (mut harness, app, review, _) = window();
         add(
             app,
@@ -1266,14 +1184,11 @@ mod tests {
         );
 
         open(&mut harness);
-        assert!(review.agents_dropdown_open.get());
-        let dropdown = rect(&harness, "agents-dropdown");
-        let button = rect(&harness, "agents-button");
-        assert_eq!(
-            dropdown.x1, button.x1,
-            "under the button, at its right edge"
-        );
-        assert!(dropdown.y0 >= button.y1);
+        assert!(review.agents_open());
+        let list = rect(&harness, "agents-list");
+        let document = rect(&harness, "pane-body");
+        assert_eq!(list.x1, document.x1);
+        assert!(list.y0 >= document.y1);
         for text in [
             "\"Agents\"",
             "other-branch · Running",
@@ -1282,7 +1197,7 @@ mod tests {
         ] {
             assert!(
                 named(harness.root_id(), text).is_some(),
-                "the dropdown has no {text}"
+                "the list has no {text}"
             );
         }
         for text in [
@@ -1293,14 +1208,14 @@ mod tests {
         ] {
             assert!(
                 named(harness.root_id(), text).is_none(),
-                "the dropdown still has {text}"
+                "the list still has {text}"
             );
         }
         for (row, spins) in [
-            ("agents-dropdown-run:a", true),
-            ("agents-dropdown-run:c", true),
-            ("agents-dropdown-run:d", false),
-            ("agents-dropdown-run:e", false),
+            ("agents-list-run:a", true),
+            ("agents-list-run:c", true),
+            ("agents-list-run:d", false),
+            ("agents-list-run:e", false),
         ] {
             assert_eq!(
                 named(rect_id(&harness, row), "spinner").is_some(),
@@ -1312,11 +1227,11 @@ mod tests {
         // request's newest first with the review one row for its two
         // reviewers, then the other item's.
         let this = [
-            "agents-dropdown-run:c",
-            "agents-dropdown-run:a",
-            "agents-dropdown-review:group-3",
-            "agents-dropdown-run:d",
-            "agents-dropdown-run:e",
+            "agents-list-run:c",
+            "agents-list-run:a",
+            "agents-list-review:group-3",
+            "agents-list-run:d",
+            "agents-list-run:e",
         ];
         for pair in this.windows(2) {
             assert!(
@@ -1326,20 +1241,20 @@ mod tests {
                 pair[1]
             );
         }
-        assert!(named(harness.root_id(), "agents-dropdown-run:claude-run").is_none());
+        assert!(named(harness.root_id(), "agents-list-run:claude-run").is_none());
         assert!(named(harness.root_id(), "Review #3 · Claude").is_some());
-        assert!(named(harness.root_id(), "\"nothing found\"").is_some());
+        assert!(named(harness.root_id(), "\"No findings\"").is_some());
         // The pull request's run is not listed again with the others'.
         let mut rows = Vec::new();
         fn all(id: floem::ViewId, rows: &mut Vec<String>) {
-            if id.debug_name().contains("agents-dropdown-run:d") {
+            if id.debug_name().contains("agents-list-run:d") {
                 rows.push(id.debug_name().to_string());
             }
             for child in id.children() {
                 all(child, rows);
             }
         }
-        all(rect_id(&harness, "agents-dropdown"), &mut rows);
+        all(rect_id(&harness, "agents-list"), &mut rows);
         assert_eq!(rows.len(), 1, "the pull request's run is listed twice");
         assert!(named(harness.root_id(), "Claude · 0s · slatedb/slatedb #812").is_none());
     }
@@ -1348,10 +1263,8 @@ mod tests {
         named(harness.root_id(), name).unwrap()
     }
 
-    /// With no item open the dropdown is the one list: what works, then
-    /// what finished.
     #[test]
-    fn with_nothing_open_the_dropdown_is_one_list() {
+    fn with_nothing_open_the_list_shows_all_items_without_a_scope_switch() {
         let (mut harness, _app, review, _) = window();
         click(&mut harness, "close button");
         assert!(review.item.get().is_none());
@@ -1361,16 +1274,16 @@ mod tests {
         for text in ["\"Agents\"", "Claude · 0s · slatedb/slatedb #812"] {
             assert!(
                 named(harness.root_id(), text).is_some(),
-                "the dropdown has no {text}"
+                "the list has no {text}"
             );
         }
         for text in ["\"THIS PULL REQUEST\"", "\"ACTIVE\"", "\"RECENT\""] {
             assert!(
                 named(harness.root_id(), text).is_none(),
-                "the dropdown still has {text}"
+                "the list still has {text}"
             );
         }
-        let rows = ["c", "a", "d", "e"].map(|run| format!("agents-dropdown-run:{run}"));
+        let rows = ["c", "a", "d", "e"].map(|run| format!("agents-list-run:{run}"));
         assert!(y(&harness, &rows[0]).max(y(&harness, &rows[1])) < y(&harness, &rows[2]));
         assert!(y(&harness, &rows[0]).max(y(&harness, &rows[1])) < y(&harness, &rows[3]));
     }
@@ -1382,27 +1295,27 @@ mod tests {
         open(&mut harness);
         assert!(named(rect_id(&harness, "agents-this-item"), "#812").is_some());
         click(&mut harness, "agents-this-item");
-        for name in ["agents-dropdown-run:a", "agents-dropdown-run:e"] {
+        for name in ["agents-list-run:a", "agents-list-run:e"] {
             assert!(!shown(&harness, name));
         }
-        assert!(shown(&harness, "agents-dropdown-review:group-2"));
-        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:c")));
+        assert!(shown(&harness, "agents-list-review:group-2"));
+        assert!(harness.is_focused(rect_id(&harness, "agents-list-run:c")));
         harness.dispatch_event(key(Code::ArrowDown, Key::Named(NamedKey::ArrowDown)));
         settle(&mut harness);
-        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:d")));
+        assert!(harness.is_focused(rect_id(&harness, "agents-list-run:d")));
         harness.dispatch_event(key(Code::ArrowLeft, Key::Named(NamedKey::ArrowLeft)));
         settle(&mut harness);
-        assert!(shown(&harness, "agents-dropdown-run:a"));
-        assert!(shown(&harness, "agents-dropdown-run:e"));
-        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:c")));
+        assert!(shown(&harness, "agents-list-run:a"));
+        assert!(shown(&harness, "agents-list-run:e"));
+        assert!(harness.is_focused(rect_id(&harness, "agents-list-run:c")));
         harness.dispatch_event(key(Code::ArrowRight, Key::Named(NamedKey::ArrowRight)));
         settle(&mut harness);
-        assert!(!shown(&harness, "agents-dropdown-run:a"));
+        assert!(!shown(&harness, "agents-list-run:a"));
         harness.dispatch_event(key(Code::Escape, Key::Named(NamedKey::Escape)));
         settle(&mut harness);
-        assert!(!review.agents_dropdown_open.get());
+        assert!(!review.agents_open());
         open(&mut harness);
-        assert!(shown(&harness, "agents-dropdown-run:a"));
+        assert!(shown(&harness, "agents-list-run:a"));
     }
 
     #[test]
@@ -1420,7 +1333,7 @@ mod tests {
         assert!(shown(&harness, "No runs on this item yet"));
         harness.dispatch_event(key(Code::ArrowLeft, Key::Named(NamedKey::ArrowLeft)));
         settle(&mut harness);
-        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:a")));
+        assert!(harness.is_focused(rect_id(&harness, "agents-list-run:a")));
     }
 
     #[test]
@@ -1429,10 +1342,10 @@ mod tests {
         open(&mut harness);
         harness.dispatch_event(key(Code::ArrowDown, Key::Named(NamedKey::ArrowDown)));
         settle(&mut harness);
-        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:a")));
+        assert!(harness.is_focused(rect_id(&harness, "agents-list-run:a")));
         app.update_agent_run(&record("c", "pr", RunStatus::Completed, 2));
         settle(&mut harness);
-        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:a")));
+        assert!(harness.is_focused(rect_id(&harness, "agents-list-run:a")));
     }
 
     /// Under the pointer, a working run's row stops it and a failed
@@ -1465,14 +1378,14 @@ mod tests {
             harness.click(action.center().x, action.center().y);
             settle(harness);
         };
-        press(&mut harness, "agents-dropdown-run:c", "agent-run stop");
+        press(&mut harness, "agents-list-run:c", "agent-run stop");
         assert!(
             sent(&mut commands)
                 .iter()
                 .any(|c| matches!(c, Command::CancelRun { run_id } if run_id == "c")),
             "Stop did not cancel the run"
         );
-        press(&mut harness, "agents-dropdown-run:f", "agent-run retry");
+        press(&mut harness, "agents-list-run:f", "agent-run retry");
         assert!(
             sent(&mut commands)
                 .iter()
@@ -1481,7 +1394,7 @@ mod tests {
         );
         press(
             &mut harness,
-            "agents-dropdown-review:group-3",
+            "agents-list-review:group-3",
             "agent-review retry",
         );
         assert!(
@@ -1491,10 +1404,7 @@ mod tests {
             )),
             "Retry did not run the review's reviewer again"
         );
-        assert!(
-            _review.agents_dropdown_open.get(),
-            "an action went to the run"
-        );
+        assert!(_review.agents_open(), "an action went to the run");
     }
 
     /// A run with no thread opens its log. Escape folds the monitor.
@@ -1515,28 +1425,28 @@ mod tests {
         });
         settle(&mut harness);
         open(&mut harness);
-        click(&mut harness, "agents-dropdown-run:q");
+        click(&mut harness, "agents-list-run:q");
         settle(&mut harness);
-        assert!(!review.agents_dropdown_open.get());
-        assert_eq!(review.agent_output.get().as_deref(), Some("q"));
+        assert!(review.agents_open());
+        assert_eq!(review.agent_output().as_deref(), Some("q"));
         assert!(shown(&harness, "agent-output-panel"));
         assert_eq!(review.focus_card.get(), None);
         let popover = review.review_open.get();
 
         harness.dispatch_event(key(Code::Escape, Key::Named(NamedKey::Escape)));
         settle(&mut harness);
-        assert_eq!(review.agent_output.get(), None);
+        assert_eq!(review.agent_output(), None);
         assert!(!shown(&harness, "agent-output-panel"));
         assert_eq!(review.review_open.get(), popover, "Escape reached under it");
 
-        // The monitor now belongs to the item, which New work can cover.
+        // Inspecting a log alone should leave the New work form in place.
         review.leave_for_new_work();
         app.new_work.open.set(true);
         settle(&mut harness);
         open(&mut harness);
-        click(&mut harness, "agents-dropdown-run:q");
+        click(&mut harness, "agents-list-run:q");
         settle(&mut harness);
-        assert!(!app.new_work.open.get());
+        assert!(app.new_work.open.get());
         assert!(shown(&harness, "agent-output-panel"));
     }
 
@@ -1553,9 +1463,11 @@ mod tests {
         review.show_tab(ItemTab::Code);
         settle(&mut harness);
         open(&mut harness);
-        click(&mut harness, "agents-dropdown-run:d");
-        settle(&mut harness);
-        assert!(!review.agents_dropdown_open.get());
+        click(&mut harness, "agents-list-run:d");
+        assert_eq!(review.tab.get(), ItemTab::Code);
+        assert!(shown(&harness, "agent log filter"));
+        click(&mut harness, "agent open thread");
+        assert!(!review.agents_open());
         assert_eq!(review.tab.get(), ItemTab::Conversation);
         assert_eq!(review.pending_run_reveal.get(), None);
         assert_eq!(
@@ -1574,10 +1486,28 @@ mod tests {
         );
     }
 
-    /// A review's row, or a reviewer's run, goes to the review in the
-    /// Review popover: open there, and the reader's own review folded.
     #[test]
-    fn a_review_opens_the_review_popover_at_it() {
+    fn a_review_on_another_item_opens_before_its_reviewers_start() {
+        let (mut harness, app, review, _) = window();
+        let mut group = review_summary(3, &[]);
+        group.group.item_id = "other".into();
+        group.group.status = perch_core::ReviewGroupStatus::Preparing;
+        app.update_review_group("other".into(), group);
+        open(&mut harness);
+        assert!(shown(&harness, "Preparing review… · other-branch"));
+        click(&mut harness, "agents-this-item");
+        assert!(!shown(&harness, "agents-list-review:group-3"));
+        click(&mut harness, "agents-all-items");
+        click(&mut harness, "agents-list-review:group-3");
+        let pending = app.pending_agent_navigation.get().unwrap();
+        assert_eq!(pending.item_id, "other");
+        assert_eq!(pending.reveal, Some(AgentTarget::Review("group-3".into())));
+        assert!(!review.agents_open());
+    }
+
+    /// The same review opens from history or a reviewer's completion notice.
+    #[test]
+    fn a_review_opens_in_the_agents_panel() {
         let (mut harness, app, review, _) = window();
         add(
             app,
@@ -1597,35 +1527,23 @@ mod tests {
         );
         settle(&mut harness);
         open(&mut harness);
-        click(&mut harness, "agents-dropdown-review:group-2");
-        assert!(!review.agents_dropdown_open.get());
-        assert!(review.review_open.get());
+        click(&mut harness, "agents-list-review:group-2");
+        assert!(review.agents_open());
+        assert!(!review.review_open.get());
         assert_eq!(
-            review.review_tab.get(),
-            crate::review::model::ReviewPopoverTab::Agents
+            review.agent_panel.get(),
+            AgentPanel::Review("group-2".into())
         );
-        assert_eq!(review.review_expanded.get().as_deref(), Some("group-2"));
-        assert!(
-            shown(&harness, "review-popover-tab:your-review"),
-            "your review tab is missing"
-        );
-        let body = named(
-            rect_id(&harness, "agent-review:group-2"),
-            "agent-review-body",
-        );
-        assert!(
-            body.is_some_and(|body| body.get_visual_rect_no_clip().height() > 0.0),
-            "the review is not open"
-        );
-        assert!(review.review_older_shown.get(), "an older review is hidden");
-
-        // A reviewer's run, from wherever it is asked for.
-        crate::review::review_menu::close(review, false);
-        settle(&mut harness);
+        assert!(shown(&harness, "agent-review-body"));
+        click(&mut harness, "agents back");
+        assert!(shown(&harness, "agents-list-review:group-2"));
         review.pending_run_reveal.set(Some("claude-run".into()));
         settle(&mut harness);
-        assert!(review.review_open.get());
-        assert_eq!(review.review_expanded.get().as_deref(), Some("group-3"));
+        assert!(!review.review_open.get());
+        assert_eq!(
+            review.agent_panel.get(),
+            AgentPanel::Review("group-3".into())
+        );
     }
 
     /// Picking a run or review for the covered item from Agents while new
@@ -1644,14 +1562,13 @@ mod tests {
         review.show_tab(ItemTab::Code);
         settle(&mut harness);
 
-        // Thread run on the covered item: shuts new work and switches to
-        // Conversation in one history step back to new work.
+        // Opening the covered item’s thread leaves one step back to New work.
         crate::ui::new_work::open(app, &Backend::detached());
         settle(&mut harness);
         assert!(app.new_work.open.get());
         open(&mut harness);
-        click(&mut harness, "agents-dropdown-run:d");
-        settle(&mut harness);
+        click(&mut harness, "agents-list-run:d");
+        click(&mut harness, "agent open thread");
         assert!(!app.new_work.open.get(), "new work stayed over the thread");
         assert_eq!(review.tab.get(), ItemTab::Conversation);
         assert_eq!(review.focus_card.get(), Some(CardId::Thread("t-d".into())));
@@ -1662,15 +1579,15 @@ mod tests {
         );
 
         // Review row on the covered item: shuts new work and opens the
-        // Review popover with new work one step back.
+        // review details with new work one step back.
         review.travel_to_new_work(|| crate::ui::new_work::open(app, &Backend::detached()));
         settle(&mut harness);
         assert!(app.new_work.open.get());
         open(&mut harness);
-        click(&mut harness, "agents-dropdown-review:group-2");
+        click(&mut harness, "agents-list-review:group-2");
         settle(&mut harness);
         assert!(!app.new_work.open.get(), "new work stayed over the review");
-        assert!(review.review_open.get());
+        assert!(review.agents_open());
         assert_eq!(
             review.travel(true).map(|p| p.spot),
             Some(Spot::NewWork),
@@ -1693,19 +1610,18 @@ mod tests {
         });
         open(&mut harness);
         assert!(named(harness.root_id(), "\"Load older runs\"").is_some());
-        click(&mut harness, "agents-dropdown-older");
+        click(&mut harness, "agents-list-older");
         assert!(app.item_runs.with(|pages| pages["pr"].loading));
         assert!(named(harness.root_id(), "\"Loading…\"").is_some());
     }
 
-    /// The keyboard is on the first row as the dropdown opens; the arrows
+    /// The keyboard is on the first row as the list opens; the arrows
     /// move it and Enter goes to the run.
     #[test]
     fn the_arrows_move_through_the_runs_and_enter_goes_to_one() {
         let (mut harness, _app, review, _) = window();
         open(&mut harness);
-        let row =
-            |id: &str| named(harness.root_id(), &format!("agents-dropdown-run:{id}")).unwrap();
+        let row = |id: &str| named(harness.root_id(), &format!("agents-list-run:{id}")).unwrap();
         let (a, c, d) = (row("a"), row("c"), row("d"));
         let order = {
             let mut rows = [("a", a), ("c", c), ("d", d)];
@@ -1731,20 +1647,23 @@ mod tests {
         assert!(harness.is_focused(order[1].1));
         harness.dispatch_event(key(Code::Enter, Key::Named(NamedKey::Enter)));
         settle(&mut harness);
-        assert!(!review.agents_dropdown_open.get());
+        assert_eq!(review.agent_output().as_deref(), Some("a"));
+        assert!(shown(&harness, "agent activity"));
+        click(&mut harness, "agents back");
+        assert!(harness.is_focused(rect_id(&harness, "agents-list-run:a")));
     }
 
-    /// The dropdown and Review shut each other.
     #[test]
-    fn the_dropdown_and_review_shut_each_other() {
+    fn review_can_be_drafted_with_the_agents_panel_open() {
         let (mut harness, _app, review, _) = window();
         open(&mut harness);
         click(&mut harness, "review-control");
         assert!(review.review_open.get());
-        assert!(!review.agents_dropdown_open.get());
-
-        open(&mut harness);
-        assert!(review.agents_dropdown_open.get());
+        assert!(review.agents_open());
+        assert!(shown(&harness, "submit-review"));
+        assert!(shown(&harness, "agents-list"));
+        click(&mut harness, "close Agents tab");
+        assert!(!review.agents_open());
         assert!(!review.review_open.get());
     }
 
@@ -1767,6 +1686,7 @@ mod tests {
         settle(&mut harness);
         assert_eq!(review.tab.get(), ItemTab::Conversation);
         assert_eq!(review.focus_card.get(), Some(CardId::Thread("t-c".into())));
+        assert!(!shown(&harness, "agents unread"));
         assert!(app.current_toast().is_none());
     }
 
@@ -1783,6 +1703,7 @@ mod tests {
         harness.click(at.x, at.y);
         settle(&mut harness);
         assert!(app.current_toast().is_none());
+        assert!(shown(&harness, "agents unread"));
         assert_eq!(review.tab.get(), ItemTab::Code);
     }
 
@@ -1794,22 +1715,19 @@ mod tests {
             .update(|items| items.retain(|item| item.id != "other"));
         open(&mut harness);
         assert!(named(harness.root_id(), "Source unavailable").is_some());
-        click(&mut harness, "agents-dropdown-run:a");
-        assert!(
-            review.agents_dropdown_open.get(),
-            "the click went somewhere"
-        );
+        click(&mut harness, "agents-list-run:a");
+        assert!(review.agents_open(), "the click went somewhere");
         assert_eq!(app.open_item.get().as_deref(), Some("pr"));
     }
 
     /// Streaming steps on a running agent do not tear down and rebuild the
-    /// rows of an open dropdown.
+    /// rows of an open list.
     #[test]
-    fn streaming_progress_keeps_open_dropdown_rows_in_place() {
+    fn streaming_progress_keeps_open_list_rows_in_place() {
         let (mut harness, app, _review, _) = window();
         open(&mut harness);
-        let row_c = named(harness.root_id(), "agents-dropdown-run:c").expect("run c");
-        let row_a = named(harness.root_id(), "agents-dropdown-run:a").expect("run a");
+        let row_c = named(harness.root_id(), "agents-list-run:c").expect("run c");
+        let row_a = named(harness.root_id(), "agents-list-run:a").expect("run a");
 
         let mut updated = record("c", "pr", RunStatus::Running, 2);
         updated.last_event_sequence = 7;
@@ -1817,14 +1735,8 @@ mod tests {
         app.update_agent_run(&updated);
         harness.rebuild();
 
-        assert_eq!(
-            named(harness.root_id(), "agents-dropdown-run:c"),
-            Some(row_c)
-        );
-        assert_eq!(
-            named(harness.root_id(), "agents-dropdown-run:a"),
-            Some(row_a)
-        );
+        assert_eq!(named(harness.root_id(), "agents-list-run:c"), Some(row_c));
+        assert_eq!(named(harness.root_id(), "agents-list-run:a"), Some(row_a));
         assert!(named(row_c, "Reading src/main.rs").is_some());
     }
 
@@ -1841,7 +1753,7 @@ mod tests {
         open(&mut harness);
         app.agent_now.set(at("2026-09-19T10:11:25Z"));
         settle(&mut harness);
-        let row = rect_id(&harness, "agents-dropdown-run:long");
+        let row = rect_id(&harness, "agents-list-run:long");
         let bounds = row.get_visual_rect_no_clip();
         let clock = named(row, "agent time").unwrap().get_visual_rect_no_clip();
         let prompt = named(row, "Why is").unwrap().get_visual_rect_no_clip();
@@ -1852,7 +1764,7 @@ mod tests {
         assert!(prompt.x1 <= bounds.x1 && prompt.y1 <= detail.y0);
         assert_eq!(
             bounds.height(),
-            rect(&harness, "agents-dropdown-run:d").height()
+            rect(&harness, "agents-list-run:d").height()
         );
     }
 
@@ -1866,7 +1778,7 @@ mod tests {
         harness.set_size(1200.0, 420.0);
         settle(&mut harness);
         open(&mut harness);
-        let bounds = rect(&harness, "agents-dropdown");
+        let bounds = rect(&harness, "agents-list");
         let header = rect(&harness, "agents-this-item");
         assert!(bounds.y1 <= 420.0);
         for _ in 0..12 {
@@ -1874,7 +1786,7 @@ mod tests {
             settle(&mut harness);
         }
         assert_eq!(header, rect(&harness, "agents-this-item"));
-        let selected = rect_id(&harness, "agents-dropdown-run:old-19");
+        let selected = rect_id(&harness, "agents-list-run:old-19");
         assert!(harness.is_focused(selected));
         let row = selected.get_visual_rect_no_clip();
         assert!(
@@ -1882,54 +1794,186 @@ mod tests {
             "{row:?} outside {bounds:?}"
         );
         click(&mut harness, "agents-this-item");
-        let first = rect(&harness, "agents-dropdown-run:c");
+        let first = rect(&harness, "agents-list-run:c");
         assert!(first.y0 >= header.y1 && first.y1 <= bounds.y1);
     }
 
-    /// The bar's button matches the switch pills in height, corner radius,
-    /// and hover fill rather than drawing a circular halo.
     #[test]
-    fn the_button_matches_the_bars_rounded_rectangle_pills() {
+    fn a_visible_answer_in_the_discussion_counts_as_read() {
+        let (mut h, app, review) = crate::review::header::tests::pull_request_harness();
+        review.show_tab(ItemTab::Code);
+        add(app, &[record("question", "pr", RunStatus::Running, 1)]);
+        let finished = record("question", "pr", RunStatus::Completed, 1);
+        add(app, std::slice::from_ref(&finished));
+        let mut discussion = thread("t-question", "Why is this locked?", 4);
+        let mut answer = discussion.messages[0].clone();
+        answer.id = "answer".into();
+        answer.author = perch_core::Author::Agent {
+            backend: "claude-code".into(),
+            model: "sonnet".into(),
+        };
+        answer.body = "The lock guards the checkpoint.".into();
+        answer.run = Some(Box::new(finished));
+        discussion.messages.push(answer);
+        review.set_comment_threads(std::sync::Arc::new(vec![discussion]));
+        settle(&mut h);
+        assert!(!shown(&h, "The lock guards the checkpoint"));
+        assert!(shown(&h, "agents unread"));
+        super::super::show_thread(review, "t-question");
+        settle(&mut h);
+        assert_eq!(review.tab.get(), ItemTab::Conversation);
+        assert!(shown(&h, "The lock guards the checkpoint"));
+        assert!(!shown(&h, "agents unread"));
+    }
+
+    #[test]
+    fn unseen_results_stay_ahead_of_history_until_each_one_is_opened() {
+        let (mut h, app, _, _) = recording_window();
+        add(app, &[record("old", "pr", RunStatus::Completed, 12)]);
+        settle(&mut h);
+        assert!(!shown(&h, "agents unread"));
+        for status in [RunStatus::Running, RunStatus::Completed] {
+            add(
+                app,
+                &[
+                    record("first", "pr", status, 3),
+                    record("second", "pr", status, 4),
+                ],
+            );
+            settle(&mut h);
+        }
+        assert!(shown(&h, "agents unread"));
+        open(&mut h);
+        assert!(y(&h, "agents-list-run:first") < y(&h, "agents-list-run:old"));
+        for id in ["first", "second"] {
+            let row = rect_id(&h, &format!("agents-list-run:{id}"));
+            let dot = named(row, "agent result unread").unwrap();
+            assert!(dot.get_visual_rect_no_clip().height() > 0.0);
+        }
+        click(&mut h, "agents-list-run:first");
+        assert!(shown(&h, "agents unread"));
+        click(&mut h, "agents back");
+        click(&mut h, "agents-list-run:second");
+        assert!(!shown(&h, "agents unread"));
+        click(&mut h, "close Agents tab");
+        // A duplicate history page must not resurrect the dot.
+        add(app, &[record("first", "pr", RunStatus::Completed, 3)]);
+        settle(&mut h);
+        assert!(!shown(&h, "agents unread"));
+    }
+
+    #[test]
+    fn an_unread_result_elsewhere_survives_paging_until_its_item_is_removed() {
+        let (mut h, app, review, _) = window();
+        add(app, &[record("a", "other", RunStatus::Completed, 1)]);
+        let newer = (6..26)
+            .map(|minute| {
+                record(
+                    &format!("old-{minute}"),
+                    "other",
+                    RunStatus::Completed,
+                    minute,
+                )
+            })
+            .collect::<Vec<_>>();
+        add(app, &newer);
+        settle(&mut h);
+        open(&mut h);
+        assert!(shown(&h, "agents unread"));
+        assert!(y(&h, "agents-list-run:a") < y(&h, "agents-list-run:d"));
+        let pr = (*review.item.get().unwrap()).clone();
+        app.apply_with_review(crate::backend::Event::Items(vec![pr]), review);
+        settle(&mut h);
+        assert!(!shown(&h, "agents unread"));
+        assert!(!shown(&h, "agents-list-run:a"));
+    }
+
+    #[test]
+    fn approvals_take_precedence_and_a_result_open_on_completion_is_read() {
+        let (mut h, app, review, _) = recording_window();
+        add(
+            app,
+            &[
+                record("wait", "pr", RunStatus::Running, 1),
+                record("new", "pr", RunStatus::Running, 2),
+            ],
+        );
+        add(app, &[record("new", "pr", RunStatus::Failed, 2)]);
+        review.approvals.set(vec![crate::backend::ApprovalView {
+            run_id: "wait".into(),
+            id: "1".into(),
+            item_id: "pr".into(),
+            thread_id: "t-wait".into(),
+            title: "Run tests".into(),
+            command: None,
+            detail: None,
+            always: String::new(),
+        }]);
+        settle(&mut h);
+        assert!(shown(&h, "agents waiting"));
+        assert!(!shown(&h, "agents unread"));
+        review.approvals.set(Vec::new());
+        settle(&mut h);
+        assert!(!shown(&h, "agents waiting"));
+        assert!(shown(&h, "agents unread"));
+        open(&mut h);
+        click(&mut h, "agents-list-run:new");
+        assert!(!shown(&h, "agents unread"));
+        click(&mut h, "agents back");
+        click(&mut h, "agents-list-run:wait");
+        add(app, &[record("wait", "pr", RunStatus::Completed, 1)]);
+        settle(&mut h);
+        assert!(shown(&h, "agent-output-panel"));
+        assert!(!shown(&h, "agents unread"));
+    }
+
+    #[test]
+    fn idle_history_opens_from_the_footer_without_reserving_document_space() {
         use floem::peniko::Brush;
-        use floem::style::{Background, BorderTopLeftRadius};
-        use floem::unit::Length;
+        use floem::style::Background;
 
-        let (mut harness, _app, _review) = crate::review::header::tests::pull_request_harness();
-        let button_id = rect_id(&harness, "agents-button");
-        let switch_id = rect_id(&harness, "Conversation pill");
-        let button = rect(&harness, "agents-button");
-        let switch = rect(&harness, "Conversation pill");
+        let (mut harness, app, review, _) = recording_window();
+        let button = rect_id(&harness, "agents-button");
+        let bounds = rect(&harness, "agents-button");
+        let footer = rect(&harness, "drawer footer");
+        let doc = rect(&harness, "pane-body");
+        assert!(footer.contains(bounds.center()));
+        assert_eq!(bounds.size(), rect(&harness, "settings-button").size());
+        assert_eq!(doc.y1, footer.y1);
+        add(app, &[record("done", "pr", RunStatus::Running, 4)]);
+        settle(&mut harness);
+        assert_eq!(rect(&harness, "pane-body"), doc);
+        assert!(shown(&harness, "agents count"));
+        add(app, &[record("done", "pr", RunStatus::Completed, 4)]);
+        settle(&mut harness);
+        assert_eq!(rect(&harness, "pane-body"), doc);
+        assert!(!shown(&harness, "bottom drawer"));
+        assert!(shown(&harness, "agents unread"));
+        assert!(!shown(&harness, "agents count"));
 
-        assert_eq!(button.height(), switch.height());
-        assert_eq!(button.width(), 30.0);
-        assert_eq!(
-            harness
-                .get_computed_style(button_id)
-                .get(BorderTopLeftRadius),
-            harness
-                .get_computed_style(switch_id)
-                .get(BorderTopLeftRadius)
-        );
-        assert_eq!(
-            harness
-                .get_computed_style(button_id)
-                .get(BorderTopLeftRadius),
-            Length::Pt(9.0)
-        );
-
-        harness.pointer_move(button.center().x, button.center().y);
+        harness.pointer_move(bounds.center().x, bounds.center().y);
         settle(&mut harness);
         assert_eq!(
-            harness.get_computed_style(button_id).get(Background),
-            Some(Brush::Solid(theme::canvas_hover()))
+            harness.get_computed_style(button).get(Background),
+            Some(Brush::Solid(theme::nav_hover()))
         );
 
+        open(&mut harness);
         harness.pointer_move(0.0, 0.0);
         settle(&mut harness);
-        open(&mut harness);
         assert_eq!(
-            harness.get_computed_style(button_id).get(Background),
-            Some(Brush::Solid(theme::canvas_hover()))
+            harness.get_computed_style(button).get(Background),
+            Some(Brush::Solid(theme::nav_selected()))
         );
+        assert!(shown(&harness, "agents-list-run:done"));
+        assert!(shown(&harness, "agents unread"));
+        assert!(rect(&harness, "pane-body").y1 < doc.y1);
+        click(&mut harness, "agents-list-run:done");
+        assert_eq!(review.agent_output().as_deref(), Some("done"));
+        assert!(!shown(&harness, "agents unread"));
+        click(&mut harness, "agents-button");
+        assert!(!review.agents_open());
+        assert!(harness.is_focused(button));
+        assert_eq!(rect(&harness, "pane-body"), doc);
     }
 }

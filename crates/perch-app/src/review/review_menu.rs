@@ -1,16 +1,5 @@
-//! Review in the bar: one button, and one popover under it.
-//!
-//! On an open pull request, a switch at the top picks between `Your review`
-//! (the drafts, summary, verdict and Submit for GitHub) and `Agents` (the
-//! reviewers chosen to run and the reviews they have done, newest first,
-//! each opening in place to what it found). Keeping the two on tabs means
-//! expanding an agent review or its settings never hides the way back to
-//! your review. A branch with no pull request has no GitHub review to
-//! submit, so it shows `Agents` alone with no tabs.
-//!
-//! `review_launch` draws the agents' part and `submit_review` the rest;
-//! this module is the button, the popover and its tabs around them, and
-//! opening and shutting it.
+//! Review holds the reader's draft and the form for starting an agent
+//! review. Progress, history, and results all live in the Agents panel.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -45,8 +34,6 @@ pub fn control(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
             if let Some(item_id) = item_id {
                 app.begin_review_dashboard_load(&item_id);
                 load_backend.load_review_dashboard(&item_id);
-                // And the item's runs, for its reviews' reviewers.
-                crate::ui::agents::load_item_runs(app, &load_backend, &item_id);
             }
         }
         open
@@ -186,7 +173,6 @@ pub fn open(state: ReviewState, opener: Option<floem::ViewId>) {
         return;
     }
     crate::review::header::close_details(state, false);
-    crate::ui::agents::dropdown::close(state, false);
     crate::ui::usage::close(state, false);
     crate::ui::feedback::close(state, false);
     state.review_opener.set(opener);
@@ -206,9 +192,6 @@ pub(crate) fn cancel(state: ReviewState, restore_focus: bool) {
 pub(crate) fn close(state: ReviewState, restore_focus: bool) {
     state.review_open.set(false);
     state.review_tab.set(ReviewPopoverTab::YourReview);
-    state.review_agents_expanded.set(None);
-    state.review_expanded.set(None);
-    state.review_older_shown.set(false);
     state.submit_review_focused.set(false);
     state.submit_review_confirm_discard.set(false);
     state.submit_review_outcome.set(None);
@@ -223,23 +206,6 @@ pub(crate) fn close(state: ReviewState, restore_focus: bool) {
 
 fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let submitting = Memo::new(move |_| submit_review::is_shown(state));
-    let reviews_count = Memo::new(move |_| crate::ui::agents::reviews::entries(app, state).len());
-    // Revealing a specific agent review (from the Agents dropdown, a toast,
-    // or programmatically) switches to the Agents tab and folds settings,
-    // while still letting the reader click back to Your review right afterward.
-    Effect::new(move |was: Option<Option<String>>| {
-        let expanded = state.review_expanded.get();
-        if expanded.is_some() && was.as_ref() != Some(&expanded) {
-            if state.review_tab.get_untracked() != ReviewPopoverTab::Agents {
-                state.review_tab.set(ReviewPopoverTab::Agents);
-            }
-            if state.review_agents_expanded.get_untracked() != Some(false) {
-                state.review_agents_expanded.set(Some(false));
-            }
-        }
-        expanded
-    });
-
     let close_button = icon_action(
         SidebarIcon::Close,
         "review-close",
@@ -247,7 +213,7 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
         move || cancel(state, true),
     );
     // The keyboard goes to the summary on Your review, and to the close
-    // control on a branch or on Agents, where there is no summary editor.
+    // control on a branch or on Agent review, where there is no summary editor.
     let close_id = close_button.view_id();
     let asked = Rc::new(Cell::new(false));
     let close_button = close_button.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
@@ -269,8 +235,7 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
                     .flex_grow(1.0_f32)
                     .apply_if(submitting.get(), |s| s.hide())
             }),
-            tabs(app, state, submitting, reviews_count)
-                .style(|s| s.flex_grow(1.0_f32).flex_basis(0.0).min_width(0.0)),
+            tabs(state, submitting).style(|s| s.flex_grow(1.0_f32).flex_basis(0.0).min_width(0.0)),
             close_button,
         ))
         .style(|s| s.items_center().width_full().gap(8.0)),
@@ -287,14 +252,9 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
                 (true, ReviewPopoverTab::YourReview) => {
                     submit_review::section(app, state, submit_backend.clone()).into_any()
                 }
-                (false, _) | (true, ReviewPopoverTab::Agents) => review_launch::agents_section(
-                    app,
-                    state,
-                    agents_backend.clone(),
-                    submitting,
-                    reviews_count,
-                )
-                .into_any(),
+                (false, _) | (true, ReviewPopoverTab::Agents) => {
+                    review_launch::agents_section(app, state, agents_backend.clone()).into_any()
+                }
             },
         )
         .style(|s| {
@@ -313,7 +273,7 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
     });
 
     // No taller than the window under the bar, with a margin; the active
-    // tab's list (drafts or reviews) scrolls to make up the difference.
+    // tab's content scrolls to make up the difference.
     Container::new(content)
         .style(move |s| {
             let room = app.window_height.get() - theme::REVIEW_HEADER_HEIGHT - 12.0;
@@ -327,20 +287,8 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
         .debug_name("review-popover")
 }
 
-/// Top switch between `Your review` and `Agents` on an open pull request.
-/// Each tab carries a quiet live cue—draft count on `Your review`, spinner
-/// or review count on `Agents`—so neither tab hides what the other holds.
-fn tabs(
-    app: AppState,
-    state: ReviewState,
-    submitting: Memo<bool>,
-    reviews_count: Memo<usize>,
-) -> impl IntoView {
+fn tabs(state: ReviewState, submitting: Memo<bool>) -> impl IntoView {
     let drafts_count = Memo::new(move |_| state.drafts().len());
-    let agents_active = Memo::new(move |_| {
-        review_launch::active_group(app, state).is_some() || review_launch::launching(app, state)
-    });
-
     let segment = move |which: ReviewPopoverTab,
                         debug: &'static str,
                         inner: floem::AnyView|
@@ -401,32 +349,7 @@ fn tabs(
     })
     .into_any();
 
-    let agents_inner = Stack::horizontal((
-        dyn_container(
-            move || agents_active.get(),
-            |active| {
-                if active {
-                    crate::review::run_view::spinner(theme::running)
-                        .style(|s| {
-                            s.size(11.0, 11.0)
-                                .flex_shrink(0.0_f32)
-                                .pointer_events_none()
-                        })
-                        .into_any()
-                } else {
-                    Empty::new().into_any()
-                }
-            },
-        ),
-        Label::derived(move || {
-            if agents_active.get() {
-                return "Agents".to_string();
-            }
-            match reviews_count.get() {
-                0 => "Agents".to_string(),
-                n => format!("Agents \u{b7} {n}"),
-            }
-        })
+    let agents_inner = Label::new("Agent review")
         .style(move |s| {
             let on = state.review_tab.get() == ReviewPopoverTab::Agents;
             s.font_size(theme::TEXT_META)
@@ -438,10 +361,8 @@ fn tabs(
                 .color(if on { theme::fg() } else { theme::fg_muted() })
                 .selectable(false)
                 .pointer_events_none()
-        }),
-    ))
-    .style(|s| s.items_center().gap(6.0).pointer_events_none())
-    .into_any();
+        })
+        .into_any();
 
     Stack::horizontal((
         segment(

@@ -51,8 +51,8 @@ pub fn header(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
         ))
         .debug_name("item bar"),
     )
-    // Floem bounds z-index to sibling stacking contexts. Review and the
-    // Agents dropdown open from this bar, so the bar sits above the item.
+    // Floem bounds z-index to sibling stacking contexts. The bar sits
+    // above the item so its popovers can cover the document.
     .style(move |s| {
         bar_style(s)
             .z_index(2)
@@ -183,7 +183,6 @@ fn item_title(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
         if state.details_open.get_untracked() {
             close_details(state, true);
         } else if state.item.with_untracked(Option::is_some) {
-            crate::ui::agents::dropdown::close(state, false);
             crate::review::review_menu::close(state, false);
             crate::ui::usage::close(state, false);
             crate::ui::feedback::close(state, false);
@@ -313,12 +312,9 @@ fn state_glyph(state: ReviewState) -> impl IntoView {
     .style(|s| s.flex_shrink(0.0_f32))
 }
 
-/// The global agent list, Merge, Review and Close stay on the right.
-/// Bug reports and plan usage are the app's, and sit in the drawer's
-/// footer.
+/// The actions that belong to this item stay on the right.
 fn trailing(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     Stack::horizontal((
-        crate::ui::agents::dropdown::button(app, state, backend.clone()),
         crate::review::merge_button::control(app, state, backend.clone()),
         review_control(app, state, backend.clone()),
         close_button(app, state, backend),
@@ -651,20 +647,17 @@ pub(crate) mod tests {
         );
         assert_eq!(bar.y0, 0.0, "and at the window's top: it is the title bar");
 
-        // Left to right: Back and Forward, the title, the switch, then
-        // the details, Review, and close against the right edge. What
-        // can be done with the item is in the details, not a menu of its
-        // own.
+        // The title opens details. Only item actions follow the switch.
         assert!(named(harness.root_id(), "more button").is_none());
         let title = rect(&harness, "item title");
         let switch = rect(&harness, "item switch");
-        let agents = rect(&harness, "agents-button");
+        let item_bar = named(harness.root_id(), "item bar").unwrap();
+        assert!(named(item_bar, "agents-button").is_none());
         let review = rect(&harness, "review-control");
         let close = rect(&harness, "close button");
         for (name, r) in [
             ("title", title),
             ("switch", switch),
-            ("details", agents),
             ("review", review),
             ("close", close),
         ] {
@@ -672,8 +665,7 @@ pub(crate) mod tests {
             assert!(r.width() > 0.0, "{name} has no width");
         }
         assert!(title.x1 <= switch.x0);
-        assert!(switch.x1 <= agents.x0);
-        assert!(agents.x1 <= review.x0);
+        assert!(switch.x1 <= review.x0);
         assert!(review.x1 <= close.x0);
         assert_eq!(
             close.x1,
@@ -760,7 +752,7 @@ pub(crate) mod tests {
             harness.rebuild();
             harness.paint();
             assert!(state.details_open.get());
-            assert!(!state.agents_dropdown_open.get());
+            assert!(!state.agents_open());
             assert!(!named(harness.root_id(), "title tip")
                 .unwrap()
                 .pointer_events_none());
@@ -860,8 +852,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Review opens on `Your review`. With no agent reviews yet, the
-    /// Agents tab opens on settings and Done folds them.
+    /// Review opens on `Your review`. The other tab always shows the launcher.
     #[test]
     fn review_opens_from_the_bar_over_the_item() {
         use crate::ui::agents::test_support::click;
@@ -878,19 +869,12 @@ pub(crate) mod tests {
 
         click(&mut harness, "review-popover-tab:agents");
         assert!(rect(&harness, "review-instructions").height() > 0.0);
-        assert_eq!(rect(&harness, "review-agents-summary").height(), 0.0);
-        assert!(named(harness.root_id(), "\"Done\"").is_some());
         assert!(named(harness.root_id(), "submit-review-editor").is_none());
-
-        click(&mut harness, "review-agents-toggle");
-        assert_eq!(rect(&harness, "review-instructions").height(), 0.0);
-        assert!(rect(&harness, "review-agents-summary").width() > 0.0);
-        assert!(named(harness.root_id(), "\"Settings\"").is_some());
-
+        assert!(named(harness.root_id(), "run-review").is_some());
         click(&mut harness, "review-popover-tab:your-review");
         assert!(named(harness.root_id(), "submit-review-editor").is_some());
         click(&mut harness, "review-popover-tab:agents");
-        assert_eq!(rect(&harness, "review-instructions").height(), 0.0);
+        assert!(rect(&harness, "review-instructions").height() > 0.0);
         click(&mut harness, "review-close");
         assert!(!state.review_open.get());
 
@@ -944,8 +928,7 @@ pub(crate) mod tests {
         assert_eq!(rect(&harness, "item switch").width(), 0.0);
         assert!(named(harness.root_id(), "tab strip").is_none());
         let title = rect(&harness, "item title");
-        let details = rect(&harness, "agents-button");
-        assert!(title.x1 <= details.x0);
+        assert!(title.x1 <= rect(&harness, "close button").x0);
 
         let mut item = (*state.item.get().unwrap()).clone();
         item.checkout = Some(checkout());
@@ -1059,7 +1042,7 @@ pub(crate) mod tests {
         let bar = rect(&harness, "item bar");
         // An issue has no files to review.
         assert!(named(harness.root_id(), "review-control").is_none());
-        let details = rect(&harness, "agents-button");
+        let details = rect(&harness, "details-button");
         let close = rect(&harness, "close button");
         for (name, r) in [("details", details), ("close", close)] {
             assert!(within(r, bar), "{name} at {r:?} is not in the bar {bar:?}");
@@ -1084,7 +1067,7 @@ pub(crate) mod tests {
             harness.rebuild();
             harness.paint();
             assert!(state.details_open.get());
-            assert!(!state.agents_dropdown_open.get());
+            assert!(!state.agents_open());
             let popover = rect(&harness, "details-popover");
             assert!((popover.x0 - button.x0).abs() < 1.0 && popover.y0 >= button.y1);
             let details = rect(&harness, "item details");

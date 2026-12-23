@@ -1998,7 +1998,7 @@ pub(crate) mod tests {
             ref_asked,
             Some(("src/x.rs".into(), 1, 3, Some(BASE.into())))
         );
-        state.close_panel();
+        state.references.set(None);
 
         // In Split view, jumping to the same base location activates the left
         // side and lands the caret on `old` there.

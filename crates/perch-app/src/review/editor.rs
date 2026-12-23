@@ -58,7 +58,6 @@ use crate::review::find;
 use crate::review::gutter::{
     self, column_offset, diff_gutter, plain_gutter, side_gutter, visible_lines,
 };
-use crate::review::hierarchy;
 use crate::review::hover;
 use crate::review::model::{
     display_line_of_base_line, Composer, FilePlace, Layout, LiveDoc, LiveDocs, LiveFile,
@@ -160,109 +159,94 @@ pub fn editor_pane(
         )
     });
 
-    Stack::vertical((
-        Stack::new((
-            dyn_container(
-                // The epoch changes whenever the active file, its content,
-                // or the code font size changes, and the layout when the
-                // toggle is clicked. Another file, layout, or font size is
-                // another editor: a fresh one resets the layout caches and
-                // row metrics cleanly, and nothing of the old is worth
-                // keeping. What changes under the one file is for editing the
-                // document in place, through the live documents held below.
-                // A picture flipped to its markup, or back, is another view
-                // of the file the same way, and so is markdown flipped to
-                // its preview.
-                move || editor_key.get(),
-                move |(path, epoch, layout, source, preview, _)| {
-                    // Whatever editor stood here is going with its documents;
-                    // the one built below registers its own.
-                    state.docs.set(None);
-                    match path {
-                        None if state.changed_files.with_untracked(|f| f.is_empty()) => {
-                            centered_message(
-                                SidebarIcon::Search,
-                                || "No changes".to_string(),
-                                pick_a_file,
-                            )
-                            .into_any()
-                        }
-                        None => centered_message(
+    Stack::new((
+        dyn_container(
+            // The epoch changes whenever the active file, its content,
+            // or the code font size changes, and the layout when the
+            // toggle is clicked. Another file, layout, or font size is
+            // another editor: a fresh one resets the layout caches and
+            // row metrics cleanly, and nothing of the old is worth
+            // keeping. What changes under the one file is for editing the
+            // document in place, through the live documents held below.
+            // A picture flipped to its markup, or back, is another view
+            // of the file the same way, and so is markdown flipped to
+            // its preview.
+            move || editor_key.get(),
+            move |(path, epoch, layout, source, preview, _)| {
+                // Whatever editor stood here is going with its documents;
+                // the one built below registers its own.
+                state.docs.set(None);
+                match path {
+                    None if state.changed_files.with_untracked(|f| f.is_empty()) => {
+                        centered_message(
                             SidebarIcon::Search,
-                            || "No file open".to_string(),
+                            || "No changes".to_string(),
                             pick_a_file,
                         )
-                        .into_any(),
-                        Some(path) => match state.file(&path) {
-                            Some(file) => {
-                                // A file that draws is drawn, unless the reader
-                                // asked for its markup.
-                                let drawn = if source {
-                                    Some(None)
-                                } else {
-                                    picture::Picture::when_parsed(&file)
-                                };
-                                let Some(drawn) = drawn else {
-                                    return loading_view(path).into_any();
-                                };
-                                let previewed = preview && preview::can_preview(&file);
-                                if previewed {
+                        .into_any()
+                    }
+                    None => centered_message(
+                        SidebarIcon::Search,
+                        || "No file open".to_string(),
+                        pick_a_file,
+                    )
+                    .into_any(),
+                    Some(path) => match state.file(&path) {
+                        Some(file) => {
+                            // A file that draws is drawn, unless the reader
+                            // asked for its markup.
+                            let drawn = if source {
+                                Some(None)
+                            } else {
+                                picture::Picture::when_parsed(&file)
+                            };
+                            let Some(drawn) = drawn else {
+                                return loading_view(path).into_any();
+                            };
+                            let previewed = preview && preview::can_preview(&file);
+                            if previewed {
+                                state.selection.set(None);
+                                state.selection_base.set(None);
+                                return preview::pane(&file, state).into_any();
+                            }
+                            match drawn {
+                                Some(picture) => {
+                                    // No editor, no selection: `a` would
+                                    // otherwise anchor a question on the
+                                    // lines the last editor had selected.
                                     state.selection.set(None);
                                     state.selection_base.set(None);
-                                    return preview::pane(&file, state).into_any();
+                                    picture::pane(&file, &picture).into_any()
                                 }
-                                match drawn {
-                                    Some(picture) => {
-                                        // No editor, no selection: `a` would
-                                        // otherwise anchor a question on the
-                                        // lines the last editor had selected.
-                                        state.selection.set(None);
-                                        state.selection_base.set(None);
-                                        picture::pane(&file, &picture).into_any()
-                                    }
-                                    None => code_view(
-                                        app,
-                                        state,
-                                        file,
-                                        epoch,
-                                        layout,
-                                        code_backend.clone(),
-                                    )
-                                    .into_any(),
+                                None => {
+                                    code_view(app, state, file, epoch, layout, code_backend.clone())
+                                        .into_any()
                                 }
                             }
-                            None => {
-                                if state.claim_opening_retry(&path, epoch) {
-                                    ask_again_while_opening(
-                                        state,
-                                        code_backend.clone(),
-                                        path.clone(),
-                                        epoch,
-                                        ASK_AGAIN_AFTER,
-                                    );
-                                }
-                                loading_view(path).into_any()
+                        }
+                        None => {
+                            if state.claim_opening_retry(&path, epoch) {
+                                ask_again_while_opening(
+                                    state,
+                                    code_backend.clone(),
+                                    path.clone(),
+                                    epoch,
+                                    ASK_AGAIN_AFTER,
+                                );
                             }
-                        },
-                    }
-                },
-            )
-            .style(|s| s.size_full().background(theme::code_bg())),
-            // The find bar hangs from the top right of the code, over it and
-            // outside the container that swaps editors, so it stays up with
-            // its text and its keyboard from one file to the next.
-            find::bar(state, find::Pane::Code),
-        ))
-        .style(|s| {
-            s.flex_grow(1.0_f32)
-                .min_height(0.0)
-                .width_full()
-                .position(Position::Relative)
-        }),
-        references::panel(state, open_file),
-        hierarchy::panel(state, backend),
+                            loading_view(path).into_any()
+                        }
+                    },
+                }
+            },
+        )
+        .style(|s| s.size_full().background(theme::code_bg())),
+        // The find bar hangs from the top right of the code, over it and
+        // outside the container that swaps editors, so it stays up with
+        // its text and its keyboard from one file to the next.
+        find::bar(state, find::Pane::Code),
     ))
-    .style(|s| s.size_full().flex_col().min_height(0.0))
+    .style(|s| s.size_full().min_height(0.0).position(Position::Relative))
 }
 
 /// What a file's document is built from besides the file: whether the

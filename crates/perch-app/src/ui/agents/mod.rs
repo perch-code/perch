@@ -1,47 +1,66 @@
-//! Agent activity: every item's runs in the dropdown from the bar's
-//! Agents button (`dropdown`), the open item's first; its reviews in the
-//! Review popover (`reviews`); what a run did, under the document
-//! (`detail`); and the toast a run leaves as it finishes.
-//!
-//! A run is brought into view where it is read: a question in its thread
-//! on Conversation, where its answer is, and a reviewer in its review in
-//! the Review popover, where the findings are. See `reveal`.
+//! One Agents panel under the document. The list, a review with its
+//! findings, and an individual run share the same space and navigation.
+//! Opening a thread or a finding still goes to its source in the document.
 
+mod detail;
+mod list;
+pub(crate) use list::scope_switch;
 pub mod model;
-
-pub mod detail;
-pub mod dropdown;
 pub(crate) mod monitor;
-pub(crate) mod reviews;
+mod reviews;
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
 use floem::peniko::Color;
 use floem::prelude::*;
-use floem::reactive::{Effect, SignalGet, SignalUpdate, SignalWith};
-use floem::views::{Container, Decorators, Empty, Label, Stack};
+use floem::reactive::{Effect, Memo, SignalGet, SignalUpdate, SignalWith};
+use floem::style::Position;
+use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
 use crate::review::doc::CardId;
-use crate::review::model::ReviewState;
-use crate::state::AppState;
+use crate::review::model::{AgentPanel, BottomTab, ReviewState};
+use crate::state::{AgentTarget, AppState};
 use crate::theme;
-use crate::ui::widgets::icon_action;
+use crate::ui::widgets::{icon_action, on_press, sidebar_glyph};
 
 use model::{AgentRetryTarget, AgentRunStatus, AgentRunSummary};
 
-/// The clock that keeps the elapsed times moving runs while there is work
-/// to time, and the run asked for from elsewhere brought into view once it
-/// and its item are here. Once, from the window.
+/// Track work even while the sidebar and panel are both hidden.
 pub fn wire(state: AppState, review: ReviewState, backend: Rc<Backend>) {
-    Effect::new(move |_| {
-        if has_active_work(state) && !state.agents_clock_armed.get_untracked() {
+    Effect::new(move |previous| {
+        let active = track_activity(state, previous.unwrap_or_default());
+        let count = active.len() + state.review_launching.with(|launching| launching.len());
+        if count != state.active_agent_count.get_untracked() {
+            state.active_agent_count.set(count);
+        }
+        if !active.is_empty() && !state.agents_clock_armed.get_untracked() {
             arm_clock(state);
         }
+        active
     });
-    // Asked for by the dropdown, a toast, or a navigation that opened the
+    // A log or review the reader left open is already in view when it
+    // finishes. Looking through the index alone leaves the results unread.
+    Effect::new(move |_| {
+        if !review.agents_visible() {
+            return;
+        }
+        let target = match review.agent_panel.get() {
+            AgentPanel::Run(id) => AgentTarget::Run(id),
+            AgentPanel::Review(key) => AgentTarget::Review(key),
+            _ => return,
+        };
+        if state
+            .unread_agent_results
+            .with(|unread| unread.contains(&target))
+        {
+            state.read_agent_result(&target);
+        }
+    });
+    // Asked for by the list, a toast, or a navigation that opened the
     // run's item: watched until the run is loaded and its item is the one
     // open, as after a navigation the run may land after the item.
     Effect::new(move |_| {
@@ -63,17 +82,12 @@ pub fn wire(state: AppState, review: ReviewState, backend: Rc<Backend>) {
         review.pending_run_reveal.set(None);
         reveal(state, review, &backend, &run);
     });
-    // A reviewer's run revealed before its review's record came, as one
-    // from an item first opened from a toast or the dropdown is, opens
-    // its review under the stand-in key a review has while only its runs
-    // are known. The record keys it by its own id, so once that comes the
-    // open review is that, or no line would be open.
+    // A reviewer's run can arrive before the review it belongs to.
     Effect::new(move |_| {
-        let Some(attempt) = review.review_expanded.with(|key| {
-            key.as_deref()
-                .and_then(|key| key.strip_prefix("attempt:"))
-                .map(str::to_string)
-        }) else {
+        let AgentPanel::Review(key) = review.agent_panel.get() else {
+            return;
+        };
+        let Some(attempt) = key.strip_prefix("attempt:") else {
             return;
         };
         let Some(item_id) = review
@@ -83,32 +97,24 @@ pub fn wire(state: AppState, review: ReviewState, backend: Rc<Backend>) {
             return;
         };
         let groups = state.review_groups_for(&item_id);
-        if let Some(summary) = model::review_group_for_attempt(&groups, &attempt) {
-            review.review_expanded.set(Some(summary.group.id.clone()));
+        if let Some(summary) = model::review_group_for_attempt(&groups, attempt) {
+            review
+                .agent_panel
+                .set(AgentPanel::Review(summary.group.id.clone()));
         }
     });
 }
 
-/// Bring a run on the open item into view where it is read. A reviewer's
-/// run opens the Review popover with its review open; a question's goes to
-/// its thread on Conversation, which flashes. A run with no thread, one
-/// whose owner is gone or one that never had a discussion, has nowhere on
-/// the page to go, so what it did comes up under the document.
+/// A completion notice goes to the result. Questions have a thread and
+/// reviews have a findings page. A run without a thread has its log.
 pub(crate) fn reveal(app: AppState, review: ReviewState, backend: &Backend, run: &AgentRunSummary) {
-    if let Some(attempt) = &run.review_attempt_id {
-        let key = run
-            .item_id
-            .as_deref()
-            .and_then(|item_id| {
-                model::review_group_for_attempt(&app.review_groups_for(item_id), attempt)
-                    .map(|summary| summary.group.id.clone())
-            })
-            .unwrap_or_else(|| format!("attempt:{attempt}"));
+    if let Some(key) = review_key(app, run) {
         open_review(review, key);
         return;
     }
     match (&run.item_id, &run.thread_id) {
         (Some(_), Some(thread_id)) => {
+            app.read_agent_result(&AgentTarget::Run(run.id.clone()));
             if review.new_work_open.get_untracked() {
                 review.one_move(|| {
                     review.leave_new_work();
@@ -122,17 +128,143 @@ pub(crate) fn reveal(app: AppState, review: ReviewState, backend: &Backend, run:
     }
 }
 
-/// Open the Review popover on its `Agents` tab with review `key` open.
+fn review_key(app: AppState, run: &AgentRunSummary) -> Option<String> {
+    let attempt = run.review_attempt_id.as_deref()?;
+    let groups = app.review_groups_for(run.item_id.as_deref()?);
+    Some(
+        model::review_group_for_attempt(&groups, attempt)
+            .map(|summary| summary.group.id.clone())
+            .unwrap_or_else(|| format!("attempt:{attempt}")),
+    )
+}
+
+/// The footer is the single entry point for active work and history.
+pub fn button(app: AppState, review: ReviewState) -> impl IntoView {
+    let count = app.active_agent_count;
+    let active = Memo::new(move |_| count.get() > 0);
+    let waiting = Memo::new(move |_| review.approvals.with(|pending| !pending.is_empty()));
+    let unread = Memo::new(move |_| app.unread_agent_results.with(|results| !results.is_empty()));
+    let button = Stack::new((
+        dyn_container(
+            move || active.get(),
+            |active| {
+                if active {
+                    crate::review::run_view::working_sparkles().into_any()
+                } else {
+                    sidebar_glyph(SidebarIcon::Agents, theme::nav_muted).into_any()
+                }
+            },
+        )
+        .style(|s| s.size(16.0, 16.0).pointer_events_none()),
+        Label::derived(move || count.get().to_string())
+            .debug_name("agents count")
+            .style(move |s| {
+                s.position(Position::Absolute)
+                    .inset_top(-3.0)
+                    .inset_right(-4.0)
+                    .font_size(10.0)
+                    .font_weight(theme::weight_emphasis())
+                    .color(theme::running())
+                    .height(15.0)
+                    .min_width(15.0)
+                    .padding_horiz(3.0)
+                    .border(1.5)
+                    .border_color(theme::nav_canvas())
+                    .border_radius(7.5)
+                    .background(theme::github_bg())
+                    .items_center()
+                    .justify_center()
+                    .selectable(false)
+                    .pointer_events_none()
+                    .apply_if(count.get() == 0, |s| s.hide())
+            }),
+        // A request for input takes precedence over unread results.
+        Empty::new().debug_name("agents waiting").style(move |s| {
+            badge_dot(s, theme::draft_yellow()).apply_if(!waiting.get(), |s| s.hide())
+        }),
+        Empty::new().debug_name("agents unread").style(move |s| {
+            badge_dot(s, theme::unread()).apply_if(waiting.get() || !unread.get(), |s| s.hide())
+        }),
+    ));
+    let button_id = button.view_id();
+    let button = on_press(button, move || toggle(review, Some(button_id)))
+        .style(move |s| crate::ui::sidebar::footer_button(s, review.agents_visible()))
+        .debug_name("agents-button");
+
+    crate::review::cards::tip_with(button, move || {
+        let label = if review.agents_visible() {
+            "Hide Agents"
+        } else if waiting.get() {
+            "Agents · Waiting on you"
+        } else if unread.get() {
+            "Agents · Unread results"
+        } else if count.get() == 0 {
+            "Agent history"
+        } else {
+            "Show Agents"
+        };
+        crate::keymap::tip(label, crate::keymap::Action::ToggleAgents)
+    })
+}
+
+fn badge_dot(s: floem::style::Style, color: Color) -> floem::style::Style {
+    s.position(Position::Absolute)
+        .inset_bottom(1.0)
+        .inset_right(1.0)
+        .size(9.0, 9.0)
+        .border(1.5)
+        .border_color(theme::nav_canvas())
+        .border_radius(5.0)
+        .background(color)
+        .pointer_events_none()
+}
+
+pub(crate) fn toggle(review: ReviewState, opener: Option<floem::ViewId>) {
+    if review.agents_visible() {
+        close(review, true);
+    } else if review.agents_open() {
+        review.agents_opener.set(opener);
+        review.select_bottom_tab(BottomTab::Agents);
+    } else {
+        open_list(review, opener);
+    }
+}
+
+fn show_page(review: ReviewState, page: AgentPanel) {
+    Effect::batch(|| {
+        review.agent_panel.set(page);
+        review.select_bottom_tab(BottomTab::Agents);
+    });
+}
+
+pub(crate) fn open_list(review: ReviewState, opener: Option<floem::ViewId>) {
+    crate::review::header::close_details(review, false);
+    crate::review::review_menu::cancel(review, false);
+    crate::review::merge_button::close(review);
+    crate::ui::usage::close(review, false);
+    crate::ui::feedback::close(review, false);
+    review.agents_opener.set(opener);
+    show_page(review, AgentPanel::List);
+}
+
+pub(crate) fn close(review: ReviewState, restore_focus: bool) {
+    if !review.agents_open() {
+        return;
+    }
+    let opener = review.agents_opener.get_untracked();
+    review.agents_opener.set(None);
+    review.agent_panel.set(AgentPanel::Closed);
+    if restore_focus && review.bottom_tab().is_none() {
+        if let Some(opener) = opener.filter(|id| id.is_valid()) {
+            opener.request_focus();
+        }
+    }
+}
+
 pub(crate) fn open_review(review: ReviewState, key: String) {
     review.leave_new_work();
-    floem::reactive::Effect::batch(|| {
-        review
-            .review_tab
-            .set(crate::review::model::ReviewPopoverTab::Agents);
-        review.review_agents_expanded.set(Some(false));
-        review.review_expanded.set(Some(key));
-        crate::review::review_menu::open(review, None);
-    });
+    crate::review::review_menu::cancel(review, false);
+    show_page(review, AgentPanel::Review(key));
 }
 
 /// Bring a thread into view on Conversation, open and flashing, even a
@@ -174,12 +306,12 @@ fn expand(app: AppState, review: ReviewState, backend: &Backend, run_id: &str, f
     }
     Effect::batch(|| {
         review.agent_full_log.set(full);
-        review.agent_output.set(Some(run_id.to_string()));
+        show_page(review, AgentPanel::Run(run_id.to_string()));
     });
 }
 
 /// Ask for an item's runs, the first page, the first time they are
-/// wanted: as the dropdown or the Review popover opens on it.
+/// wanted: when opening the list or a review directly.
 pub(crate) fn load_item_runs(app: AppState, backend: &Backend, item_id: &str) {
     if !app
         .item_runs
@@ -235,7 +367,7 @@ pub(super) fn run_actions(
     }
 }
 
-pub(super) fn text_action(
+pub(crate) fn text_action(
     text: impl Fn() -> String + 'static,
     prominent: bool,
     action: impl Fn() + 'static,
@@ -313,14 +445,70 @@ pub(super) fn queue_position(state: AppState, id: &str) -> Option<usize> {
     })
 }
 
-fn has_active_work(state: AppState) -> bool {
-    state
-        .agent_runs
-        .with(|runs| runs.iter().any(|run| run.status.is_active()))
-        || state.review_groups.with(|all| {
-            all.values()
-                .any(|groups| groups.iter().any(|g| g.group.status.is_active()))
-        })
+/// Compare active work across updates, including history refreshes. A
+/// terminal record on its own is history, not a newly finished result.
+/// An attempt belongs to its review through reconciliation, even if its
+/// individual run has finished.
+fn track_activity(app: AppState, previous: HashSet<AgentTarget>) -> HashSet<AgentTarget> {
+    let mut active = HashSet::new();
+    app.review_groups.with(|all| {
+        for group in all.values().flat_map(|groups| groups.iter()) {
+            if group.group.status.is_active() {
+                active.insert(AgentTarget::Review(group.group.id.clone()));
+            }
+        }
+        app.agent_runs.with(|runs| {
+            for run in runs.iter().filter(|r| r.status.is_active()) {
+                if let Some(attempt) = &run.review_attempt_id {
+                    let group = run
+                        .item_id
+                        .as_ref()
+                        .and_then(|id| all.get(id))
+                        .and_then(|groups| model::review_group_for_attempt(groups, attempt));
+                    if group.is_none() {
+                        active.insert(AgentTarget::Review(format!("attempt:{attempt}")));
+                    }
+                } else {
+                    active.insert(AgentTarget::Run(run.id.clone()));
+                }
+            }
+        });
+    });
+    if active != previous {
+        let mut unread = app.unread_agent_results.get_untracked();
+        unread.retain(|key| !active.contains(key));
+        for key in previous.difference(&active) {
+            let finished = match key {
+                AgentTarget::Run(id) => app.agent_runs.with_untracked(|runs| {
+                    runs.iter().any(|r| {
+                        r.id == *id
+                            && r.source_available
+                            && !r.status.is_active()
+                            && r.status != AgentRunStatus::Stopped
+                    })
+                }),
+                AgentTarget::Review(id) => app.review_groups.with_untracked(|all| {
+                    all.values().any(|groups| {
+                        groups.iter().any(|g| {
+                            g.group.id == *id
+                                && g.group.status.is_terminal()
+                                && g.group.status != perch_core::ReviewGroupStatus::Stopped
+                        })
+                    })
+                }),
+            };
+            if finished {
+                unread.insert(key.clone());
+            }
+        }
+        if app
+            .unread_agent_results
+            .with_untracked(|old| old != &unread)
+        {
+            app.unread_agent_results.set(unread);
+        }
+    }
+    active
 }
 
 /// Whether any run or review group is active, or `None` once the window's
@@ -394,7 +582,7 @@ pub(crate) fn completion_toast(
     };
     let open: Rc<dyn Fn()> = Rc::new(move || {
         state.dismiss_toast(token);
-        dropdown::go_to_run(state, review, &backend, &run);
+        list::go_to_run(state, review, &backend, &run);
     });
     let dismiss = icon_action(
         SidebarIcon::Close,
@@ -604,7 +792,7 @@ mod tests {
     }
 }
 
-/// What the dropdown's and the popover's tests share: the pull request
+/// Fixtures for the Agents panel: the pull request
 /// window, with a backend whose commands the test can read, and runs,
 /// reviews and threads to put on it.
 #[cfg(test)]

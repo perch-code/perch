@@ -333,7 +333,7 @@ impl Action {
             Action::Back => "Close the open item or New Work, back to the sidebar.",
             Action::HistoryBack => "Go back to where you were before.",
             Action::HistoryForward => "Go forward again after going back.",
-            Action::ToggleAgents => "Show or hide the agents running across Perch.",
+            Action::ToggleAgents => "Show or hide running agents and their history.",
             Action::SendFeedback => "Send a bug report or an idea.",
             Action::ToggleSidebar => "Show or hide the sidebar.",
             Action::FocusSearch => "Put the keyboard in the sidebar's search box.",

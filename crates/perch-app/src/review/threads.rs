@@ -4240,16 +4240,31 @@ fn local_message_view(
     // A run on the reader's question is the answer on its way: it takes a
     // comment of its own under the question, as the answer will.
     let (content, pending) = match (message.run.as_deref(), &agent_run) {
-        (Some(run), Some(_)) if finished => (
-            Stack::vertical((
-                crate::review::run_view::run_fold(state, run, steps_without_answer(run, &body)),
-                text,
-                run_footer(backend.clone(), run),
-            ))
-            .style(|s| s.flex_col().width_full().gap(8.0))
-            .into_any(),
-            None,
-        ),
+        (Some(run), Some(_)) if finished => {
+            // An answer can be read directly in Code or Conversation. A
+            // mounted thread may still be clipped out of the viewport.
+            let target = crate::state::AgentTarget::Run(run.id.clone());
+            let answer = text.id();
+            let text = text.on_event_cont(el::UpdatePhasePaintPresent, move |_, _| {
+                if app
+                    .unread_agent_results
+                    .with_untracked(|unread| unread.contains(&target))
+                    && answer.get_visual_rect().height() >= f64::from(theme::TEXT_BODY)
+                {
+                    app.read_agent_result(&target);
+                }
+            });
+            (
+                Stack::vertical((
+                    crate::review::run_view::run_fold(state, run, steps_without_answer(run, &body)),
+                    text,
+                    run_footer(backend.clone(), run),
+                ))
+                .style(|s| s.flex_col().width_full().gap(8.0))
+                .into_any(),
+                None,
+            )
+        }
         (Some(run), Some(live)) => {
             let block = run_block(state, backend.clone(), run, live.clone(), layout);
             let content = if body.trim().is_empty() {

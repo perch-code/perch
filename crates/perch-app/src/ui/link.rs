@@ -590,7 +590,6 @@ fn open_details(state: AppState, details: LinkDetails) {
         if let Some(review) = state.review.get_untracked() {
             crate::review::review_menu::close(review, false);
             crate::review::header::close_details(review, false);
-            crate::ui::agents::dropdown::close(review, false);
             crate::ui::usage::close(review, false);
             crate::ui::feedback::close(review, false);
             crate::review::merge_button::close(review);
@@ -682,9 +681,10 @@ pub(super) fn button(state: AppState, updating: Memo<bool>) -> impl IntoView {
                 s.font_size(theme::TEXT_BADGE)
                     .color(theme::nav_fg())
                     .pointer_events_none()
-                    .apply_if(updating.get() || state.sidebar_width.get() < 380.0, |s| {
-                        s.hide()
-                    })
+                    .apply_if(
+                        updating.get() || super::sidebar::compact_footer(state),
+                        |s| s.hide(),
+                    )
             }),
         ))
         .style(|s| s.items_center().gap(6.0)),
@@ -728,7 +728,6 @@ pub(super) fn button(state: AppState, updating: Memo<bool>) -> impl IntoView {
             || state.review.get().is_some_and(|review| {
                 review.usage_open.get()
                     || review.feedback_open.get()
-                    || review.agents_dropdown_open.get()
                     || review.details_open.get()
                     || review.review_open.get()
                     || review.merge_open.get()

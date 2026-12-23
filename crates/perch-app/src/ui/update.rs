@@ -17,8 +17,10 @@ use crate::update::UpdateStatus;
 pub fn button(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     let label = move || match state.update.get() {
         UpdateStatus::Current => String::new(),
+        UpdateStatus::Ready { .. } if super::sidebar::compact_footer(state) => "Restart".into(),
         UpdateStatus::Ready { .. } => "Restart to update".into(),
         UpdateStatus::Installing { .. } => "Updating…".into(),
+        UpdateStatus::Failed { .. } if super::sidebar::compact_footer(state) => "Retry".into(),
         UpdateStatus::Failed { .. } => "Retry update".into(),
     };
     let enabled = move || {

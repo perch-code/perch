@@ -561,12 +561,11 @@ pub fn show_section(state: AppState, section: Section) {
 pub fn show(state: AppState, opener: Option<floem::ViewId>) {
     let settings = state.settings;
     if let Some(review) = state.review.get_untracked() {
-        crate::ui::agents::detail::close(review);
+        crate::ui::agents::close(review, false);
         if review.close_menu.with_untracked(Option::is_some) {
             review.close_menu.set(None);
         }
         crate::review::header::close_details(review, false);
-        crate::ui::agents::dropdown::close(review, false);
         crate::ui::usage::close(review, false);
         crate::ui::feedback::close(review, false);
     }
@@ -1627,14 +1626,12 @@ mod tests {
         let review = state.review.get_untracked().unwrap();
         review.usage_open.set(true);
         review.feedback_open.set(true);
-        review.agent_output.set(Some("run-1".into()));
+        review
+            .agent_panel
+            .set(crate::review::model::AgentPanel::Run("run-1".into()));
         show(state, None);
         settle(&mut harness);
-        assert_eq!(
-            review.agent_output.get_untracked(),
-            None,
-            "the sheet is over the page"
-        );
+        assert!(!review.agents_open());
         assert!(!review.usage_open.get_untracked());
         assert!(!review.feedback_open.get_untracked());
 

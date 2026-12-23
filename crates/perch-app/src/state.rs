@@ -133,7 +133,7 @@ pub enum Checked {
 }
 
 /// Where a history loaded a page at a time stands: an item's runs in the
-/// Agents dropdown, or a run's events in its detail.
+/// Agents panel, or a run's events in its detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HistoryPage {
     /// Older entries are left to load.
@@ -151,9 +151,16 @@ pub struct PendingAgentNavigation {
     pub navigation_id: u64,
     pub item_id: String,
     pub review_attempt_id: Option<String>,
-    /// A run to bring into view once the item is there: see
-    /// `ui::agents::reveal`.
-    pub run_id: Option<String>,
+    /// Open a run or a review after its item's threads arrive. A group
+    /// can still be preparing its snapshot with no run to navigate by.
+    pub reveal: Option<AgentTarget>,
+}
+
+/// One row in the Agents panel, even when a review has several reviewers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AgentTarget {
+    Run(String),
+    Review(String),
 }
 
 /// Which asynchronous item open is still allowed to replace the workspace.
@@ -469,6 +476,11 @@ pub struct AppState {
     /// App-wide run summaries. The durable records live in the cache; this
     /// page is enough to draw Active and the first page of History.
     pub agent_runs: RwSignal<Arc<Vec<AgentRunSummary>>>,
+    /// Active runs and reviews, counting each group once.
+    pub active_agent_count: RwSignal<usize>,
+    /// Results that finished during this session, shared between windows
+    /// on the same host. Loading a history page never makes it unread.
+    pub unread_agent_results: RwSignal<HashSet<AgentTarget>>,
     /// What was typed into each branch's pull request form, by item, until
     /// Perch quits or the pull request is opened.
     pub pull_request_drafts: RwSignal<HashMap<String, crate::review::open_pull::PullRequestDraft>>,
@@ -500,11 +512,11 @@ pub struct AppState {
     /// its minimum.
     pub drawer_width: RwSignal<f64>,
     pub drawer_resizing: RwSignal<bool>,
-    /// Preferred height of the expanded agent drawer beneath the document.
+    /// Preferred height of the bottom drawer beneath the document.
     /// `None` follows the window-scaled default; a dragged height still clamps
     /// to the room the window leaves above the drawer.
-    pub agent_monitor_height: RwSignal<Option<f64>>,
-    pub agent_monitor_resizing: RwSignal<bool>,
+    pub bottom_drawer_height: RwSignal<Option<f64>>,
+    pub bottom_drawer_resizing: RwSignal<bool>,
     pub(crate) shortcut_hints: RwSignal<ShortcutHints>,
     /// The window's width, from its last layout. The drawer takes room
     /// from the main pane while there is enough, and lies over it when
@@ -528,7 +540,7 @@ pub struct AppState {
     /// keyboard when it was opened by a shortcut, to hand it back to when
     /// the drawer shuts.
     pub drawer_opener: RwSignal<Option<floem::ViewId>>,
-    /// Each item's run history for the Agents dropdown's group for it, by
+    /// Pagination for the run history in the Agents panel, by
     /// item: whether older runs are left to load, and whether a page is on
     /// its way.
     pub item_runs: RwSignal<HashMap<String, HistoryPage>>,
@@ -757,6 +769,9 @@ impl AppState {
             viewer: RwSignal::new(None),
             reload: RwSignal::new(Vec::new()),
             agent_runs: RwSignal::new(Arc::new(Vec::new())),
+            active_agent_count: RwSignal::new(0),
+            unread_agent_results: env
+                .map_or_else(|| RwSignal::new(HashSet::new()), |e| e.unread_agent_results),
             pull_request_drafts: RwSignal::new(HashMap::new()),
             issue_drafts: RwSignal::new(HashMap::new()),
             description_rewrites: RwSignal::new(HashMap::new()),
@@ -777,8 +792,8 @@ impl AppState {
             drawer_slide_run: RwSignal::new(0),
             drawer_width: RwSignal::new(crate::theme::DRAWER_WIDTH),
             drawer_resizing: RwSignal::new(false),
-            agent_monitor_height: RwSignal::new(None),
-            agent_monitor_resizing: RwSignal::new(false),
+            bottom_drawer_height: RwSignal::new(None),
+            bottom_drawer_resizing: RwSignal::new(false),
             shortcut_hints: RwSignal::new(ShortcutHints::Hidden),
             window_width: RwSignal::new(0.0),
             window_height: RwSignal::new(0.0),
@@ -925,7 +940,7 @@ impl AppState {
             copy(self.drawer_view, settings.drawer_view);
             copy(self.drawer_open, settings.drawer_open);
             copy(self.drawer_width, settings.drawer_width);
-            copy(self.agent_monitor_height, settings.agent_monitor_height);
+            copy(self.bottom_drawer_height, settings.bottom_drawer_height);
             copy(self.sidebar_open, settings.sidebar_open);
             copy(self.sidebar_width, settings.sidebar_width);
             if let (Some(to), Some(data), Some(settings)) = (
@@ -950,7 +965,7 @@ impl AppState {
         })
     }
 
-    /// Ask for a page of an item's runs for the Agents dropdown: the first, or
+    /// Ask for a page of an item's runs for the Agents panel: the first, or
     /// the one after the oldest it has.
     pub fn load_item_runs(&self, backend: &crate::backend::Backend, item_id: &str, older: bool) {
         const PAGE: usize = 20;
@@ -1014,6 +1029,11 @@ impl AppState {
                 })
                 .collect();
             *current = Arc::new(replaced);
+        });
+        self.agent_runs.with_untracked(|runs| {
+            self.drop_unread_results(|target| {
+                matches!(target, AgentTarget::Run(id) if !runs.iter().any(|r| r.id == *id && r.source_available))
+            });
         });
     }
 
@@ -1102,14 +1122,14 @@ impl AppState {
             crate::backend::AGENT_MONITOR_HEIGHT_META_KEY => {
                 match value.map(|value| value.parse::<f64>()) {
                     Some(Ok(height)) if height.is_finite() => {
-                        self.agent_monitor_height
-                            .set(Some(height.max(crate::theme::AGENT_MONITOR_MIN_HEIGHT)));
+                        self.bottom_drawer_height
+                            .set(Some(height.max(crate::theme::BOTTOM_DRAWER_MIN_HEIGHT)));
                     }
-                    Some(Ok(_)) => tracing::warn!("ignoring non-finite saved agent monitor height"),
+                    Some(Ok(_)) => tracing::warn!("ignoring non-finite saved bottom drawer height"),
                     Some(Err(e)) => {
-                        tracing::warn!(error = %e, "ignoring saved agent monitor height")
+                        tracing::warn!(error = %e, "ignoring saved bottom drawer height")
                     }
-                    None => self.agent_monitor_height.set(None),
+                    None => self.bottom_drawer_height.set(None),
                 }
             }
             crate::backend::MUTED_LSP_WARNINGS_META_KEY => match value.as_deref() {
@@ -1872,7 +1892,7 @@ impl AppState {
             .review
             .try_get_untracked()
             .flatten()
-            .and_then(|review| review.agent_output.try_get_untracked().flatten())
+            .and_then(|review| review.agent_output())
         {
             open.insert(id);
         }
@@ -2193,6 +2213,22 @@ impl AppState {
             .with(|runs| runs.iter().find(|run| run.id == id).cloned())
     }
 
+    pub fn read_agent_result(&self, target: &AgentTarget) {
+        self.drop_unread_results(|result| result == target);
+    }
+
+    /// Forget results whose source was deleted, so the footer never
+    /// points to an unread result the reader can no longer open.
+    fn drop_unread_results(&self, drop: impl Fn(&AgentTarget) -> bool) {
+        if self
+            .unread_agent_results
+            .with_untracked(|unread| unread.iter().any(&drop))
+        {
+            self.unread_agent_results
+                .update(|unread| unread.retain(|result| !drop(result)));
+        }
+    }
+
     /// Remove summaries only when an authoritative owner snapshot proves
     /// their durable record was deleted. History pages remain additive.
     fn retain_agent_runs(&self, keep: impl Fn(&AgentRunSummary) -> bool) {
@@ -2218,6 +2254,9 @@ impl AppState {
                     .retain(|run_id| !removed.contains(run_id));
             }
         });
+        self.drop_unread_results(
+            |target| matches!(target, AgentTarget::Run(id) if removed.contains(id)),
+        );
         self.drop_toasts(|kind| matches!(kind, ToastKind::AgentRun(id) if removed.contains(id)));
     }
 
@@ -2291,17 +2330,6 @@ impl AppState {
         );
     }
 
-    pub fn active_agent_counts(&self) -> (usize, usize) {
-        self.agent_runs.with(|runs| {
-            let running = runs
-                .iter()
-                .filter(|run| run.status.is_active() && !run.status.is_queued())
-                .count();
-            let queued = runs.iter().filter(|run| run.status.is_queued()).count();
-            (running, queued)
-        })
-    }
-
     /// Items with AI work in progress. A review can be preparing or
     /// reconciling findings even when none of its reviewers are running.
     pub(crate) fn active_agent_items(&self) -> HashSet<String> {
@@ -2335,13 +2363,13 @@ impl AppState {
     pub fn begin_agent_run_navigation(
         &self,
         item_id: String,
-        run_id: String,
+        reveal: AgentTarget,
         navigation_id: u64,
     ) -> u64 {
         let token = self.begin_agent_navigation_to(item_id, None, navigation_id);
         self.pending_agent_navigation.update(|pending| {
             if let Some(pending) = pending {
-                pending.run_id = Some(run_id);
+                pending.reveal = Some(reveal);
             }
         });
         token
@@ -2382,7 +2410,7 @@ impl AppState {
                 navigation_id,
                 item_id,
                 review_attempt_id,
-                run_id: None,
+                reveal: None,
             }));
         token
     }
@@ -2807,8 +2835,12 @@ impl AppState {
                             && pending.review_attempt_id.is_none()
                     }) {
                         review.show_tab(ItemTab::Conversation);
-                        if let Some(run_id) = pending.run_id {
-                            review.pending_run_reveal.set(Some(run_id));
+                        match pending.reveal {
+                            Some(AgentTarget::Run(id)) => review.pending_run_reveal.set(Some(id)),
+                            Some(AgentTarget::Review(key)) => {
+                                crate::ui::agents::open_review(review, key)
+                            }
+                            None => {}
                         }
                         self.pending_agent_navigation.set(None);
                     }
@@ -3086,6 +3118,13 @@ impl AppState {
                     run.item_id
                         .as_deref()
                         .is_none_or(|item_id| retained_items.contains(item_id))
+                });
+                self.review_groups.with_untracked(|all| {
+                    self.drop_unread_results(|target| {
+                        matches!(target, AgentTarget::Review(id) if all.iter().any(|(item, groups)| {
+                            !retained_items.contains(item.as_str()) && groups.iter().any(|s| s.group.id == *id)
+                        }))
+                    });
                 });
                 review.forget_pages_where(|kept| {
                     items
@@ -7815,7 +7854,7 @@ mod tests {
         app.begin_item_review(review, "Open", "here", 31);
         app.apply_with_review(review_ready("here", 31), review);
 
-        app.begin_agent_run_navigation("other".into(), "run-7".into(), 32);
+        app.begin_agent_run_navigation("other".into(), AgentTarget::Run("run-7".into()), 32);
         app.begin_review(review, "Reading the discussion");
         app.apply_with_review(review_ready("other", 32), review);
         assert_eq!(
@@ -7844,8 +7883,10 @@ mod tests {
         let app = AppState::new();
         let review = ReviewState::new();
 
-        let first = app.begin_agent_run_navigation("older".into(), "run-old".into(), 11);
-        let latest = app.begin_agent_run_navigation("latest".into(), "run-new".into(), 12);
+        let first =
+            app.begin_agent_run_navigation("older".into(), AgentTarget::Run("run-old".into()), 11);
+        let latest =
+            app.begin_agent_run_navigation("latest".into(), AgentTarget::Run("run-new".into()), 12);
         assert!(latest > first);
         app.begin_review(review, "Reading the discussion");
 
@@ -11453,7 +11494,9 @@ mod tests {
         // Pinning a mounted detail view (r3) and opening an agent output (r1)
         // both prevent eviction even when many other runs are loaded.
         app.pin_agent_run_events("r3");
-        review.agent_output.set(Some("r1".into()));
+        review
+            .agent_panel
+            .set(crate::review::model::AgentPanel::Run("r1".into()));
         for id in ["r7", "r8", "r9", "r10", "r11"] {
             app.set_agent_run_detail(&run(id), Vec::new(), false);
         }

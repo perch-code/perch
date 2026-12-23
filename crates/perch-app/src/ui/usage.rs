@@ -183,7 +183,6 @@ pub fn toggle(review: ReviewState, backend: &Backend, opener: Option<floem::View
 pub fn open(review: ReviewState, backend: &Backend, opener: Option<floem::ViewId>) {
     crate::review::review_menu::close(review, false);
     crate::review::header::close_details(review, false);
-    crate::ui::agents::dropdown::close(review, false);
     crate::ui::feedback::close(review, false);
     review.usage_opener.set(opener);
     review.usage_open.set(true);
@@ -829,22 +828,22 @@ mod tests {
     }
 
     #[test]
-    fn the_popover_and_the_agents_dropdown_shut_each_other() {
+    fn the_usage_popover_can_open_above_the_agents_panel() {
         let (mut harness, _app, review) = window_with_usage();
         open(&mut harness);
         let agents = rect(&harness, "agents-button").center();
         harness.click(agents.x, agents.y);
         settle(&mut harness);
-        assert!(review.agents_dropdown_open.get());
+        assert!(review.agents_open());
         assert!(!review.usage_open.get());
 
         open(&mut harness);
         assert!(review.usage_open.get());
-        assert!(!review.agents_dropdown_open.get());
+        assert!(review.agents_open());
     }
 
     #[test]
-    fn a_press_outside_shuts_the_popover_and_the_agents_dropdown() {
+    fn a_press_outside_shuts_the_popover_but_keeps_the_panel() {
         let (mut harness, _app, review) = window_with_usage();
         open(&mut harness);
         // Inside it stays.
@@ -862,12 +861,9 @@ mod tests {
         let agents = rect(&harness, "agents-button").center();
         harness.click(agents.x, agents.y);
         settle(&mut harness);
-        assert!(review.agents_dropdown_open.get());
+        assert!(review.agents_open());
         harness.click(outside, popover.center().y);
         settle(&mut harness);
-        assert!(
-            !review.agents_dropdown_open.get(),
-            "a press outside left it up"
-        );
+        assert!(review.agents_open(), "a press outside closed the panel");
     }
 }

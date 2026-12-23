@@ -18,7 +18,6 @@ use perch_core::comments::{RunEvent, RunEventRecord};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
-use crate::review::model::ReviewState;
 use crate::review::run_view::{icon_of, single_line, step_line, StepKind};
 use crate::state::AppState;
 use crate::theme;
@@ -26,12 +25,6 @@ use crate::ui::widgets::{on_press, sidebar_glyph};
 
 use super::model::{AgentRunPurpose, AgentRunStatus, AgentRunSummary};
 use super::{status_color, text_action};
-
-pub fn close(review: ReviewState) {
-    if review.agent_output.with_untracked(Option::is_some) {
-        review.agent_output.set(None);
-    }
-}
 
 pub(super) fn inline(
     state: AppState,

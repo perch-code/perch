@@ -83,7 +83,6 @@ pub fn control(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
     Effect::new(move |_| {
         let other = state.review_open.get()
             || state.details_open.get()
-            || state.agents_dropdown_open.get()
             || state.usage_open.get()
             || state.feedback_open.get();
         if other && state.merge_open.get_untracked() {
@@ -194,7 +193,6 @@ pub(crate) fn open(state: ReviewState) {
     }
     crate::review::review_menu::close(state, false);
     crate::review::header::close_details(state, false);
-    crate::ui::agents::dropdown::close(state, false);
     crate::ui::usage::close(state, false);
     crate::ui::feedback::close(state, false);
     if !state.merge_open.get_untracked() {
@@ -608,13 +606,13 @@ mod tests {
             let button = rect(&harness, "details-button");
             let number = rect(&harness, "item reference");
             let switch = rect(&harness, "item switch");
-            let agents = rect(&harness, "agents-button");
+            let merge = rect(&harness, "merge-split");
             assert!(
                 number.width() > 0.0
                     && number.x1 <= button.x1
                     && button.x1 <= switch.x0
-                    && switch.x1 <= agents.x0,
-                "{width}: {button:?} {number:?} {switch:?} {agents:?}"
+                    && switch.x1 <= merge.x0,
+                "{width}: {button:?} {number:?} {switch:?} {merge:?}"
             );
             click(&mut harness, "details-button");
             assert!(state.details_open.get());
@@ -734,10 +732,10 @@ mod tests {
         let bar = rect(&harness, "item bar");
         let split = rect(&harness, "merge-split");
         let review = rect(&harness, "review-control");
-        let agents = rect(&harness, "agents-button");
+        let switch = rect(&harness, "item switch");
         assert!(within(split, bar), "Merge at {split:?} is not in the bar");
         assert!(split.width() > 0.0);
-        assert!(agents.x1 <= split.x0 && split.x1 <= review.x0);
+        assert!(switch.x1 <= split.x0 && split.x1 <= review.x0);
         assert!(
             review.x0 - split.x1 <= 8.0,
             "Merge at {split:?} is not beside Review at {review:?}"

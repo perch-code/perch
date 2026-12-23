@@ -952,8 +952,7 @@ pub fn surface(s: floem::style::Style) -> floem::style::Style {
         .box_shadow_color(theme::menu_shadow())
 }
 
-/// The frame of a panel hanging from the bar, Agents, usage and Review:
-/// a menu's, with the deeper shadow Codex gives its panels.
+/// Popovers such as Review and Plan usage have a deeper shadow than menus.
 pub fn panel_surface(s: floem::style::Style) -> floem::style::Style {
     surface(s)
         .box_shadow_blur(32.0)

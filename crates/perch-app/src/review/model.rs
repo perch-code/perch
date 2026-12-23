@@ -67,12 +67,42 @@ impl CommentFilter {
 }
 
 /// Which tab the bar's Review popover shows on an open pull request: the
-/// reader's own review for GitHub, or the agents' reviews of the branch.
+/// reader's own review for GitHub, or the agent review launcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReviewPopoverTab {
     #[default]
     YourReview,
     Agents,
+}
+
+/// Open pages live in their own signals. The drawer only tracks which
+/// one to show, so background results cannot change the selected tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomTab {
+    Agents,
+    References,
+    CallHierarchy,
+}
+
+impl BottomTab {
+    pub const ALL: [Self; 3] = [Self::Agents, Self::References, Self::CallHierarchy];
+}
+
+/// One page at a time in the Agents tab. Reviews are keyed
+/// by the group (or a provisional attempt), logs by the individual run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AgentPanel {
+    #[default]
+    Closed,
+    List,
+    Review(String),
+    Run(String),
+}
+
+impl AgentPanel {
+    pub fn is_open(&self) -> bool {
+        !matches!(self, Self::Closed)
+    }
 }
 
 /// Unsent text or verdict in the Review popover, kept per item while the
@@ -265,13 +295,11 @@ pub enum Locations {
 }
 
 impl Locations {
-    /// "References to", "Implementations of", "Definitions of": what the
-    /// heading says before the symbol.
-    pub fn heading(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Locations::References => "References to",
-            Locations::Implementations => "Implementations of",
-            Locations::Definitions => "Definitions of",
+            Locations::References => "References",
+            Locations::Implementations => "Implementations",
+            Locations::Definitions => "Definitions",
         }
     }
 }
@@ -1304,28 +1332,18 @@ pub struct ReviewState {
     /// The tabs a pull request shown before its checkout had open last
     /// time, loaded once the files are here.
     pub files_reload: RwSignal<Vec<String>>,
-    /// The bar's Review popover: the agents' review of the branch and,
-    /// on an open pull request, the reader's own review for GitHub. What
+    /// The bar's Review popover launches an agent review or,
+    /// on an open pull request, submits the reader's own review. What
     /// to give the keyboard back to when it shuts.
     pub review_open: RwSignal<bool>,
     pub review_opener: RwSignal<Option<floem::ViewId>>,
     /// The button and popover together, so a press anywhere else shuts it.
     pub review_anchor: RwSignal<Option<floem::ViewId>>,
-    /// Which tab the popover shows on an open pull request (`Your review`
-    /// by default; `Agents` when opened from a review run or picked).
     pub review_tab: RwSignal<ReviewPopoverTab>,
-    /// An explicit settings choice for this popover. By default a pull
-    /// request shows settings when its agent review history is empty.
-    pub review_agents_expanded: RwSignal<Option<bool>>,
-    /// The agents' review the popover has open to its reviewers and
-    /// findings, by its key in the run list (`AgentReviewRunGroup::key`).
-    /// Forgotten as the popover shuts.
-    pub review_expanded: RwSignal<Option<String>>,
-    /// Whether the popover lists every review of the item, not only the
-    /// latest. Forgotten as it shuts.
-    pub review_older_shown: RwSignal<bool>,
-    /// The expanded run stays readable even if it finishes while open.
-    pub agent_output: RwSignal<Option<String>>,
+    pub agent_panel: RwSignal<AgentPanel>,
+    /// Most recently selected first, independently of the visible tab order.
+    bottom_order: RwSignal<[BottomTab; 3]>,
+    pub agents_opener: RwSignal<Option<floem::ViewId>>,
     pub agent_full_log: RwSignal<bool>,
     /// The agent launcher and the immutable history selection are
     /// view-local; durable preferences and groups live on `AppState`.
@@ -1347,12 +1365,6 @@ pub struct ReviewState {
     pub details_open: RwSignal<bool>,
     pub details_anchor: RwSignal<Option<floem::ViewId>>,
     pub details_opener: RwSignal<Option<floem::ViewId>>,
-    /// The Agents dropdown under the bar's button, what to give the
-    /// keyboard back to when it shuts, and the button and dropdown
-    /// together, so a press anywhere else shuts it.
-    pub agents_dropdown_open: RwSignal<bool>,
-    pub agents_dropdown_opener: RwSignal<Option<floem::ViewId>>,
-    pub agents_dropdown_anchor: RwSignal<Option<floem::ViewId>>,
     /// The plan usage popover under the bar's gauge, the same way.
     pub usage_open: RwSignal<bool>,
     pub usage_opener: RwSignal<Option<floem::ViewId>>,
@@ -1408,7 +1420,7 @@ pub struct ReviewState {
     pub tree_wanted: RwSignal<bool>,
     /// A run to bring into view once it and its item are here: a
     /// question's thread on Conversation, or a reviewer's review open in
-    /// the Review popover. See `ui::agents::reveal`.
+    /// the Agents panel. See `ui::agents::reveal`.
     pub pending_run_reveal: RwSignal<Option<String>>,
     /// How far down Conversation was scrolled, kept as it scrolls, so the
     /// page shows where it was left when it is built again: after a file's
@@ -1589,8 +1601,7 @@ pub struct ReviewState {
     pub references: RwSignal<Option<Arc<References>>>,
     /// A goto asked for and not yet answered.
     pub goto: RwSignal<Option<GotoAsk>>,
-    /// The call hierarchy panel's content, when it is open. One panel at a
-    /// time: opening this one closes the references panel.
+    /// The call tree survives switches to other drawer tabs.
     pub hierarchy: RwSignal<Option<Arc<Hierarchy>>>,
     /// A call hierarchy asked for and not yet prepared.
     pub hierarchy_ask: RwSignal<Option<HierarchyAsk>>,
@@ -1620,8 +1631,6 @@ pub struct ReviewState {
     /// The place Back or Forward is opening another item for, gone to once
     /// the item is ready and its pane is back.
     arrival: RwSignal<Option<Place>>,
-    /// The panel's height. Dragged.
-    pub references_height: RwSignal<f64>,
     pub changed_files: RwSignal<Arc<Vec<ChangedFile>>>,
     pub tree: RwSignal<Arc<Vec<TreeEntry>>>,
     /// Whether the rail's tree is cut down to the changed files. On by
@@ -1695,7 +1704,7 @@ pub struct ReviewState {
     /// ignores what it finds here.
     pub focus_card: RwSignal<Option<CardId>>,
     /// A card to focus once Conversation has built and laid it out, as
-    /// one a notification or the Agents dropdown goes to. The card takes
+    /// one a notification or the Agents panel goes to. The card takes
     /// it into `focus_card` then, since one built after `focus_card` was
     /// set ignores it.
     pub pending_focus_card: RwSignal<Option<CardId>>,
@@ -2113,10 +2122,9 @@ impl ReviewState {
             review_anchor: RwSignal::new(None),
             review_opener: RwSignal::new(None),
             review_tab: RwSignal::new(ReviewPopoverTab::YourReview),
-            review_agents_expanded: RwSignal::new(None),
-            review_expanded: RwSignal::new(None),
-            review_older_shown: RwSignal::new(false),
-            agent_output: RwSignal::new(None),
+            agent_panel: RwSignal::new(AgentPanel::Closed),
+            bottom_order: RwSignal::new(BottomTab::ALL),
+            agents_opener: RwSignal::new(None),
             agent_full_log: RwSignal::new(false),
             review_launcher_draft: RwSignal::new(None),
             review_launcher_instructions: RwSignal::new(String::new()),
@@ -2126,9 +2134,6 @@ impl ReviewState {
             details_open: RwSignal::new(false),
             details_anchor: RwSignal::new(None),
             details_opener: RwSignal::new(None),
-            agents_dropdown_open: RwSignal::new(false),
-            agents_dropdown_opener: RwSignal::new(None),
-            agents_dropdown_anchor: RwSignal::new(None),
             usage_open: RwSignal::new(false),
             usage_opener: RwSignal::new(None),
             usage_anchor: RwSignal::new(None),
@@ -2228,7 +2233,6 @@ impl ReviewState {
             new_work_step: RwSignal::new(None),
             quiet: RwSignal::new(false),
             arrival: RwSignal::new(None),
-            references_height: RwSignal::new(crate::theme::REFERENCES_HEIGHT),
             changed_files: RwSignal::new(Arc::new(Vec::new())),
             tree: RwSignal::new(Arc::new(Vec::new())),
             changed_only: RwSignal::new(true),
@@ -2424,6 +2428,49 @@ impl ReviewState {
         state
     }
 
+    pub fn agents_open(&self) -> bool {
+        self.agent_panel.with(AgentPanel::is_open)
+    }
+
+    pub fn bottom_tab_open(&self, tab: BottomTab) -> bool {
+        match tab {
+            BottomTab::Agents => self.agents_open(),
+            BottomTab::References => self.references.with(Option::is_some) && self.in_code(),
+            BottomTab::CallHierarchy => self.hierarchy.with(Option::is_some) && self.in_code(),
+        }
+    }
+
+    fn in_code(&self) -> bool {
+        !self.new_work_open.get() && super::showing_code(*self)
+    }
+
+    /// Closing a tab, or leaving Code, reveals the last available page.
+    pub fn bottom_tab(&self) -> Option<BottomTab> {
+        self.bottom_order
+            .get()
+            .into_iter()
+            .find(|&tab| self.bottom_tab_open(tab))
+    }
+
+    pub fn agents_visible(&self) -> bool {
+        self.bottom_tab() == Some(BottomTab::Agents)
+    }
+
+    pub fn select_bottom_tab(&self, tab: BottomTab) {
+        self.bottom_order.update(|order| {
+            let index = order.iter().position(|&t| t == tab).unwrap();
+            order[..=index].rotate_right(1);
+        });
+    }
+
+    /// Transcript retention also checks windows in the process of closing.
+    pub fn agent_output(&self) -> Option<String> {
+        match self.agent_panel.try_get_untracked()? {
+            AgentPanel::Run(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         self.ready.get()
     }
@@ -2493,10 +2540,9 @@ impl ReviewState {
             self.review_open.set(false);
             self.review_opener.set(None);
             self.review_tab.set(ReviewPopoverTab::YourReview);
-            self.review_agents_expanded.set(None);
-            self.review_expanded.set(None);
-            self.review_older_shown.set(false);
-            self.agent_output.set(None);
+            self.agent_panel.set(AgentPanel::Closed);
+            self.bottom_order.set(BottomTab::ALL);
+            self.agents_opener.set(None);
             self.details_open.set(false);
             self.details_opener.set(None);
             self.details_anchor.set(None);
@@ -3212,9 +3258,6 @@ impl ReviewState {
                     self.submit_review_outcome.set(None);
                     self.review_open.set(false);
                     self.review_tab.set(ReviewPopoverTab::YourReview);
-                    self.review_agents_expanded.set(None);
-                    self.review_expanded.set(None);
-                    self.review_older_shown.set(false);
                     self.submit_review_focused.set(false);
                 }
             }
@@ -3690,7 +3733,7 @@ impl ReviewState {
             .filter(|r| r.failed.is_some() && !r.pending)
             .and_then(|r| Some((r.asked.clone().filter(served)?, r.kind)));
         if let Some((symbol, asked_for)) = references {
-            crate::review::references::find(*self, backend, &symbol, asked_for);
+            crate::review::references::retry(*self, backend, &symbol, asked_for);
         }
         if let Some(hierarchy) = self.hierarchy.get_untracked() {
             let served_item = |item: &perch_lsp::lsp_types::CallHierarchyItem| {
@@ -4315,17 +4358,24 @@ impl ReviewState {
         }
     }
 
-    /// Open the references panel with an answer, or an ask. One panel at a
-    /// time: the call hierarchy's closes.
     pub fn open_references(&self, references: References) {
-        self.hierarchy.set(None);
-        self.references.set(Some(Arc::new(references)));
+        floem::reactive::Effect::batch(|| {
+            self.references.set(Some(Arc::new(references)));
+            self.select_bottom_tab(BottomTab::References);
+        });
     }
 
-    /// Open the call hierarchy panel. The references panel closes.
     pub fn open_hierarchy(&self, hierarchy: Hierarchy) {
-        self.references.set(None);
-        self.hierarchy.set(Some(Arc::new(hierarchy)));
+        floem::reactive::Effect::batch(|| {
+            self.hierarchy.set(Some(Arc::new(hierarchy)));
+            self.select_bottom_tab(BottomTab::CallHierarchy);
+        });
+    }
+
+    pub fn close_hierarchy(&self) {
+        self.hierarchy_ask.set(None);
+        self.pending_calls.set(Vec::new());
+        self.hierarchy.set(None);
     }
 
     /// Ask for the calls under an item, one way or the other: queued for
@@ -4464,17 +4514,6 @@ impl ReviewState {
                 *r = Arc::new(open);
             }
         });
-    }
-
-    /// Whether a panel is open under the editor, for Escape.
-    pub fn panel_open(&self) -> bool {
-        self.references.with(Option::is_some) || self.hierarchy.with(Option::is_some)
-    }
-
-    /// Escape: whichever panel is open closes.
-    pub fn close_panel(&self) {
-        self.references.set(None);
-        self.hierarchy.set(None);
     }
 
     pub fn file(&self, path: &str) -> Option<Arc<LoadedFile>> {
@@ -5441,7 +5480,7 @@ impl ReviewState {
     }
 
     /// Ensures a grouped file card is unfolded (for example, when jumping
-    /// to a thread inside it from a notification or the review popover).
+    /// to a thread inside it from a notification or the Agents panel).
     pub fn unfold_file_group(&self, group_key: &str) {
         if self
             .folded_file_groups

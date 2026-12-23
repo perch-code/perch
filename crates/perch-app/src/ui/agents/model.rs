@@ -1,5 +1,4 @@
-//! The small, app-wide projection the Agents dropdown and the Review
-//! popover's reviews draw.
+//! The app-wide projection for the Agents panel.
 //!
 //! A durable run remains the backend's record.  These summaries are what the
 //! window needs in order to group, filter and inspect one without loading an
@@ -552,7 +551,7 @@ fn working(run: &AgentRunSummary, active_review_attempts: &HashSet<&str>) -> boo
             .is_some_and(|attempt| active_review_attempts.contains(attempt))
 }
 
-/// One item's runs as the Agents dropdown lists them: what is working first,
+/// One item's runs as the Agents panel lists them: what is working first,
 /// in the order it was admitted with queued work last, then what has
 /// finished, newest first. A reviewer attempt whose review is still going
 /// counts as working, so a review's attempts stay together.

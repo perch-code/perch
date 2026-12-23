@@ -10,20 +10,17 @@
 //! dependency, is grouped under the label its tab's chip would show.
 
 use floem::prelude::*;
-use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
-use floem::style::{CursorStyle, Position};
+use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
 use floem::text::{Attrs, AttrsList, LineHeightValue};
 use floem::views::{
-    dyn_container, dyn_stack, rich_text, ClipExt, Container, Decorators, Empty, Label, ScrollExt,
-    Stack,
+    dyn_container, dyn_stack, rich_text, ClipExt, Decorators, Empty, Label, ScrollExt, Stack,
 };
 
 use crate::backend::Backend;
-use crate::icons::SidebarIcon;
 use crate::review::model::{Located, Locations, References, ReviewState, Symbol};
 use crate::review::OpenFile;
 use crate::theme;
-use crate::ui::widgets::{clickable, sidebar_glyph};
+use crate::ui::widgets::clickable;
 
 // ---------------------------------------------------------------------
 // Asking
@@ -87,14 +84,32 @@ pub fn symbol_at_cursor(state: ReviewState) -> Option<Symbol> {
 /// answer comes back with the same token. Nothing while the server is not
 /// there.
 pub fn find(state: ReviewState, backend: &Backend, symbol: &Symbol, kind: Locations) {
+    if let Some(references) = request(state, backend, symbol, kind) {
+        state.open_references(references);
+    }
+}
+
+/// A server becoming ready refreshes the existing tab in the background.
+pub(super) fn retry(state: ReviewState, backend: &Backend, symbol: &Symbol, kind: Locations) {
+    if let Some(references) = request(state, backend, symbol, kind) {
+        state.references.set(Some(std::sync::Arc::new(references)));
+    }
+}
+
+fn request(
+    state: ReviewState,
+    backend: &Backend,
+    symbol: &Symbol,
+    kind: Locations,
+) -> Option<References> {
     if !state
         .lsp_status
         .with_untracked(|s| s.usable_for(&symbol.path))
     {
-        return;
+        return None;
     }
     let token = state.next_token();
-    state.open_references(References {
+    let references = References {
         kind,
         symbol: symbol.text.clone(),
         locations: Vec::new(),
@@ -102,7 +117,7 @@ pub fn find(state: ReviewState, backend: &Backend, symbol: &Symbol, kind: Locati
         token,
         failed: None,
         asked: Some(symbol.clone()),
-    });
+    };
     let (line, character) = (symbol.line as u32, symbol.column as u32);
     let base_text = state.base_text_for(symbol);
     match kind {
@@ -113,6 +128,7 @@ pub fn find(state: ReviewState, backend: &Backend, symbol: &Symbol, kind: Locati
             backend.references(token, &symbol.path, line, character, base_text)
         }
     }
+    Some(references)
 }
 
 /// `Shift-F12`: the references to the symbol at the caret.
@@ -294,75 +310,21 @@ fn rows(references: &References) -> Vec<Row> {
 // The panel
 // ---------------------------------------------------------------------
 
-/// The panel under the editor, while there is an answer to show.
-pub fn panel(state: ReviewState, open_file: OpenFile) -> impl IntoView {
-    // Keyed on whether there is a panel, not on what is in it: the answer
-    // landing must not rebuild the handle under a drag.
-    let open = Memo::new(move |_| state.references.with(Option::is_some));
-    dyn_container(
-        move || open.get(),
-        move |open| {
-            if open {
-                body(state, open_file.clone()).into_any()
-            } else {
-                Empty::new().into_any()
-            }
-        },
-    )
-    .style(|s| s.width_full().flex_shrink(0.0_f32))
+/// A long symbol yields space to the tabs and their controls.
+pub(super) fn symbol_label(symbol: impl Fn() -> String + Clone + 'static) -> impl IntoView {
+    let label = Label::derived(symbol.clone()).style(|s| {
+        s.font_family(theme::CODE_FONT_STACK.to_string())
+            .font_size(theme::TEXT_BADGE)
+            .font_weight(theme::weight_emphasis())
+            .color(theme::fg())
+            .text_ellipsis()
+            .min_width(0.0)
+            .selectable(false)
+    });
+    crate::review::cards::tip_on_overflow(label, symbol)
 }
 
-fn body(state: ReviewState, open_file: OpenFile) -> impl IntoView {
-    panel_frame(state, header(state), list(state, open_file))
-}
-
-/// The panel's frame, shared with the call hierarchy: the handle along the
-/// top, a header strip, the content, and the sheet that keeps the cursor
-/// while the handle is dragged. The handle and the sheet are placed over
-/// the panel's edges, so the panel is their positioning box.
-pub(crate) fn panel_frame(
-    state: ReviewState,
-    header: impl IntoView + 'static,
-    content: impl IntoView + 'static,
-) -> impl IntoView {
-    let resizing = RwSignal::new(false);
-    Stack::vertical((
-        resize_handle(state, resizing),
-        header.style(|s| {
-            s.height(theme::REFERENCES_HEADER_HEIGHT)
-                .width_full()
-                .flex_shrink(0.0_f32)
-                .items_center()
-                .padding_horiz(12.0)
-                .background(theme::canvas_subtle())
-                .border_bottom(theme::DIVIDER_WIDTH)
-                .border_color(theme::border())
-        }),
-        content,
-        resize_cursor_sheet(resizing),
-    ))
-    .style(move |s| {
-        s.width_full()
-            .height(state.references_height.get())
-            .flex_shrink(0.0_f32)
-            .flex_col()
-            .position(Position::Relative)
-            .background(theme::canvas())
-            .border_top(theme::DIVIDER_WIDTH)
-            .border_color(theme::border())
-    })
-}
-
-/// "References to `symbol`", or the kind's words, the count, and the
-/// close glyph.
-fn header(state: ReviewState) -> impl IntoView {
-    let heading = move || {
-        state.references.with(|r| {
-            r.as_ref()
-                .map(|r| r.kind.heading().to_string())
-                .unwrap_or_default()
-        })
-    };
+pub(crate) fn toolbar(state: ReviewState) -> impl IntoView {
     let symbol = move || {
         state
             .references
@@ -375,53 +337,21 @@ fn header(state: ReviewState) -> impl IntoView {
     };
 
     Stack::horizontal((
-        Label::derived(heading).style(|s| {
-            s.font_size(theme::TEXT_META)
-                .color(theme::fg_muted())
-                .selectable(false)
-                .flex_shrink(0.0_f32)
-        }),
-        Label::derived(symbol).style(|s| {
-            s.font_family(theme::CODE_FONT_STACK.to_string())
-                .font_size(theme::TEXT_BADGE)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
-                .margin_left(5.0)
-                .text_ellipsis()
-                .min_width(0.0)
-                .selectable(false)
-        }),
+        symbol_label(symbol),
         Label::derived(count).style(|s| {
             s.font_size(theme::TEXT_META)
                 .color(theme::fg_muted())
                 .margin_left(10.0)
-                .flex_grow(1.0_f32)
+                .flex_shrink(0.0_f32)
                 .text_ellipsis()
                 .min_width(0.0)
                 .selectable(false)
         }),
-        close_button(move || state.close_panel()),
     ))
+    .style(|s| s.items_center().min_width(0.0))
 }
 
-/// The close glyph at a header's right end: the references' and the call
-/// hierarchy's panels have it, and so does the find bar.
-pub(crate) fn close_button(on_close: impl Fn() + 'static) -> impl IntoView {
-    Container::new(
-        sidebar_glyph(SidebarIcon::Close, theme::fg_subtle).style(|s| s.size(11.0, 11.0)),
-    )
-    .on_event_stop(el::Click, move |_, _| on_close())
-    .style(|s| {
-        clickable(s)
-            .size(18.0, 18.0)
-            .items_center()
-            .justify_center()
-            .border_radius(3.0)
-            .hover(|s| s.background(theme::badge_bg()))
-    })
-}
-
-fn list(state: ReviewState, open_file: OpenFile) -> impl IntoView {
+pub(crate) fn panel(state: ReviewState, open_file: OpenFile) -> impl IntoView {
     dyn_stack(
         move || {
             state
@@ -623,90 +553,6 @@ fn layout(text: &str, symbol: &str, muted: bool) -> (String, AttrsList) {
         list.add_span(range, base().weight(weight_strong).color(emphasis));
     }
     (text.to_string(), list)
-}
-
-// ---------------------------------------------------------------------
-// Resizing
-// ---------------------------------------------------------------------
-
-/// The strip along the panel's top edge that drags it taller: the thread
-/// column's handle turned sideways. Shared with the call hierarchy panel,
-/// which sits in the same place and drags to the same height.
-pub(crate) fn resize_handle(state: ReviewState, resizing: RwSignal<bool>) -> impl IntoView {
-    use floem::event::DragConfig;
-
-    let grab = RwSignal::new(0.0_f64);
-
-    Empty::new()
-        .on_event_stop(el::PointerDown, move |cx, e: &PointerButtonEvent| {
-            grab.set(state.references_height.get());
-            if let Some(pointer) = e.pointer.pointer_id {
-                if pointer.is_primary_pointer() {
-                    cx.request_pointer_capture(pointer);
-                }
-            }
-        })
-        .on_event_stop(el::GainedPointerCapture, |cx, token| {
-            cx.start_drag(
-                *token,
-                DragConfig {
-                    threshold: 1.0,
-                    animation_duration: std::time::Duration::ZERO,
-                    easing: std::rc::Rc::new(floem::easing::Linear),
-                    custom_data: None,
-                    track_targets: false,
-                },
-                false,
-            );
-        })
-        .on_event_stop(el::DragStart, move |_, _: &floem::event::DragStartEvent| {
-            resizing.set(true);
-        })
-        .on_event_stop(el::DragMove, move |_, e: &floem::event::DragMoveEvent| {
-            // The panel's top edge moves with the pointer, so its height is
-            // what it was at the grab plus how far up the pointer went.
-            let dy = e.start_state.logical_point().y - e.current_state.logical_point().y;
-            let height =
-                (grab.get() + dy).clamp(theme::REFERENCES_MIN_HEIGHT, theme::REFERENCES_MAX_HEIGHT);
-            state.references_height.set(height);
-        })
-        .on_event_stop(el::DragEnd, move |_, _: &floem::event::DragEndEvent| {
-            resizing.set(false);
-        })
-        .on_event_stop(
-            el::DragCancel,
-            move |_, _: &floem::event::DragCancelEvent| {
-                resizing.set(false);
-            },
-        )
-        .style(|s| {
-            s.position(Position::Absolute)
-                .inset_left(0.0)
-                .inset_right(0.0)
-                .inset_top(-4.0)
-                .height(7.0)
-                .z_index(10)
-                .hover(|s| s.cursor(CursorStyle::RowResize))
-        })
-}
-
-/// A sheet over the editor while the handle is being dragged, so the
-/// cursor stays the row-resize one. The cursor belongs to whatever is
-/// under the pointer, and on a fast drag, or past either height limit,
-/// that is the code above or a row below rather than the handle, which
-/// is only there once layout has caught up. The sheet reaches up as far
-/// as the panel can grow, which is as far as the pointer can take it.
-pub(crate) fn resize_cursor_sheet(resizing: RwSignal<bool>) -> impl IntoView {
-    Empty::new().style(move |s| {
-        s.position(Position::Absolute)
-            .inset_left(0.0)
-            .inset_right(0.0)
-            .inset_bottom(0.0)
-            .inset_top(-theme::REFERENCES_MAX_HEIGHT)
-            .z_index(100)
-            .cursor(CursorStyle::RowResize)
-            .apply_if(!resizing.get(), |s| s.hide())
-    })
 }
 
 #[cfg(test)]
@@ -932,9 +778,9 @@ mod tests {
 
     #[test]
     fn the_heading_reads_the_kind() {
-        assert_eq!(Locations::References.heading(), "References to");
-        assert_eq!(Locations::Implementations.heading(), "Implementations of");
-        assert_eq!(Locations::Definitions.heading(), "Definitions of");
+        assert_eq!(Locations::References.label(), "References");
+        assert_eq!(Locations::Implementations.label(), "Implementations");
+        assert_eq!(Locations::Definitions.label(), "Definitions");
     }
 
     #[test]
@@ -1219,7 +1065,9 @@ mod window {
     /// Where the panel's top edge sits: the pane ends at the window's
     /// bottom, and the panel is its own height up from there.
     fn panel_top() -> f64 {
-        HEIGHT - crate::theme::REFERENCES_HEIGHT
+        HEIGHT
+            - crate::theme::BOTTOM_BAR_HEIGHT
+            - crate::ui::bottom_drawer::panel_height(HEIGHT, None)
     }
 
     #[test]
@@ -1319,8 +1167,8 @@ mod window {
         harness.rebuild();
         harness.paint();
         assert_eq!(
-            state.references_height.get(),
-            crate::theme::REFERENCES_HEIGHT + 80.0
+            crate::review::header::tests::rect(&harness, "bottom drawer").y0,
+            panel_top() - 80.0
         );
 
         // Past the limit, it stops at the limit.
@@ -1333,8 +1181,8 @@ mod window {
         harness.rebuild();
         harness.paint();
         assert_eq!(
-            state.references_height.get(),
-            crate::theme::REFERENCES_MAX_HEIGHT
+            crate::review::header::tests::rect(&harness, "bottom drawer").height(),
+            crate::theme::BOTTOM_BAR_HEIGHT + crate::ui::bottom_drawer::max_height(HEIGHT)
         );
     }
 
@@ -1347,7 +1195,7 @@ mod window {
 
         // Under the border and the header: x.rs's heading, its two lines,
         // y.rs's heading, then its line.
-        let rows_top = panel_top() + 1.0 + crate::theme::REFERENCES_HEADER_HEIGHT;
+        let rows_top = panel_top() + crate::theme::BOTTOM_BAR_HEIGHT;
         let y = rows_top
             + 2.0 * crate::theme::REFERENCES_GROUP_HEIGHT
             + 2.0 * crate::theme::REFERENCES_ROW_HEIGHT

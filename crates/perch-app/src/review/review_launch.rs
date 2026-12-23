@@ -1,7 +1,5 @@
-//! Native branch-review launch, progress, and retained review history.
-//!
-//! Findings themselves remain ordinary `CommentThread`s. This module owns
-//! only the group-level controls and summaries around those threads.
+//! Configure and start a branch review. The Agents panel shows its progress
+//! and findings, which remain ordinary `CommentThread`s.
 
 use std::rc::Rc;
 
@@ -9,7 +7,7 @@ use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::CursorStyle;
-use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
+use floem::views::{dyn_container, Container, Decorators, Empty, Label, ScrollExt, Stack};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
@@ -113,127 +111,32 @@ impl Built {
     }
 }
 
-/// The Agents tab opens on settings for the first review. Once the item
-/// has reviews, the reviewer summary and Run sit above its history.
-/// A branch without a pull request always shows the full settings.
+/// This form only configures the next review. A running review or the
+/// last result can be opened directly in the same panel as other runs.
 pub(crate) fn agents_section(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
-    submitting: Memo<bool>,
-    reviews_count: Memo<usize>,
 ) -> impl IntoView {
-    let expanded = Memo::new(move |_| {
-        !submitting.get()
-            || state
-                .review_agents_expanded
-                .get()
-                .unwrap_or_else(|| reviews_count.get() == 0)
-    });
     let rows_backend = backend.clone();
-    let run_backend = backend.clone();
     let run: Rc<dyn Fn()> = Rc::new(move || {
         let validation = launch_validation(app, state);
         let Some(request) = validation.request else {
             return;
         };
         app.begin_review_launch(&request.item_id);
-        run_backend.start_review(request);
+        backend.start_review(request);
         crate::review::review_menu::close(state, true);
     });
-    let head_run = run.clone();
     let foot_run = run.clone();
-
-    let head = Stack::horizontal((
-        Label::derived(|| "Agents".to_string()).style(move |s| {
-            s.font_size(theme::TEXT_BODY)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
-                .flex_shrink(0.0_f32)
-                .apply_if(submitting.get(), |s| s.hide())
-        }),
-        Label::derived(|| "Review settings".to_string()).style(move |s| {
-            s.font_size(theme::TEXT_META)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
-                .flex_shrink(0.0_f32)
-                .apply_if(!submitting.get() || !expanded.get(), |s| s.hide())
-        }),
-        Label::derived(move || reviewers_summary(app, state))
-            .debug_name("review-agents-summary")
-            .style(move |s| {
-                s.font_size(theme::TEXT_META)
-                    .color(theme::fg_muted())
-                    .text_ellipsis()
-                    .min_width(0.0)
-                    .flex_grow(1.0_f32)
-                    .apply_if(expanded.get(), |s| s.hide())
-            }),
-        Empty::new().style(move |s| s.flex_grow(1.0_f32).apply_if(!expanded.get(), |s| s.hide())),
-        dyn_container(
-            move || submitting.get(),
-            move |submitting| {
-                if !submitting {
-                    return Empty::new().into_any();
-                }
-                Container::new(
-                    Label::derived(move || {
-                        if expanded.get() {
-                            "Done".to_string()
-                        } else {
-                            "Settings".to_string()
-                        }
-                    })
-                    .style(|s| {
-                        s.font_size(theme::TEXT_BADGE)
-                            .color(theme::fg_muted())
-                            .selectable(false)
-                            .pointer_events_none()
-                    }),
-                )
-                .on_event_stop(el::Click, move |_, _| toggle_settings(state, expanded))
-                .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-                    if matches!(key.code, Code::Enter | Code::Space) {
-                        toggle_settings(state, expanded);
-                        EventPropagation::Stop
-                    } else {
-                        EventPropagation::Continue
-                    }
-                })
-                .style(|s| {
-                    clickable(s)
-                        .height(28.0)
-                        .items_center()
-                        .padding_horiz(8.0)
-                        .border_radius(theme::RADIUS)
-                        .keyboard_navigable()
-                        .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
-                        .hover(|s| s.background(theme::canvas_hover()))
-                })
-                .debug_name("review-agents-toggle")
-                .into_any()
-            },
-        ),
-        dyn_container(
-            move || expanded.get(),
-            move |expanded| {
-                if expanded {
-                    return Empty::new().into_any();
-                }
-                let run = head_run.clone();
-                action_button(
-                    "Run",
-                    "run-review",
-                    false,
-                    move || launch_validation(app, state).request.is_some(),
-                    move || run(),
-                )
-                .into_any()
-            },
-        ),
-    ))
-    .style(|s| s.items_center().width_full().gap(8.0).flex_shrink(0.0_f32));
-
+    let active = Memo::new(move |_| active_group(app, state).is_some() || launching(app, state));
+    let latest = Memo::new(move |_| {
+        let id = current_item_id(state)?;
+        app.review_groups_for(&id)
+            .iter()
+            .max_by_key(|s| (s.group.status.is_active(), s.group.number))
+            .map(|s| s.group.id.clone())
+    });
     let settings = Stack::vertical((
         dyn_container(
             move || (app.review_capabilities.get(), app.agent.get()),
@@ -257,130 +160,80 @@ pub(crate) fn agents_section(
             },
         ),
         range_row(app, state),
-        instructions_box(state, run, expanded),
+        instructions_box(state, run),
         launch_error(app, state),
-        Stack::horizontal((
-            dyn_container(
-                move || launch_validation(app, state).reason,
-                |reason| match reason {
-                    Some(reason) => Label::derived(move || reason.clone())
-                        .style(|s| {
-                            s.font_size(theme::TEXT_SECTION)
-                                .color(theme::fg_subtle())
-                                .text_wrap()
-                                .max_width(225.0)
-                        })
-                        .into_any(),
-                    None => Empty::new().into_any(),
-                },
-            )
-            .style(|s| s.min_width(0.0).flex_grow(1.0_f32)),
-            // Unfolded, the settings are all the popover shows, so Run
-            // review is its one action.
-            action_button(
-                "Run review",
-                "run-review",
-                true,
-                move || launch_validation(app, state).request.is_some(),
-                move || foot_run(),
-            ),
-        ))
-        .style(|s| s.items_center().width_full().gap(12.0)),
     ))
-    .style(move |s| {
-        s.flex_col()
-            .width_full()
-            .gap(14.0)
-            .flex_shrink(0.0_f32)
-            .apply_if(!expanded.get(), |s| s.hide())
-    });
+    .style(|s| s.flex_col().width_full().max_width_full().gap(12.0));
 
-    // The reviews go under the picker and Run, and under the settings
-    // while they are unfolded. They scroll, so this part shrinks to what
-    // the popover has room for; the reader's own review, whose drafts
-    // scroll too, gives up its room first while it is unfolded (see
-    // review_menu).
-    Stack::vertical((
-        head,
-        agents_status(app, state, expanded),
-        settings,
-        crate::ui::agents::reviews::history(app, state, backend),
-    ))
-    .style(|s| {
-        s.flex_col()
-            .width_full()
-            .min_height(0.0)
-            .flex_shrink(1.0_f32)
-            .gap(8.0)
-    })
-    .debug_name("review-agents")
-}
-
-/// Unfold the agents' settings, or fold them. Unfolded, they shut an
-/// agent review open under them, so one thing at a time is open.
-fn toggle_settings(state: ReviewState, expanded: Memo<bool>) {
-    let open = !expanded.get_untracked();
-    if open && state.review_expanded.with_untracked(Option::is_some) {
-        state.review_expanded.set(None);
-    }
-    state.review_agents_expanded.set(Some(open));
-}
-
-/// The reviewers the next run would start, `Claude Opus (high)`, one
-/// after another; or why there are none.
-fn reviewers_summary(app: AppState, state: ReviewState) -> String {
-    let chosen = state.review_launcher_draft.with(|draft| {
-        draft
-            .as_ref()
-            .map(|draft| {
-                draft
-                    .choices
-                    .iter()
-                    .filter_map(|choice| effective_choice(app, choice))
-                    .map(|choice| {
-                        crate::review::threads::agent_name(
-                            choice.backend.name(),
-                            &choice.model,
-                            choice.effort.map_or("", perch_agent::ReviewEffort::name),
-                        )
+    let actions = Stack::horizontal((
+        dyn_container(
+            move || launch_validation(app, state).reason,
+            move |reason| match reason {
+                Some(reason) => Label::new(reason)
+                    .style(|s| {
+                        s.font_size(theme::TEXT_SECTION)
+                            .color(theme::fg_subtle())
+                            .text_wrap()
+                            .width_full()
                     })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    });
-    if chosen.is_empty() {
-        "No reviewer chosen".to_string()
-    } else {
-        chosen.join(", ")
-    }
-}
-
-/// Folded, why Run cannot go—except while a review is already running or
-/// starting, since the active review row right underneath already shows it.
-fn agents_status(app: AppState, state: ReviewState, expanded: Memo<bool>) -> impl IntoView {
-    dyn_container(
-        move || {
-            if expanded.get() || active_group(app, state).is_some() || launching(app, state) {
-                None
-            } else {
-                launch_validation(app, state).reason
-            }
-        },
-        |note| match note {
-            Some(note) => Label::derived(move || note.clone())
-                .style(|s| {
-                    s.font_size(theme::TEXT_META)
-                        .color(theme::fg_subtle())
-                        .text_wrap()
-                        .min_width(0.0)
-                        .width_full()
-                })
-                .debug_name("review-agents-status")
+                    .into_any(),
+                None => crate::ui::agents::text_action(
+                    || "View last review".into(),
+                    false,
+                    move || {
+                        if let Some(key) = latest.get_untracked() {
+                            crate::ui::agents::open_review(state, key);
+                        }
+                    },
+                )
+                .debug_name("review-last")
+                .style(move |s| s.apply_if(latest.with(Option::is_none), |s| s.hide()))
                 .into_any(),
-            None => Empty::new().into_any(),
-        },
-    )
-    .style(|s| s.width_full().flex_shrink(0.0_f32))
+            },
+        )
+        .style(|s| s.min_width(0.0).flex_grow(1.0_f32).flex_basis(0.0)),
+        dyn_container(
+            move || active.get(),
+            move |active| {
+                if active {
+                    action_button(
+                        "View in Agents",
+                        "review-view-agents",
+                        true,
+                        || true,
+                        move || {
+                            if let Some(group) = active_group(app, state) {
+                                crate::ui::agents::open_review(state, group.group.id);
+                            } else {
+                                crate::ui::agents::open_list(state, None);
+                            }
+                        },
+                    )
+                    .into_any()
+                } else {
+                    let run = foot_run.clone();
+                    action_button(
+                        "Run review",
+                        "run-review",
+                        true,
+                        move || launch_validation(app, state).request.is_some(),
+                        move || run(),
+                    )
+                    .into_any()
+                }
+            },
+        ),
+    ))
+    .style(|s| s.items_center().width_full().gap(12.0).flex_shrink(0.0_f32));
+
+    Stack::vertical((
+        settings
+            .scroll()
+            .style(|s| s.width_full().min_height(0.0).flex_shrink(1.0_f32)),
+        actions,
+    ))
+    .style(|s| s.flex_col().width_full().min_height(0.0).gap(12.0))
+    .debug_name("review-agents")
 }
 
 /// A word on the uncommitted work when the head leaves it out of a
@@ -787,7 +640,7 @@ fn head_picker(state: ReviewState) -> impl IntoView {
 /// What the reviewers should focus on, such as one file of a branch that
 /// carries more. Cmd-Enter runs the review and Escape closes the popover,
 /// as in the summary box.
-fn instructions_box(state: ReviewState, run: Rc<dyn Fn()>, expanded: Memo<bool>) -> impl IntoView {
+fn instructions_box(state: ReviewState, run: Rc<dyn Fn()>) -> impl IntoView {
     use floem::views::editor::command::CommandExecuted;
 
     use crate::review::threads::cmd_enter;
@@ -834,7 +687,7 @@ fn instructions_box(state: ReviewState, run: Rc<dyn Fn()>, expanded: Memo<bool>)
                 .font_size(theme::TEXT_META)
         })
         .debug_name("review-instructions");
-    crate::voice::editor_box(editor, || (64.0, 160.0), move || !expanded.get())
+    crate::voice::editor_box(editor, || (64.0, 160.0), || false)
 }
 
 fn launch_error(app: AppState, state: ReviewState) -> impl IntoView {
@@ -877,7 +730,7 @@ fn launch_validation(app: AppState, state: ReviewState) -> LaunchValidation {
         return invalid("No worktree is open");
     };
     if active_group(app, state).is_some() {
-        return invalid("A review is already active for this worktree");
+        return invalid("A review is already running.");
     }
     if app.is_review_launching(&item_id) {
         return invalid("Starting the review…");
@@ -1209,25 +1062,17 @@ pub(crate) fn progress_label(summary: &ReviewGroupSummary) -> String {
         .iter()
         .filter(|attempt| attempt.phase.is_terminal())
         .count();
-    format!("Reviewing · {complete} of {total} complete")
-}
-
-pub(crate) fn attempt_summary(summary: &ReviewGroupSummary) -> String {
-    if summary.attempts.is_empty() {
-        return "No reviewer attempts were admitted".into();
+    match total {
+        0 | 1 => "Reviewing…".into(),
+        _ if summary
+            .attempts
+            .iter()
+            .all(|a| a.phase == perch_core::ReviewerPhase::Reviewing) =>
+        {
+            format!("{total} reviewers running")
+        }
+        _ => format!("{complete} of {total} reviewers finished"),
     }
-    summary
-        .attempts
-        .iter()
-        .map(|attempt| {
-            format!(
-                "{}: {}",
-                backend_label_from_name(&attempt.backend),
-                phase_label(attempt.phase)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 /// A reviewer may have stopped early, or Perch may have been unable to
@@ -1278,7 +1123,7 @@ pub(crate) fn backend_label_from_name(backend: &str) -> &'static str {
         .unwrap_or("Reviewer")
 }
 
-fn phase_label(phase: perch_core::ReviewerPhase) -> &'static str {
+pub(crate) fn phase_label(phase: perch_core::ReviewerPhase) -> &'static str {
     match phase {
         perch_core::ReviewerPhase::Queued => "queued",
         perch_core::ReviewerPhase::Preparing => "preparing",
@@ -2089,10 +1934,7 @@ mod tests {
             .unwrap();
         assert_eq!(gemini.model, "gemini-pro-orchestrator");
         assert_eq!(gemini.effort, None);
-        assert_eq!(
-            reviewers_summary(app, state),
-            "Claude Opus (high), Gemini Pro Orchestrator"
-        );
+        assert_eq!(req.reviewers.len(), 2);
 
         // Switching back to a model that supports effort restores default effort and shows picker.
         click(&mut harness, "review-model:gemini");

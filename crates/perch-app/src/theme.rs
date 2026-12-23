@@ -480,10 +480,6 @@ pub const DRAWER_MAX_WIDTH: f64 = 620.0;
 /// room from it and lies over it instead: enough for the item bar's
 /// controls and the tab strip's, with the title given way.
 pub const MAIN_MIN_WIDTH: f64 = 620.0;
-/// The Agents dropdown leaves room for the agent's mark and a line of
-/// findings. Its heading stays in place when the list scrolls.
-pub const AGENTS_DROPDOWN_WIDTH: f64 = 460.0;
-pub const AGENTS_DROPDOWN_MAX_HEIGHT: f64 = 560.0;
 /// The popovers over the drawer's footer, bug reports and plan usage, one
 /// width for both: the bug report's preview wants the room.
 pub const FOOTER_POPOVER_WIDTH: f64 = 440.0;
@@ -497,7 +493,7 @@ pub const FEEDBACK_DROPDOWN_MAX_HEIGHT: f64 = 640.0;
 /// The lights and the scope controls share this strip, and the bar over
 /// the item is the same height so the two read as one title bar.
 pub const TITLEBAR_HEIGHT: f64 = 56.0;
-/// The sidebar footer and collapsed agent monitor share a top divider.
+/// The sidebar footer and the bottom drawer tabs use the same dimensions.
 pub const BOTTOM_BAR_BORDER: f64 = 1.0;
 pub const BOTTOM_BAR_HEIGHT: f64 = 36.0 + BOTTOM_BAR_BORDER;
 /// The bar at the top of the drawer on the right, under the item's tabs.
@@ -511,15 +507,11 @@ pub const NAV_GUTTER: f64 = 12.0;
 pub const NAV_ROW_RADIUS: f64 = 14.0;
 pub const NAV_CONTROL_HEIGHT: f64 = 36.0;
 pub const NAV_CONTROL_RADIUS: f64 = NAV_CONTROL_HEIGHT / 2.0;
-/// The references panel under the editor, and how far it can be dragged.
-pub const REFERENCES_HEIGHT: f64 = 220.0;
-pub const REFERENCES_MIN_HEIGHT: f64 = 100.0;
-pub const REFERENCES_MAX_HEIGHT: f64 = 600.0;
-/// The expanded agent drawer beneath the document, and the room it leaves
+/// The shared bottom drawer and the room it leaves
 /// for the document above it.
-pub const AGENT_MONITOR_MIN_HEIGHT: f64 = 128.0;
-pub const AGENT_MONITOR_DEFAULT_MAX_HEIGHT: f64 = 320.0;
-pub const AGENT_MONITOR_MIN_DOCUMENT_HEIGHT: f64 = 120.0;
+pub const BOTTOM_DRAWER_MIN_HEIGHT: f64 = 128.0;
+pub const BOTTOM_DRAWER_DEFAULT_MAX_HEIGHT: f64 = 320.0;
+pub const BOTTOM_DRAWER_MIN_DOCUMENT_HEIGHT: f64 = 120.0;
 
 /// The system UI font, by the one generic that reaches it.
 ///
@@ -1188,9 +1180,7 @@ pub fn picture_canvas() -> Color {
     canvas_subtle()
 }
 pub const PICTURE_INSET: f64 = 24.0;
-/// The references panel under the editor: its header, a file's heading
-/// row, the rows under it, and the line number column at their left.
-pub const REFERENCES_HEADER_HEIGHT: f64 = 30.0;
+/// The file headings, locations and line numbers in the References tab.
 pub const REFERENCES_GROUP_HEIGHT: f64 = 28.0;
 pub const REFERENCES_ROW_HEIGHT: f64 = 22.0;
 pub const REFERENCES_LINE_WIDTH: f64 = 48.0;

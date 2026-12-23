@@ -437,7 +437,7 @@ impl Place {
 }
 
 /// Builds the timeline down to a card whenever something asks for one
-/// not built yet: a question's run from the Agents dropdown or a
+/// not built yet: a question's run from the Agents panel or a
 /// notification's open, which name the card to bring into view; and
 /// builds all of it for Cmd-F, which looks through every card on the
 /// page. And keeps it built down to the card a composer is open in once
@@ -509,12 +509,9 @@ fn unfold_when_asked(
 }
 
 /// What Perch is doing about the item, under the summary: the forms the
-/// menus unfold. Its merge is the bar's Merge button's, its agents' runs
-/// the bar's Agents dropdown's, and their reviews the Review popover's.
-/// Each puts room above
-/// itself; the group gives that room back at its top and keeps it at its
-/// foot, so with none of them showing the description is where it would
-/// be without them.
+/// menus unfold. Merge lives in the bar. Runs and reviews live in Agents.
+/// Each form adds space above itself. The group moves the first gap to
+/// the bottom so an empty group leaves the description in place.
 fn sections(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     Stack::vertical((
         crate::review::open_pull::surface(app, state, backend.clone()),
@@ -2114,8 +2111,7 @@ mod tests {
 
     /// The page from its top: the description, headed by the title and
     /// the byline, the composer, and the timeline under them,
-    /// the newest card first and the oldest last. The item's runs, even
-    /// with one there, are the bar's Agents dropdown's.
+    /// the newest card first and the oldest last. Runs stay in Agents.
     #[test]
     fn the_page_runs_from_the_summary_down_to_the_oldest_card() {
         let (mut harness, app, _) = app_harness();
@@ -2137,7 +2133,7 @@ mod tests {
         // The run and the review are the bar's, and so is Merge: none of
         // their views, by the names they have there, is on the page.
         for theirs in [
-            "agents-dropdown",
+            "agents-list",
             "agent-review",
             "agent-run",
             "merge-split",
@@ -2410,9 +2406,8 @@ mod tests {
         assert!(shown(&harness, "Label: \"Show resolved\""));
     }
 
-    /// Going to a dismissed finding's thread from the Agents dropdown or
-    /// the Review popover builds the timeline down to it, however old it
-    /// is, and opens it in view.
+    /// Going to a dismissed finding from Agents builds the timeline
+    /// down to its thread, however old it is, and opens it in view.
     #[test]
     fn going_to_a_dismissed_finding_builds_and_opens_it() {
         use perch_core::{FindingDisposition, FindingVerification};
@@ -7602,7 +7597,7 @@ mod tests {
         assert!(all_named(file_card, "nested-thread").is_empty());
         assert!(shown(&harness, "Label: \"Show resolved\""));
 
-        // Jumping to t1 from the review popover / Agents dropdown unfolds
+        // Jumping to t1 from the Agents panel unfolds
         // the file card and opens t1 while keeping t2 folded.
         crate::ui::agents::show_thread(state, "t1");
         settle(&mut harness);

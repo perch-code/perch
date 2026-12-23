@@ -521,7 +521,7 @@ fn view(w: Option<&Focused>) -> Menu {
         "Show Files"
     };
     menu = act(menu, files, Action::ToggleFiles, w, has_files);
-    let agents = if w.is_some_and(|w| w.review.agents_dropdown_open.get_untracked()) {
+    let agents = if w.is_some_and(|w| w.review.agents_visible()) {
         "Hide Agents"
     } else {
         "Show Agents"
