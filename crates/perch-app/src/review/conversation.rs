@@ -4954,6 +4954,183 @@ mod tests {
         assert!(find(header, "Label: \"This issue\"").is_none());
     }
 
+    #[test]
+    fn unanchored_thread_headers_align_with_file_headers() {
+        let (mut harness, app, state) = app_harness();
+        let make = |id: &str, path: Option<&str>, line: u32, time: &str| -> CommentThread {
+            let mut t = thread();
+            t.id = id.into();
+            t.anchor = path.map(|p| {
+                let mut anchor = t.anchor.take().unwrap();
+                anchor.path = p.into();
+                anchor.start_line = line;
+                anchor.line = line;
+                anchor
+            });
+            let ts: jiff::Timestamp = time.parse().unwrap();
+            for (index, message) in t.messages.iter_mut().enumerate() {
+                message.id = format!("{id}-m{index}");
+                message.thread_id = id.into();
+                message.created_at = ts;
+                message.run = None;
+            }
+            t
+        };
+
+        let mut finding_thread = make("unanchored-finding", None, 1, "2026-09-16T13:04:00Z");
+        finding_thread.messages[0].author = Author::Agent {
+            backend: "claude".into(),
+            model: "sonnet".into(),
+        };
+        finding_thread.messages[0].run = None;
+        let ts: jiff::Timestamp = "2026-09-16T13:04:00Z".parse().unwrap();
+        app.update_review_finding(
+            "wt".into(),
+            crate::review::model::ReviewFindingSummary {
+                finding: perch_core::Finding {
+                    id: "f-unanchored".into(),
+                    item_id: "wt".into(),
+                    stable_key: "whole-pr".into(),
+                    thread_id: "unanchored-finding".into(),
+                    created_group_id: None,
+                    disposition: perch_core::FindingDisposition::Open,
+                    verification: perch_core::FindingVerification::Unverified,
+                    dismissal_reason: None,
+                    possible_duplicate_of: None,
+                    duplicate_of: None,
+                    primary_observation_id: None,
+                    last_verified_snapshot_id: None,
+                    last_verified_head_sha: None,
+                    last_checked_snapshot_id: None,
+                    last_checked_head_sha: None,
+                    created_at: ts,
+                    updated_at: ts,
+                },
+                severity: perch_core::FindingSeverity::High,
+                attributions: Vec::new(),
+                seen_in_reviews: Vec::new(),
+                backend: None,
+                model: None,
+                original_review_number: None,
+                title: "Whole-PR finding".into(),
+                other_reviews: Vec::new(),
+            },
+        );
+
+        state.set_comment_threads(Arc::new(vec![
+            make(
+                "grouped-1",
+                Some("src/grouped.rs"),
+                10,
+                "2026-09-16T13:00:00Z",
+            ),
+            make(
+                "grouped-2",
+                Some("src/grouped.rs"),
+                40,
+                "2026-09-16T13:01:00Z",
+            ),
+            make(
+                "anchored",
+                Some("src/anchored.rs"),
+                10,
+                "2026-09-16T13:02:00Z",
+            ),
+            make("unanchored", None, 1, "2026-09-16T13:03:00Z"),
+            finding_thread,
+        ]));
+        settle(&mut harness);
+
+        let file_header = find(harness.root_id(), "file-threads-header").unwrap();
+        let file_chevron = find(file_header, "thread-chevron")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let file_path = find(file_header, "thread-path")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert!(
+            (file_path.x0 - (file_chevron.x1 + 8.0)).abs() < 0.5,
+            "file header path should sit 8px after chevron: chevron={file_chevron:?}, path={file_path:?}"
+        );
+
+        let headers = all_named(harness.root_id(), "thread-header");
+        let anchored_header = headers
+            .iter()
+            .copied()
+            .find(|&h| find(h, "Label: \"src/anchored.rs\"").is_some())
+            .expect("anchored thread header");
+        let unanchored_header = headers
+            .iter()
+            .copied()
+            .find(|&h| find(h, "thread-path").is_none() && find(h, "finding-severity").is_none())
+            .expect("unanchored thread header");
+        let finding_header = headers
+            .iter()
+            .copied()
+            .find(|&h| find(h, "finding-severity").is_some())
+            .expect("unanchored finding header");
+
+        let anchored_chevron = find(anchored_header, "thread-chevron")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let anchored_path = find(anchored_header, "thread-path")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let anchored_badge = find(anchored_header, "Label: \"Perch only\"")
+            .unwrap()
+            .parent()
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert!(
+            (anchored_path.x0 - (anchored_chevron.x1 + 8.0)).abs() < 0.5,
+            "anchored path should sit 8px after chevron: chevron={anchored_chevron:?}, path={anchored_path:?}"
+        );
+        assert!(
+            (anchored_badge.x0 - (anchored_path.x1 + 8.0)).abs() < 0.5,
+            "Perch only badge should sit 8px after path: path={anchored_path:?}, badge={anchored_badge:?}"
+        );
+
+        let unanchored_chevron = find(unanchored_header, "thread-chevron")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let unanchored_badge = find(unanchored_header, "Label: \"Perch only\"")
+            .unwrap()
+            .parent()
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert!(
+            (unanchored_badge.x0 - (unanchored_chevron.x1 + 8.0)).abs() < 0.5,
+            "unanchored Perch only badge should sit 8px after chevron: chevron={unanchored_chevron:?}, badge={unanchored_badge:?}"
+        );
+        assert!(
+            (unanchored_badge.x0 - file_path.x0).abs() < 0.5
+                && (unanchored_badge.x0 - anchored_path.x0).abs() < 0.5,
+            "unanchored Perch only badge should align with file paths: badge={unanchored_badge:?}, file_path={file_path:?}, anchored_path={anchored_path:?}"
+        );
+
+        let finding_chevron = find(finding_header, "thread-chevron")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let finding_severity = find(finding_header, "finding-severity")
+            .unwrap()
+            .parent()
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let finding_badge = find(finding_header, "Label: \"Perch only\"")
+            .unwrap()
+            .parent()
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert!(
+            (finding_severity.x0 - (finding_chevron.x1 + 8.0)).abs() < 0.5,
+            "severity should sit 8px after chevron: chevron={finding_chevron:?}, severity={finding_severity:?}"
+        );
+        assert!(
+            (finding_badge.x0 - (finding_severity.x1 + 8.0)).abs() < 0.5,
+            "Perch only badge should sit 8px after severity on an unanchored finding: severity={finding_severity:?}, badge={finding_badge:?}"
+        );
+    }
+
     /// Conversation is the home for local threads that have no inline card:
     /// item-level threads, stale anchors, and anchors in another file.
     #[test]

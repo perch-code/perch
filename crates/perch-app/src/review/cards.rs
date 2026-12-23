@@ -2469,6 +2469,7 @@ fn path_link(state: ReviewState, open_file: OpenFile, anchor: Anchor) -> impl In
                 .font_family(theme::CODE_FONT_STACK.to_string())
                 .font_weight(theme::weight_strong())
                 .color(theme::fg())
+                .margin_left(8.0)
                 .text_ellipsis()
                 .min_width(0.0)
                 .hover(|s| s.color(theme::github()))
@@ -3659,8 +3660,7 @@ fn thread_header(
             theme::THREAD_HEADER_BUTTON,
             16.0,
             move || state.toggle_fold(&chevron_id),
-        )
-        .style(|s| s.margin_right(8.0)),
+        ),
         header_severity(app, state, thread),
         location,
         threads::test_code_pill(state, thread.id.clone()),
@@ -4387,8 +4387,7 @@ fn file_threads_header(
             theme::THREAD_HEADER_BUTTON,
             16.0,
             move || state.toggle_file_group(&chevron_key, &chevron_ids),
-        )
-        .style(|s| s.margin_right(8.0)),
+        ),
         path_link(state, open_file, first_anchor),
         Label::new(count)
             .debug_name("file-threads-count")
@@ -4933,7 +4932,7 @@ fn header_severity(app: AppState, state: ReviewState, thread: &CommentThread) ->
         move || severity.get(),
         |level| match level {
             Some(level) => finding_severity(level)
-                .style(|s| s.margin_right(8.0))
+                .style(|s| s.margin_left(8.0))
                 .into_any(),
             None => absent(),
         },
