@@ -379,6 +379,16 @@ impl RunManager {
     /// discussion may have only one active answer, including one waiting in
     /// the queue.
     pub(crate) fn admit(&self, run: RunRecord) -> Result<Admission, String> {
+        self.admit_replacing_draft(run, None)
+    }
+
+    /// A draft switched to a model leaves the review only when its
+    /// replacement is durably queued.
+    pub(super) fn admit_replacing_draft(
+        &self,
+        run: RunRecord,
+        replace_draft: Option<&str>,
+    ) -> Result<Admission, String> {
         if run.status != RunStatus::Queued {
             return Err("a new agent run must enter the queue first".into());
         }
@@ -430,7 +440,8 @@ impl RunManager {
         // Do not perform a fallible read between the durable insert and live
         // registration. Once the transaction commits, this entry must remain
         // reachable by cancellation and shutdown even if later reads fail.
-        let run = if let Err(insert_error) = guard.insert_run_with_event(&run, &queued) {
+        let inserted = guard.insert_run_with_event(&run, &queued, replace_draft);
+        let run = if let Err(insert_error) = inserted {
             // SQLite can report an error while committing. Reconcile the
             // ambiguous result before returning so a committed queued row is
             // never left without a scheduler owner.
@@ -444,7 +455,12 @@ impl RunManager {
                 {
                     saved
                 }
-                _ => return Err(insert_error.to_string()),
+                _ => {
+                    return Err(match insert_error {
+                        perch_cache::CacheError::ReviewConflict(message) => message,
+                        other => other.to_string(),
+                    });
+                }
             }
         } else {
             run

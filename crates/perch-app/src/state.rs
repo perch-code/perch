@@ -3886,6 +3886,17 @@ impl AppState {
                     review.settle_issue_comment(token, result);
                 }
             }
+            // The question is admitted (threads follow) or refused with the
+            // draft and edited text preserved.
+            Event::QuestionSent {
+                item_id,
+                token,
+                result,
+            } => {
+                if review.is_item(&item_id) {
+                    review.settle_issue_comment(token, result);
+                }
+            }
             // The reply came in the threads before this.
             Event::ReplyPosted {
                 item_id,
@@ -4766,6 +4777,7 @@ impl AppState {
             | Event::IssueClosed { .. }
             | Event::SuggestionApplied { .. }
             | Event::DraftSaved { .. }
+            | Event::QuestionSent { .. }
             | Event::ReplyPosted { .. }
             | Event::SuggestionCommitted { .. }
             | Event::IssueClosable { .. }

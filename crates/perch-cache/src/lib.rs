@@ -4632,6 +4632,11 @@ impl Cache {
         Ok(())
     }
 
+    /// Whether `message_id` is the opening draft of an open review finding.
+    pub fn is_open_finding_draft(&self, message_id: &str) -> Result<bool, CacheError> {
+        Ok(review_store::open_finding_of_draft_on(&self.conn, message_id)?.is_some())
+    }
+
     /// Throw a draft away, in one transaction with what follows from it.
     /// A thread that was only on its way to GitHub for the draft, with
     /// nothing else under it, goes too, unless a review finding owns it,
@@ -5034,18 +5039,56 @@ impl Cache {
     /// Persist a newly admitted run and its first event atomically. A
     /// discussion run is also linked to its request in this transaction; a
     /// retry preserves the request's previous attempt as a separate inline
-    /// row before replacing the link. If any part fails, no queued row or
-    /// partial discussion edit is left behind.
+    /// row before replacing the link. A question can take the place of a
+    /// review draft in the same thread. If any part fails, the draft stays
+    /// and no queued row or partial discussion edit is left behind.
     pub fn insert_run_with_event(
         &self,
         run: &RunRecord,
         event: &NewRunEvent,
+        replace_draft: Option<&str>,
     ) -> Result<RunEventAppend, CacheError> {
         let tx = self.conn.unchecked_transaction()?;
         insert_run_row(&tx, run)?;
         sync_legacy_steps(&tx, run)?;
         let appended = append_run_event_on(&tx, &run.id, event)?;
         link_admitted_discussion_run(&tx, run)?;
+        if let Some(id) = replace_draft {
+            let RunOwner::Discussion {
+                item_id,
+                thread_id,
+                request_id,
+            } = &run.owner
+            else {
+                return Err(CacheError::ReviewConflict(
+                    "Only a question can replace a draft".into(),
+                ));
+            };
+            let is_pending_draft = id != request_id
+                && tx
+                    .query_row(
+                        "SELECT 1 FROM comment_messages
+                         WHERE id = ?1 AND thread_id = ?2 AND worktree_id = ?3
+                           AND origin = 'github' AND remote_id IS NULL AND author_kind = 'user'
+                         LIMIT 1",
+                        params![id, thread_id, item_id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+            if !is_pending_draft {
+                return Err(CacheError::ReviewConflict(
+                    "That draft is no longer in this thread".into(),
+                ));
+            }
+            if review_store::open_finding_of_draft_on(&tx, id)?.is_some() {
+                return Err(CacheError::ReviewConflict(
+                    "That draft belongs to an open review finding".into(),
+                ));
+            }
+            // The private request now keeps even a single-draft thread alive.
+            remove_draft_on(&tx, id)?;
+        }
         tx.commit()?;
         Ok(appended)
     }
@@ -7565,7 +7608,7 @@ mod tests {
         );
 
         assert!(matches!(
-            c.insert_run_with_event(&queued, &invalid),
+            c.insert_run_with_event(&queued, &invalid, None),
             Err(CacheError::InvalidRunTransition {
                 from: RunStatus::Queued,
                 to: RunStatus::Completed
@@ -7593,7 +7636,8 @@ mod tests {
             },
         );
 
-        c.insert_run_with_event(&queued, &queued_event).unwrap();
+        c.insert_run_with_event(&queued, &queued_event, None)
+            .unwrap();
 
         let loaded = c.load_comment_threads("w").unwrap().pop().unwrap();
         assert_eq!(loaded.messages.len(), 1);
@@ -7601,6 +7645,57 @@ mod tests {
             loaded.messages[0].run.as_ref().map(|run| run.id.as_str()),
             Some("admission-run")
         );
+    }
+
+    #[test]
+    fn admitting_a_question_replaces_only_a_pending_draft_in_its_own_thread() {
+        let c = Cache::open_in_memory().unwrap();
+        let at = "2026-09-18T10:00:00Z";
+        let mut thread = comment_thread("t1", "w");
+        thread.messages.truncate(1);
+        let mut posted = draft("posted", "t1", at);
+        posted.remote_id = Some(perch_core::RemoteId::new("gh:rc:42"));
+        thread.messages.push(posted);
+        c.insert_comment_thread(&thread).unwrap();
+        c.insert_comment_thread(&comment_thread("t2", "w")).unwrap();
+        c.insert_draft(&draft("replace", "t1", at)).unwrap();
+        c.insert_draft(&draft("keep", "t1", at)).unwrap();
+        c.insert_draft(&draft("other", "t2", at)).unwrap();
+        let queued = run("ask", "t1", RunStatus::Queued);
+        let queued_event = event(
+            "state-queued",
+            at,
+            RunEvent::State {
+                status: RunStatus::Queued,
+            },
+        );
+        let before = c.load_comment_threads("w").unwrap();
+        for id in ["other", "posted", "missing"] {
+            assert!(
+                matches!(
+                    c.insert_run_with_event(&queued, &queued_event, Some(id)),
+                    Err(CacheError::ReviewConflict(_))
+                ),
+                "{id} must fail with ReviewConflict, not Corrupt"
+            );
+            assert!(c.load_run("ask").unwrap().is_none());
+            assert_eq!(c.load_comment_threads("w").unwrap(), before);
+        }
+
+        c.insert_run_with_event(&queued, &queued_event, Some("replace"))
+            .unwrap();
+        let threads = c.load_comment_threads("w").unwrap();
+        let thread = threads.iter().find(|t| t.id == "t1").unwrap();
+        assert!(thread.is_github_bound());
+        assert!(thread
+            .messages
+            .iter()
+            .any(|m| m.id == "posted" && m.from_github()));
+        assert!(thread
+            .messages
+            .iter()
+            .any(|m| m.id == "keep" && m.is_draft()));
+        assert!(!thread.messages.iter().any(|m| m.id == "replace"));
     }
 
     #[test]
@@ -7620,7 +7715,7 @@ mod tests {
         );
 
         assert!(matches!(
-            c.insert_run_with_event(&queued, &queued_event),
+            c.insert_run_with_event(&queued, &queued_event, None),
             Err(CacheError::Corrupt(_))
         ));
         assert!(c.load_run("detached-run").unwrap().is_none());
@@ -7672,6 +7767,7 @@ mod tests {
                     status: RunStatus::Queued,
                 },
             ),
+            None,
         )
         .unwrap();
 

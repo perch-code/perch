@@ -732,6 +732,8 @@ pub struct Posting {
     pub closing: bool,
     /// A suggestion going into the worktree's file, not to GitHub.
     pub applying: bool,
+    /// A draft being replaced by a private question to a model.
+    pub sending: bool,
 }
 
 /// Where a composer opens on, by the rules of the follow-up. Editing a
@@ -1006,8 +1008,8 @@ pub struct Composer {
     /// since the picker lists models and config says whose each is, or
     /// GitHub.
     pub destination: Destination,
-    /// The draft message this composer replaces, when one is being
-    /// edited in place; sending writes its body rather than a new one.
+    /// The message being edited in place. A draft keeps its id while
+    /// the reader picks a model, so they can switch back before sending.
     pub editing: Option<String>,
     /// Which opening this is, so a view keyed on what the composer is
     /// about still starts afresh when it is opened again about the same
@@ -6160,31 +6162,47 @@ impl ReviewState {
         }
     }
 
-    /// Reconcile a thread-scoped composer against the live thread list:
-    /// close it if its host thread or edited message disappeared, and
-    /// unfold a restored thread that arrived resolved or outdated.
+    /// Close an edit whose target disappeared and unfold a restored
+    /// thread that arrived resolved or outdated.
     fn reconcile_composer_for_threads(&self) {
         if self.historical_review.with_untracked(Option::is_some) {
             return;
         }
-        let Some((thread_id, editing, restored)) = self.composer.with_untracked(|c| {
+        let Some((thread_id, editing, github, restored)) = self.composer.with_untracked(|c| {
             let c = c.as_ref()?;
             let thread_id = c.thread_id.clone()?;
-            Some((thread_id, c.editing.clone(), c.restored))
+            Some((
+                thread_id,
+                c.editing.clone(),
+                c.destination.is_github(),
+                c.restored,
+            ))
         }) else {
             return;
         };
         let found = self.comment_threads.with_untracked(|threads| {
             threads.iter().find(|t| t.id == thread_id).map(|thread| {
-                editing
-                    .as_deref()
-                    .is_none_or(|msg| thread.messages.iter().any(|m| m.id == msg))
+                editing.as_deref().is_none_or(|msg| {
+                    thread
+                        .messages
+                        .iter()
+                        .any(|m| m.id == msg && (github || m.is_draft()))
+                })
             })
         });
         match found {
-            Some(true) if restored => self.ensure_composer_thread_visible(&thread_id),
             Some(true) => {}
-            Some(false) | None => self.close_composer(),
+            // If the draft was posted or discarded while the reader was
+            // asking a model, keep the question as a private follow-up.
+            Some(false) if !github => self.composer.update(|c| {
+                if let Some(c) = c {
+                    c.editing = None;
+                }
+            }),
+            Some(false) | None => return self.close_composer(),
+        }
+        if restored {
+            self.ensure_composer_thread_visible(&thread_id);
         }
     }
 
@@ -6349,23 +6367,37 @@ impl ReviewState {
     /// conversation as an issue comment. That composer stays open and
     /// still until `settle_issue_comment` says how it went.
     pub fn start_posting(&self, token: u64, body: String) {
-        self.start_sending(token, body, false, false);
+        self.start_sending(token, body, false, false, false);
     }
 
     /// The open composer's suggestion is going into the worktree's file,
     /// settled by `settle_issue_comment` as a comment is.
     pub fn start_applying(&self, token: u64, body: String) {
-        self.start_sending(token, body, false, true);
+        self.start_sending(token, body, false, true, false);
     }
 
     /// The pull request is being closed from the open composer, with
     /// its text as a comment first when there is any. The composer is
     /// still until `settle_issue_comment`, as for a comment.
     pub fn start_closing(&self, token: u64, body: String) {
-        self.start_sending(token, body, true, false);
+        self.start_sending(token, body, true, false, false);
     }
 
-    fn start_sending(&self, token: u64, body: String, closing: bool, applying: bool) {
+    /// A saved draft is being replaced by a private question to a model.
+    /// The composer stays open until `Event::QuestionSent` says whether
+    /// the run was admitted, so a refusal keeps the edited text.
+    pub fn start_asking(&self, token: u64, body: String) {
+        self.start_sending(token, body, false, false, true);
+    }
+
+    fn start_sending(
+        &self,
+        token: u64,
+        body: String,
+        closing: bool,
+        applying: bool,
+        sending: bool,
+    ) {
         let opening = self
             .composer
             .with_untracked(|c| c.as_ref().map(|c| c.opening))
@@ -6378,6 +6410,7 @@ impl ReviewState {
             body,
             closing,
             applying,
+            sending,
         }));
     }
 
@@ -9617,6 +9650,30 @@ mod tests {
             &agent,
         );
         assert_eq!(d, Destination::GitHub);
+    }
+
+    #[test]
+    fn posting_the_draft_while_asking_a_model_keeps_the_question_private() {
+        use perch_core::{Author, ThreadOrigin};
+        let state = ReviewState::new();
+        let mut thread = thread_ending_in(Author::User, ThreadOrigin::Remote, None, None);
+        state.set_comment_threads(Arc::new(vec![thread.clone()]));
+        state.open_composer_with(
+            Some(thread.id.clone()),
+            thread.anchor.clone(),
+            "Can this happen?".into(),
+            Destination::GitHub,
+            Some(thread.messages.last().unwrap().id.clone()),
+        );
+        state.set_destination(Destination::agent(sonnet_medium()));
+        thread.messages.last_mut().unwrap().remote_id = Some(perch_core::RemoteId::new("gh:rc:42"));
+        state.set_comment_threads(Arc::new(vec![thread.clone()]));
+
+        let composer = state.composer.get().unwrap();
+        assert_eq!(composer.editing, None);
+        assert_eq!(composer.thread_id, Some(thread.id));
+        assert_eq!(composer.destination, Destination::agent(sonnet_medium()));
+        assert_eq!(state.composer_draft.get(), "Can this happen?");
     }
 
     #[test]

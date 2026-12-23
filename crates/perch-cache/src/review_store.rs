@@ -5221,6 +5221,113 @@ mod tests {
     }
 
     #[test]
+    fn admitting_a_question_refuses_a_findings_opening_draft_but_replaces_a_reply_draft() {
+        let cache = Cache::open_in_memory().unwrap();
+        reviewed_item(&cache);
+        let reported = new_report("f2", "f2", "t2", "o2", "source-o2", "s1", 3);
+        cache
+            .ingest_review_output(&ingestion(vec![drafted_report("f1", "t1", "o1"), reported]))
+            .unwrap();
+        cache
+            .insert_draft(&CommentMessage {
+                id: "d2".into(),
+                thread_id: "t2".into(),
+                origin: ThreadOrigin::Remote,
+                author: Author::User,
+                body: "reply draft".into(),
+                created_at: stamp(4),
+                run: None,
+                remote_id: None,
+                handle: None,
+                html_url: None,
+                diff_hunk: None,
+                reactions: Default::default(),
+            })
+            .unwrap();
+        let add_request = |id: &str, thread_id: &str| {
+            cache
+                .insert_comment_message(&CommentMessage {
+                    id: id.into(),
+                    thread_id: thread_id.into(),
+                    origin: ThreadOrigin::Local,
+                    author: Author::User,
+                    body: "Is this reachable?".into(),
+                    created_at: stamp(5),
+                    run: None,
+                    remote_id: None,
+                    handle: None,
+                    html_url: None,
+                    diff_hunk: None,
+                    reactions: Default::default(),
+                })
+                .unwrap();
+        };
+        let queued_run = |id: &str, thread_id: &str, request_id: &str| perch_core::RunRecord {
+            id: id.into(),
+            owner: RunOwner::Discussion {
+                item_id: "item".into(),
+                thread_id: thread_id.into(),
+                request_id: request_id.into(),
+            },
+            purpose: RunPurpose::FollowUp,
+            backend: "claude".into(),
+            requested_model: "sonnet".into(),
+            model: "sonnet".into(),
+            requested_effort: "medium".into(),
+            effort: "medium".into(),
+            original_request: "Is this reachable?".into(),
+            status: perch_core::RunStatus::Queued,
+            queued_at: stamp(5),
+            ..perch_core::RunRecord::default()
+        };
+        let queued_event = crate::NewRunEvent {
+            event_id: "state-queued".into(),
+            occurred_at: stamp(5),
+            event: perch_core::RunEvent::State {
+                status: perch_core::RunStatus::Queued,
+            },
+            truncated: false,
+        };
+
+        assert!(cache.is_open_finding_draft("message-o1").unwrap());
+        assert!(!cache.is_open_finding_draft("d2").unwrap());
+
+        add_request("q1", "t1");
+        let run1 = queued_run("run-1", "t1", "q1");
+        assert!(matches!(
+            cache.insert_run_with_event(&run1, &queued_event, Some("message-o1")),
+            Err(CacheError::ReviewConflict(_))
+        ));
+        assert!(cache.load_run("run-1").unwrap().is_none());
+        assert_eq!(
+            cache.load_finding("f1").unwrap().unwrap().disposition,
+            FindingDisposition::Open
+        );
+        assert!(thread_of(&cache, "t1")
+            .messages
+            .iter()
+            .any(|m| m.id == "message-o1" && m.is_draft()));
+
+        add_request("q2", "t2");
+        let run2 = queued_run("run-2", "t2", "q2");
+        cache
+            .insert_run_with_event(&run2, &queued_event, Some("d2"))
+            .unwrap();
+        assert_eq!(
+            cache.load_finding("f2").unwrap().unwrap().disposition,
+            FindingDisposition::Open
+        );
+        assert!(!thread_of(&cache, "t2")
+            .messages
+            .iter()
+            .any(|m| m.id == "d2"));
+        assert!(thread_of(&cache, "t2")
+            .messages
+            .iter()
+            .any(|m| m.id == "q2" && m.run.as_ref().is_some_and(|r| r.id == "run-2")));
+    }
+
+    #[test]
     fn dismissing_or_linking_a_finding_takes_its_draft() {
         let cache = Cache::open_in_memory().unwrap();
         reviewed_item(&cache);

@@ -261,8 +261,8 @@ pub fn composer_view(
     // run, which reads it after its current step. The box is built again
     // when the run ends, as a follow-up's. An edit is never a steer: it
     // saves the message it is in place of.
-    let edit_kind = edit_kind(state, &composer);
-    let save_label = edit_kind.clone().and_then(EditKind::save_label);
+    let edit_kind = edit_kind(app, state, &composer);
+    let save_label = edit_kind.clone().and_then(|kind| kind.save_label(state));
     let editing = composer.editing.is_some();
     let steering_run = composer
         .thread_id
@@ -377,7 +377,7 @@ pub fn composer_view(
             // opened may be placed by now; until it is, the box keeps
             // what was typed and says why nothing went.
             let edit_kind = match &edit_kind {
-                Some(EditKind::Unplaced) => self::edit_kind(state, &composer),
+                Some(EditKind::Unplaced) => self::edit_kind(app, state, &composer),
                 kind => kind.clone(),
             };
             match (&edit_kind, &composer.editing) {
@@ -494,17 +494,50 @@ pub fn composer_view(
                     model,
                     effort,
                 } => {
+                    if let Some(thread_id) = &composer.thread_id {
+                        let already_active = state.comment_threads.with_untracked(|threads| {
+                            threads
+                                .iter()
+                                .find(|t| &t.id == thread_id)
+                                .is_some_and(|t| t.running_run().is_some())
+                        });
+                        if already_active {
+                            state
+                                .composer_error
+                                .set(Some("That discussion already has an active answer".into()));
+                            return;
+                        }
+                    }
+                    let body = question.trim().to_string();
+                    let mode = sending_mode(app, state, composer.mode);
+                    state.agent_last.set(Some((*agent, model.clone(), *effort)));
+                    if let Some(draft_id) = composer.editing.clone() {
+                        let token = backend.ask_replacing_draft(
+                            &item_id,
+                            composer.thread_id.clone(),
+                            composer.anchor.clone(),
+                            draft_id,
+                            &body,
+                            *agent,
+                            model,
+                            *effort,
+                            mode,
+                        );
+                        state.last_destination[face.index()]
+                            .set(Some(composer.destination.clone()));
+                        state.start_asking(token, body);
+                        return;
+                    }
                     backend.ask(
                         &item_id,
                         composer.thread_id.clone(),
                         composer.anchor.clone(),
-                        question.trim(),
+                        &body,
                         *agent,
                         model,
                         *effort,
-                        sending_mode(app, state, composer.mode),
+                        mode,
                     );
-                    state.agent_last.set(Some((*agent, model.clone(), *effort)));
                 }
                 // A new thread's lines picked under a scope other than
                 // Branch are numbered by its diff, which GitHub does not
@@ -756,10 +789,15 @@ pub fn composer_view(
             .apply_if(posting_here(), |s| s.hide())
     });
     let unboxed = follow_up && (!editing || face == ThreadFace::Inline);
-    let remote_line = Memo::new(move |_| {
-        state
-            .composer
-            .with(|c| c.as_ref().and_then(|c| single_remote_line(state, c)))
+    let destination_note = Memo::new(move |_| {
+        state.composer.with(|c| {
+            let c = c.as_ref()?;
+            if c.editing.is_some() && !c.destination.is_github() {
+                return Some("Sending privately removes this draft from your review.".to_string());
+            }
+            single_remote_line(state, c)
+                .map(|line| format!("This forge will attach the comment to line {line}."))
+        })
     });
     let whole_box = Stack::vertical((
         tabs.view_titled(
@@ -774,13 +812,18 @@ pub fn composer_view(
             close,
         ),
         dyn_container(
-            move || remote_line.get(),
-            |line| match line {
-                Some(line) => Label::new(format!(
-                    "This forge will attach the comment to line {line}."
-                ))
-                .style(|s| s.font_size(theme::TEXT_META).color(theme::fg_muted()))
-                .into_any(),
+            move || destination_note.get(),
+            |note| match note {
+                Some(note) => Label::new(note)
+                    .style(|s| {
+                        s.width_full()
+                            .text_wrap()
+                            .margin_top(6.0)
+                            .font_size(theme::TEXT_META)
+                            .color(theme::fg_muted())
+                            .selectable(false)
+                    })
+                    .into_any(),
                 None => Empty::new().style(|s| s.hide()).into_any(),
             },
         ),
@@ -1232,9 +1275,10 @@ fn composer_footer(
             .into_any(),
             FooterMode::Posting => Stack::horizontal((
                 Label::derived(move || {
-                    let (closing, applying) = state.posting.with(|p| {
-                        p.as_ref()
-                            .map_or((false, false), |p| (p.closing, p.applying))
+                    let (closing, applying, sending) = state.posting.with(|p| {
+                        p.as_ref().map_or((false, false, false), |p| {
+                            (p.closing, p.applying, p.sending)
+                        })
                     });
                     if closing {
                         if declining(state) {
@@ -1245,6 +1289,8 @@ fn composer_footer(
                         .to_string()
                     } else if applying {
                         "Applying\u{2026}".to_string()
+                    } else if sending {
+                        "Sending\u{2026}".to_string()
                     } else {
                         "Posting\u{2026}".to_string()
                     }
@@ -1361,6 +1407,9 @@ fn sending_mode(
 enum EditKind {
     /// A draft of the reader's, still on its way to GitHub.
     Draft,
+    /// An open review finding's own draft: editing rewrites the finding's
+    /// proposed comment without switching it to a private question.
+    FindingDraft,
     /// What a reviewer said in a finding's thread, Perch's alone.
     Reviewer,
     /// A comment on the remote forge, by its `RemoteId`.
@@ -1378,9 +1427,18 @@ enum EditKind {
 impl EditKind {
     /// The footer's one button for an edit that has nowhere else to go; a
     /// draft's footer is a draft's as ever.
-    fn save_label(self) -> Option<&'static str> {
+    fn save_label(self, state: ReviewState) -> Option<&'static str> {
         match self {
             EditKind::Draft => None,
+            EditKind::FindingDraft => Some(
+                if floem::reactive::Effect::untrack(|| {
+                    state.supports(perch_forge::ForgeCapabilities::BATCH_REVIEWS)
+                }) {
+                    "Add to review"
+                } else {
+                    "Save draft"
+                },
+            ),
             EditKind::Reviewer => Some("Save"),
             EditKind::Posted { .. } | EditKind::Unplaced => Some("Update comment"),
         }
@@ -1397,7 +1455,7 @@ impl EditKind {
                 ..
             } => Some("Leave a review…"),
             EditKind::Posted { .. } | EditKind::Unplaced => Some("Leave a comment…"),
-            EditKind::Draft | EditKind::Reviewer => None,
+            EditKind::Draft | EditKind::FindingDraft | EditKind::Reviewer => None,
         }
     }
 
@@ -1417,10 +1475,37 @@ impl EditKind {
     }
 }
 
+/// Whether `composer` is editing the opening draft of an open review finding.
+/// Reply drafts under a finding return false and can still be switched to a model.
+fn edits_open_finding_draft(app: AppState, state: ReviewState, composer: &Composer) -> bool {
+    let (Some(thread_id), Some(editing_id)) =
+        (composer.thread_id.as_deref(), composer.editing.as_deref())
+    else {
+        return false;
+    };
+    let is_open_finding = state
+        .item
+        .with_untracked(|item| item.as_ref().map(|i| i.id.clone()))
+        .and_then(|item_id| {
+            floem::reactive::Effect::untrack(|| app.review_finding_for_thread(&item_id, thread_id))
+        })
+        .is_some_and(|summary| summary.is_actionable());
+    if !is_open_finding {
+        return false;
+    }
+    state.comment_threads.with_untracked(|threads| {
+        threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.messages.first())
+            .is_some_and(|m| m.id == editing_id && m.is_draft())
+    })
+}
+
 /// What `composer` edits: a message in a thread by its id, or what a card
 /// shows of the forge's by its `RemoteId`, a comment in the conversation, the
 /// description or a review's summary. `None` when it edits nothing.
-fn edit_kind(state: ReviewState, composer: &Composer) -> Option<EditKind> {
+fn edit_kind(app: AppState, state: ReviewState, composer: &Composer) -> Option<EditKind> {
     let id = composer.editing.as_deref()?;
     let message = state.comment_threads.with_untracked(|threads| {
         threads
@@ -1442,6 +1527,7 @@ fn edit_kind(state: ReviewState, composer: &Composer) -> Option<EditKind> {
                 None => EditKind::Unplaced,
             })
         }
+        Some(_) if edits_open_finding_draft(app, state, composer) => Some(EditKind::FindingDraft),
         Some(_) => Some(EditKind::Draft),
         None => state
             .github_comment_place(id)
@@ -1534,8 +1620,9 @@ pub fn subject_word(state: ReviewState) -> &'static str {
 /// after it, `Sol 6.1 High`, or `GitHub`. A model carries its backend,
 /// so picking one sets both, and keeps the effort where the model takes
 /// it. GitHub can be picked for a review draft on an open pull request
-/// or for an immediate reply or issue comment. While editing a draft
-/// the agent choices are disabled because sending replaces its body.
+/// or for an immediate reply or issue comment. While editing a draft,
+/// choosing a model makes Send replace that draft with a private
+/// follow-up. Switching back before sending still edits the same draft.
 fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
     use perch_core::ForgeKind;
 
@@ -1588,7 +1675,7 @@ fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
                 .as_ref()
                 .map(|(backend, model, _)| (*backend, model.as_str())),
             effort,
-            composer.editing.is_none(),
+            true,
             move |backend, model, effort| {
                 state.set_destination(Destination::Agent {
                     backend,
@@ -7566,10 +7653,10 @@ mod tests {
             ["✓ Opus (Fast)"]
         );
 
-        // For GitHub there is no effort; a draft being edited greys every
-        // maker, and also greys Speed and Effort when a model is selected.
-        let github = agent_menu(&agent, None, Effort::High, false, pick.clone());
-        assert_eq!(github.outline(), ["(Claude ▸)", "(Codex ▸)"]);
+        // GitHub has no effort, but the reader can still pick a model.
+        let github = agent_menu(&agent, None, Effort::High, true, pick.clone());
+        assert_eq!(github.outline(), ["Claude ▸", "Codex ▸"]);
+        // A busy draft writer disables the whole menu.
         let locked = agent_menu(
             &agent,
             Some((Backend::Codex, "gpt-6-luna")),
@@ -8191,15 +8278,10 @@ mod tests {
     fn a_draft_draws_with_the_draft_mark_and_a_menu_under_the_pointer() {
         let root = TestRoot::new();
         let app = AppState::new();
-        let state = state_with_item();
+        let state = state_with_pull_request();
         let mut thread = github_thread_with_private_messages();
         thread.messages.truncate(1);
-        let mut draft = thread.messages[0].clone();
-        draft.id = "d1".into();
-        draft.author = Author::User;
-        draft.remote_id = None;
-        draft.body = "I will fix it".into();
-        thread.messages.push(draft);
+        thread.messages.push(draft_under(&thread));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, mut commands) = crate::backend::Backend::recording();
         let view = messages_view(
@@ -8283,9 +8365,8 @@ mod tests {
             "the draft is back"
         );
 
-        // Edited and sent: the backend is asked to rewrite that draft, in
-        // its thread, and the composer closes. Nothing is remembered for
-        // the face; an edit is GitHub's by nature, not by choice.
+        // Switching to a model and back still edits the same draft, even
+        // in a thread where a new GitHub reply would post immediately.
         let draft = find(harness.root_id(), "draft-message").expect("the draft's row again");
         cards::more::pick(&mut harness, draft, "Edit");
         harness.rebuild();
@@ -8309,6 +8390,14 @@ mod tests {
                 Modifiers::empty(),
             ));
         }
+        click(&mut harness, "composer-destination");
+        click(&mut harness, "menu-row:Claude");
+        click(&mut harness, "menu-row:Opus");
+        assert!(shown(&harness, "Label: \"Send\""));
+        click(&mut harness, "composer-destination");
+        click(&mut harness, "menu-row:GitHub");
+        assert!(shown(&harness, "Label: \"Add to review\""));
+        assert!(!shown(&harness, "Sending privately removes"));
         harness.dispatch_event(enter(crate::ui::OS_MOD));
         harness.rebuild();
         match commands.try_recv() {
@@ -8328,6 +8417,275 @@ mod tests {
             other => panic!("Cmd-Enter did not rewrite the draft: {other:?}"),
         }
         assert!(state.composer.get().is_none(), "sending closes the edit");
+    }
+
+    #[test]
+    fn sending_a_draft_edit_to_a_model_replaces_only_that_draft_in_the_thread() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        app.agent.set(versioned_agent());
+        let state = state_with_pull_request();
+        let mut thread = github_thread_with_private_messages();
+        thread.messages.truncate(1);
+        thread.messages.push(draft_under(&thread));
+        state.comment_threads.set(Arc::new(vec![thread.clone()]));
+        let saved = state.drafts();
+        let (backend, mut commands) = Backend::recording();
+        let view = messages_view(
+            app,
+            state,
+            Rc::new(backend),
+            thread.id.clone(),
+            ThreadFace::Card,
+        )
+        .style(|s| s.width(600.0));
+        let mut ui = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+        ui.rebuild();
+        ui.paint();
+        let draft = find(ui.root_id(), "draft-message").unwrap();
+        cards::more::pick(&mut ui, draft, "Edit");
+        let editor = state.composer_box.get().unwrap();
+        ui.dispatch_event(key(
+            Key::Character("?".into()),
+            Code::Slash,
+            Modifiers::empty(),
+        ));
+
+        click(&mut ui, "composer-destination");
+        click(&mut ui, "menu-row:Codex");
+        click(&mut ui, "menu-row:Sol 6.1");
+        assert!(ui.is_focused(editor));
+        assert_eq!(state.composer_draft.get(), "I will fix it?");
+        assert!(shown(&ui, "Label: \"Send\""));
+        assert!(shown(&ui, "Sending privately removes"));
+        assert_eq!(
+            state.drafts(),
+            saved,
+            "choosing a model alone is reversible"
+        );
+        assert!(commands.try_recv().is_err());
+
+        ui.dispatch_event(enter(crate::ui::OS_MOD));
+        ui.rebuild();
+        let token = match commands.try_recv() {
+            Ok(Command::Ask {
+                thread_id: Some(id),
+                anchor,
+                replace_draft: Some(draft),
+                token: Some(token),
+                question,
+                backend: perch_agent::Backend::Codex,
+                model,
+                ..
+            }) if id == thread.id
+                && anchor == thread.anchor
+                && draft == saved[0].message_id
+                && question == "I will fix it?"
+                && model == "gpt-6.1-sol" =>
+            {
+                token
+            }
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert!(commands.try_recv().is_err(), "no separate delete or post");
+        assert!(
+            state.composer.get().is_some(),
+            "composer waits for admission before closing"
+        );
+        assert!(shown(&ui, "Label: \"Sending\u{2026}\""));
+
+        // A refusal keeps the edited question and shows the error inline.
+        let item_id = state.item.get().unwrap().id.clone();
+        app.apply_with_review(
+            crate::backend::Event::QuestionSent {
+                item_id: item_id.clone(),
+                token,
+                result: Err("The checkout is still being prepared".into()),
+            },
+            state,
+        );
+        ui.rebuild();
+        assert!(state.composer.get().is_some());
+        assert_eq!(state.composer_draft.get(), "I will fix it?");
+        assert_eq!(
+            state.composer_error.get().as_deref(),
+            Some("The checkout is still being prepared")
+        );
+        assert!(shown(&ui, "The checkout is still being prepared"));
+
+        // Retrying and settling closes the composer.
+        ui.dispatch_event(enter(crate::ui::OS_MOD));
+        ui.rebuild();
+        let retry_token = match commands.try_recv() {
+            Ok(Command::Ask {
+                replace_draft: Some(draft),
+                token: Some(token),
+                ..
+            }) if draft == saved[0].message_id => token,
+            other => panic!("unexpected retry command: {other:?}"),
+        };
+        app.apply_with_review(
+            crate::backend::Event::QuestionSent {
+                item_id,
+                token: retry_token,
+                result: Ok(()),
+            },
+            state,
+        );
+        ui.rebuild();
+        assert!(state.composer.get().is_none());
+    }
+
+    #[test]
+    fn switching_a_draft_to_a_model_keeps_the_edit_when_the_thread_has_an_active_run() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        app.agent.set(versioned_agent());
+        let state = state_with_pull_request();
+        let mut thread = github_thread_with_private_messages();
+        let mut running = thread.messages[1].clone();
+        running.id = "q-active".into();
+        running.run = Some(Box::new(RunRecord {
+            id: "run-active".into(),
+            status: RunStatus::Running,
+            ..RunRecord::default()
+        }));
+        thread.messages.truncate(1);
+        thread.messages.push(running);
+        thread.messages.push(draft_under(&thread));
+        state.comment_threads.set(Arc::new(vec![thread.clone()]));
+        let (backend, mut commands) = Backend::recording();
+        let view = messages_view(
+            app,
+            state,
+            Rc::new(backend),
+            thread.id.clone(),
+            ThreadFace::Card,
+        )
+        .style(|s| s.width(600.0));
+        let mut ui = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+        ui.rebuild();
+        ui.paint();
+        let draft = find(ui.root_id(), "draft-message").unwrap();
+        cards::more::pick(&mut ui, draft, "Edit");
+        ui.dispatch_event(key(
+            Key::Character("?".into()),
+            Code::Slash,
+            Modifiers::empty(),
+        ));
+        click(&mut ui, "composer-destination");
+        click(&mut ui, "menu-row:Codex");
+        click(&mut ui, "menu-row:Sol 6.1");
+
+        ui.dispatch_event(enter(crate::ui::OS_MOD));
+        ui.rebuild();
+        assert!(commands.try_recv().is_err(), "blocked before sending");
+        assert!(state.composer.get().is_some(), "composer stays open");
+        assert_eq!(state.composer_draft.get(), "I will fix it?");
+        assert_eq!(
+            state.composer_error.get().as_deref(),
+            Some("That discussion already has an active answer")
+        );
+    }
+
+    #[test]
+    fn editing_an_open_findings_opening_draft_keeps_it_on_the_forge_while_a_reply_draft_can_switch()
+    {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        app.agent.set(versioned_agent());
+        let state = state_with_pull_request();
+        let item_id = state.item.get().unwrap().id.clone();
+        let mut thread = github_thread_with_private_messages();
+        thread.origin = ThreadOrigin::Remote;
+        thread.remote = None;
+        let mut opening_draft = draft_under(&thread);
+        opening_draft.id = "finding-draft".into();
+        opening_draft.body = "Finding body".into();
+        let mut reply_draft = draft_under(&thread);
+        reply_draft.id = "reply-draft".into();
+        reply_draft.body = "Wait, is this real".into();
+        thread.messages = vec![opening_draft, reply_draft];
+        state.comment_threads.set(Arc::new(vec![thread.clone()]));
+        let at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
+        app.update_review_finding(
+            item_id.clone(),
+            crate::review::model::ReviewFindingSummary {
+                finding: perch_core::Finding {
+                    id: "f-1".into(),
+                    item_id,
+                    stable_key: "lock".into(),
+                    thread_id: thread.id.clone(),
+                    created_group_id: None,
+                    disposition: perch_core::FindingDisposition::Open,
+                    verification: perch_core::FindingVerification::Unverified,
+                    dismissal_reason: None,
+                    possible_duplicate_of: None,
+                    duplicate_of: None,
+                    primary_observation_id: None,
+                    last_verified_snapshot_id: None,
+                    last_verified_head_sha: None,
+                    last_checked_snapshot_id: None,
+                    last_checked_head_sha: None,
+                    created_at: at,
+                    updated_at: at,
+                },
+                severity: perch_core::FindingSeverity::High,
+                primary_attempt_id: None,
+                attributions: vec![("claude-code".into(), "sonnet".into(), "high".into())],
+                seen_in_reviews: Vec::new(),
+                backend: None,
+                model: None,
+                original_review_number: Some(1),
+                title: "Finding title".into(),
+                other_reviews: Vec::new(),
+            },
+        );
+
+        let (backend, mut commands) = Backend::recording();
+        let view = messages_view(
+            app,
+            state,
+            Rc::new(backend),
+            thread.id.clone(),
+            ThreadFace::Card,
+        )
+        .style(|s| s.width(600.0));
+        let mut ui = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+        ui.rebuild();
+        ui.paint();
+
+        let drafts = find_all(ui.root_id(), "draft-message");
+        assert_eq!(drafts.len(), 2);
+        cards::more::pick(&mut ui, drafts[0], "Edit");
+        ui.rebuild();
+        assert!(
+            find(ui.root_id(), "composer-edit-footer").is_some(),
+            "finding opening draft uses edit-only footer"
+        );
+        assert!(find(ui.root_id(), "composer-destination").is_none());
+        state.close_composer();
+        ui.rebuild();
+
+        let drafts = find_all(ui.root_id(), "draft-message");
+        cards::more::pick(&mut ui, drafts[1], "Edit");
+        ui.rebuild();
+        assert!(
+            find(ui.root_id(), "composer-destination").is_some(),
+            "a reply draft under a finding can still switch to a model"
+        );
+        click(&mut ui, "composer-destination");
+        click(&mut ui, "menu-row:Codex");
+        click(&mut ui, "menu-row:Sol 6.1");
+        ui.dispatch_event(enter(crate::ui::OS_MOD));
+        ui.rebuild();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Ask {
+                replace_draft: Some(draft),
+                ..
+            }) if draft == "reply-draft"
+        ));
     }
 
     /// Someone's comment on a line that GitHub says the reader may edit

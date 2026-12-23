@@ -789,6 +789,13 @@ pub enum Command {
         item_id: String,
         thread_id: Option<String>,
         anchor: Option<Anchor>,
+        /// A review draft in this thread to replace when the question is queued.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace_draft: Option<String>,
+        /// Set when the composer waits for admission so a refusal preserves
+        /// the edited text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<u64>,
         question: String,
         backend: perch_agent::Backend,
         model: String,
@@ -1899,6 +1906,13 @@ pub enum Event {
     /// A draft from `SaveDraftInScope` is saved, or why GitHub has no
     /// lines for it.
     DraftSaved {
+        item_id: String,
+        token: u64,
+        result: Result<(), String>,
+    },
+    /// A question sent with a settlement token was queued, or why it was
+    /// refused before admission.
+    QuestionSent {
         item_id: String,
         token: u64,
         result: Result<(), String>,
@@ -4377,11 +4391,45 @@ impl Backend {
             item_id: item_id.to_string(),
             thread_id,
             anchor,
+            replace_draft: None,
+            token: None,
             question: question.to_string(),
             backend,
             model: model.to_string(),
             effort,
         });
+    }
+
+    /// Ask a model privately in place of a saved review draft. The token
+    /// comes back on `Event::QuestionSent` once the run is admitted or
+    /// refused, so the composer keeps the edited text on refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_replacing_draft(
+        &self,
+        item_id: &str,
+        thread_id: Option<String>,
+        anchor: Option<Anchor>,
+        replace_draft: String,
+        question: &str,
+        backend: perch_agent::Backend,
+        model: &str,
+        effort: perch_agent::Effort,
+        mode: RunMode,
+    ) -> u64 {
+        let token = next_posting_token();
+        let _ = self.commands.send(Command::Ask {
+            mode,
+            item_id: item_id.to_string(),
+            thread_id,
+            anchor,
+            replace_draft: Some(replace_draft),
+            token: Some(token),
+            question: question.to_string(),
+            backend,
+            model: model.to_string(),
+            effort,
+        });
+        token
     }
 
     pub fn cancel_run(&self, run_id: &str) {
@@ -6426,6 +6474,8 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 item_id,
                 thread_id,
                 anchor,
+                replace_draft,
+                token,
                 question,
                 backend,
                 model,
@@ -6433,8 +6483,19 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             } => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    ask(
-                        &ctx, item_id, thread_id, anchor, question, backend, model, effort, mode,
+                    ask_as(
+                        &ctx,
+                        item_id,
+                        thread_id,
+                        anchor,
+                        question,
+                        backend,
+                        model,
+                        effort,
+                        mode,
+                        false,
+                        replace_draft,
+                        token,
                     )
                     .await;
                 });
@@ -23693,7 +23754,7 @@ async fn ask(
     mode: RunMode,
 ) {
     ask_as(
-        ctx, item_id, thread_id, anchor, question, backend, model, effort, mode, false,
+        ctx, item_id, thread_id, anchor, question, backend, model, effort, mode, false, None, None,
     )
     .await
 }
@@ -23713,7 +23774,20 @@ async fn ask_as(
     effort: perch_agent::Effort,
     mode: RunMode,
     committer: bool,
+    replace_draft: Option<String>,
+    token: Option<u64>,
 ) {
+    let fail = |message: String| {
+        if let Some(token) = token {
+            let _ = ctx.events.send(Event::QuestionSent {
+                item_id: item_id.clone(),
+                token,
+                result: Err(message),
+            });
+        } else {
+            ctx.notice(message);
+        }
+    };
     let open = ctx.slot.lock().ok().and_then(|g| {
         g.as_ref().filter(|c| c.item_id == item_id).map(|c| {
             (
@@ -23739,14 +23813,12 @@ async fn ask_as(
         group_id,
     )) = open
     else {
-        let _ = ctx
-            .events
-            .send(Event::Notice("That item is no longer open".into()));
+        fail("That item is no longer open".into());
         return;
     };
     let now = Timestamp::now();
     let Some(item) = ctx.item(&item_id) else {
-        let _ = ctx.events.send(Event::Notice("That item is gone".into()));
+        fail("That item is gone".into());
         return;
     };
 
@@ -23758,7 +23830,7 @@ async fn ask_as(
             .and_then(|all| all.into_iter().find(|t| &t.id == id)),
         None => None,
     };
-    let thread = match existing {
+    let mut thread = match existing {
         Some(t) => t,
         None => CommentThread {
             id: perch_core::comments::new_id(),
@@ -23773,6 +23845,27 @@ async fn ask_as(
             messages: Vec::new(),
         },
     };
+    // The draft is becoming the question. Leave its old text out of
+    // the prompt, but keep it in the database until admission succeeds.
+    if let Some(id) = &replace_draft {
+        let Some(index) = thread
+            .messages
+            .iter()
+            .position(|m| &m.id == id && m.is_draft())
+        else {
+            fail("That draft is no longer in this thread".into());
+            return;
+        };
+        if ctx
+            .with_cache(|c| c.is_open_finding_draft(id))
+            .and_then(Result::ok)
+            .unwrap_or(false)
+        {
+            fail("That draft belongs to an open review finding".into());
+            return;
+        }
+        thread.messages.remove(index);
+    }
     let is_new = thread_id.is_none();
     if !is_new {
         let already_active = ctx
@@ -23789,7 +23882,7 @@ async fn ask_as(
             .and_then(Result::ok)
             .unwrap_or(false);
         if already_active {
-            ctx.notice("That discussion already has an active answer");
+            fail("That discussion already has an active answer".into());
             return;
         }
     }
@@ -23798,7 +23891,7 @@ async fn ask_as(
     // review's snapshot is read-only. A finding on the live view is worked
     // on in the live worktree, with the finding quoted.
     if mode == RunMode::Work && snapshot_id.is_some() {
-        ctx.notice("Work runs only in the live worktree, not a review's snapshot");
+        fail("Work runs only in the live worktree, not a review's snapshot".into());
         return;
     }
     let finding_followup = if is_new {
@@ -23817,7 +23910,7 @@ async fn ask_as(
         {
             Ok(context) => context,
             Err(message) => {
-                ctx.notice(format!(
+                fail(format!(
                     "Could not prepare the finding follow-up: {message}"
                 ));
                 return;
@@ -23832,11 +23925,9 @@ async fn ask_as(
     }
     if !checkout.worktree.join(".git").exists() {
         match checkout_state {
-            CheckoutState::Pending => ctx.notice("The checkout is still being prepared"),
-            CheckoutState::Failed(error) => {
-                ctx.notice(format!("Could not check out the files: {error}"))
-            }
-            CheckoutState::Ready => ctx.notice("There is no checkout to ask in"),
+            CheckoutState::Pending => fail("The checkout is still being prepared".into()),
+            CheckoutState::Failed(error) => fail(format!("Could not check out the files: {error}")),
+            CheckoutState::Ready => fail("There is no checkout to ask in".into()),
         }
         return;
     }
@@ -23847,7 +23938,7 @@ async fn ask_as(
         match work_setup(ctx, &item, backend, committer, sandbox) {
             Ok(work) => Some(work),
             Err(message) => {
-                ctx.notice(message);
+                fail(message);
                 return;
             }
         }
@@ -23876,7 +23967,7 @@ async fn ask_as(
             thread_id: thread.id.clone(),
             request_id: request_id.clone(),
         },
-        purpose: if is_new {
+        purpose: if is_new || thread.messages.is_empty() {
             RunPurpose::Question
         } else {
             RunPurpose::FollowUp
@@ -23952,9 +24043,7 @@ async fn ask_as(
         c.insert_comment_message(&question_message)
     });
     if let Some(Err(e)) = written {
-        let _ = ctx
-            .events
-            .send(Event::Notice(format!("Could not save the question: {e}")));
+        fail(format!("Could not save the question: {e}"));
         return;
     }
     // The prompt. A follow-up resumes the last finished run when it was
@@ -24124,7 +24213,10 @@ async fn ask_as(
     // Queue time begins at admission, after local prompt preparation. This
     // keeps the displayed FIFO order aligned with the scheduler's order.
     run.queued_at = Timestamp::now();
-    let admission = match ctx.runs.admit(run.clone()) {
+    let admission = match ctx
+        .runs
+        .admit_replacing_draft(run.clone(), replace_draft.as_deref())
+    {
         Ok(admission) => admission,
         Err(message) => {
             let _ = ctx.with_cache(|cache| {
@@ -24137,7 +24229,7 @@ async fn ask_as(
             if let Some(dir) = &context_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
-            let _ = ctx.events.send(Event::Notice(message));
+            fail(message);
             return;
         }
     };
@@ -24149,6 +24241,16 @@ async fn ask_as(
         resumed_knowledge.as_deref().or(knowledge_dir.as_deref()),
         &external_knowledge_dirs,
     );
+    // Settle the waiting composer before sending the updated thread so the
+    // edit closes cleanly instead of bouncing to the bottom of the thread
+    // when its replaced draft disappears.
+    if let Some(token) = token {
+        let _ = ctx.events.send(Event::QuestionSent {
+            item_id: item_id.clone(),
+            token,
+            result: Ok(()),
+        });
+    }
     // Admission atomically links this request to the queued run before the
     // manager publishes it. There is no detached-run crash window here.
     ctx.send_threads(&item_id);
@@ -24776,6 +24878,8 @@ async fn resolve_conflicts(
                 effort,
                 RunMode::Work,
                 committer,
+                None,
+                None,
             )
             .await
         }
@@ -38011,6 +38115,109 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
         // Only a draft's body is rewritten.
         save_draft(&ctx, &item.id, None, None, "no".into(), Some(row.into()));
         assert_eq!(notices(&received).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn asking_in_place_of_a_draft_keeps_the_thread_and_removes_the_draft_at_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let mut config = Config::default();
+        config.agent.binary = fake_claude(dir.path());
+        ctx.replace_config(config);
+        let item = store_pull(&ctx, 7);
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        open_in_slot(&ctx, &item);
+        ctx.slot.lock().unwrap().as_mut().unwrap().checkout.worktree = worktree;
+        save_draft(
+            &ctx,
+            &item.id,
+            None,
+            Some(lines(3, 4)),
+            "old draft".into(),
+            None,
+        );
+        let before = threads_of(&ctx, &item).pop().unwrap();
+        let ask_it = |token| {
+            ask_as(
+                &ctx,
+                item.id.clone(),
+                Some(before.id.clone()),
+                before.anchor.clone(),
+                "Can this happen?".into(),
+                perch_agent::Backend::ClaudeCode,
+                "sonnet".into(),
+                perch_agent::Effort::Medium,
+                RunMode::Ask,
+                false,
+                Some(before.messages[0].id.clone()),
+                Some(token),
+            )
+        };
+
+        let blocked = ctx.runs.block_owner(&item.id, Some(&before.id)).unwrap();
+        ask_it(1).await;
+        let refused: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        assert!(refused.iter().any(|event| matches!(
+            event,
+            Event::QuestionSent {
+                item_id,
+                token: 1,
+                result: Err(message),
+            } if item_id == &item.id && message.contains("being deleted")
+        )));
+        assert!(!refused
+            .iter()
+            .any(|event| matches!(event, Event::Notice(_))));
+        assert_eq!(threads_of(&ctx, &item), std::slice::from_ref(&before));
+        drop(blocked);
+
+        ask_it(2).await;
+        let after = threads_of(&ctx, &item).pop().unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.anchor, before.anchor);
+        assert_eq!(after.origin, ThreadOrigin::Local);
+        assert_eq!(after.messages.len(), 2);
+        assert!(after.messages.iter().all(CommentMessage::is_private));
+        assert_eq!(after.messages[0].body, "Can this happen?");
+        let run = after.messages[1].run.as_ref().unwrap();
+        assert_eq!(run.purpose, RunPurpose::Question);
+        assert_eq!(run.status, RunStatus::Completed);
+        let prompt = run.prompt_snapshot.as_ref().unwrap();
+        assert!(!prompt.contains("old draft"));
+        assert_eq!(prompt.matches("Can this happen?").count(), 1);
+        assert!(drafts_to_post(&ctx, &item.id).await.is_empty());
+        let events: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        let settled_pos = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    Event::QuestionSent {
+                        item_id,
+                        token: 2,
+                        result: Ok(()),
+                    } if item_id == &item.id
+                )
+            })
+            .expect("question settlement sent");
+        let first_threads_pos = events
+            .iter()
+            .position(|event| matches!(event, Event::CommentThreads { .. }))
+            .expect("updated threads sent");
+        assert!(
+            settled_pos < first_threads_pos,
+            "composer settles before the replaced draft leaves the thread"
+        );
+        let updates: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::CommentThreads { threads, .. } => Some(threads),
+                _ => None,
+            })
+            .collect();
+        assert!(!updates.is_empty());
+        assert!(updates.iter().flatten().all(|t| !t.has_github_message()));
     }
 
     #[tokio::test]
