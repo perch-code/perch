@@ -87,6 +87,12 @@ main { background: transparent; }
 .sl-markdown-content tbody tr:nth-child(odd) { background: var(--code-surface); }
 .sl-markdown-content th:first-child, .sl-markdown-content td:first-child { padding-left: .6rem; }
 .plate-frame { margin-block: 1.5rem; }
+.plate-frame a { display: block; width: fit-content; max-width: 100%; }
+.plate-frame .plate-dark { display: none; }
+@media (prefers-color-scheme: dark) {
+  .plate-frame .plate-light { display: none; }
+  .plate-frame .plate-dark { display: block; }
+}
 .plate-frame img { max-width: 100%; height: auto; border-radius: 5px; box-shadow: 0 0 0 1px var(--rule), 0 10px 24px -19px var(--ink); }
 .starlight-aside {
   --sl-color-asides-text-accent: var(--ink);

@@ -18,7 +18,7 @@ const captures = import.meta.glob<ImageMetadata>('../../img/**/*-{light,dark}.{p
     if (!image) throw new Error(`Missing ${theme} screenshot for ${name}`);
     // The captures are at 2x. Link to the original for small details.
     return (
-      <a class={theme === 'light' ? 'dark:sl-hidden' : 'light:sl-hidden'} href={image.src}>
+      <a class={`plate-${theme}`} href={image.src}>
         <img src={image.src} width={Math.round(image.width / 2)} height={Math.round(image.height / 2)} alt={alt} loading="lazy" />
       </a>
     );
