@@ -3,8 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#faf8f1" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#19241f" media="(prefers-color-scheme: dark)">
+<link rel="preload" href="../fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../fonts/newsreader.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../fonts/newsreader-italic.woff2" as="font" type="font/woff2" crossorigin>
 <title>Authentication · Perch Field Guide</title>
 <meta name="description" content="Connect an account on the machine running Perch’s engine. Choose where Perch gets the credentials for each forge.">
 <link rel="canonical" href="https://perch.chat/guide/authentication.html">
@@ -24,8 +28,19 @@
 <meta name="twitter:image" content="https://perch.chat/img/social/guide/authentication.png">
 <meta name="twitter:image:alt" content="Field Guide cover with the Perch wren and the title “Authentication”.">
 <link rel="icon" href="../img/wren-ink.svg?v=5" type="image/svg+xml" sizes="any">
-<link rel="stylesheet" href="../site.css?v=45">
+<link rel="stylesheet" href="../site.css?v=46">
 <link rel="stylesheet" href="../guide.css?v=4">
+<script>
+  // WebKit can still swap optional fonts after paint. Choose once for this page.
+  const webFonts = [...document.fonts].filter(face => face.display === "optional");
+  Promise.allSettled(webFonts.map(face => face.load()));
+  requestAnimationFrame(() => {
+    if (webFonts.some(face => face.status !== "loaded")) {
+      document.documentElement.classList.add("system-fonts");
+    }
+  });
+</script>
+<script defer src="../site.js?v=16"></script>
 </head>
 <body class="guide-page">
 <a class="skip-link" href="#main-content">Skip to content</a>
@@ -42,13 +57,32 @@
       <a class="nav-github" href="https://github.com/perch-code/perch" aria-label="GitHub" title="Perch on GitHub">
         <img class="icon" src="../img/github.svg" alt="">
       </a>
+      <form class="header-search" action="../guide/index.html" role="search" aria-label="Site header">
+        <button class="submit-query" type="submit" aria-label="Submit search" title="Search" hidden>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></svg>
+        </button>
+        <input id="header-query" type="search" name="q" aria-label="Search the guide" placeholder="Search the guide" enterkeyhint="search" required hidden>
+        <button type="button" class="search-toggle" aria-label="Search guide" title="Search guide" aria-expanded="false" aria-controls="header-query" aria-keyshortcuts="Meta+K Control+K /">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <g class="magnifier"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></g>
+            <path class="close-search" d="m6 6 12 12M18 6 6 18"/>
+          </svg>
+        </button>
+      </form>
     </nav>
   </div>
 </header>
 
 <main id="main-content">
   <div class="wrap guide-layout">
-    <details class="toc" open><summary>Guide contents</summary><nav aria-label="Guide contents">
+    <details class="toc" open><summary>Guide contents</summary>
+<script>
+  const toc = document.currentScript.parentElement;
+  const narrow = matchMedia("(max-width: 58rem)");
+  toc.open = !narrow.matches;
+  narrow.addEventListener("change", () => { toc.open = !narrow.matches; });
+</script>
+<nav aria-label="Guide contents">
 <h2>Get set up</h2><ul>
 <li><a href="install.html">Install Perch</a></li>
 <li><a href="authentication.html" aria-current="page">Authentication</a></li>
@@ -143,6 +177,28 @@
     </div>
   </div>
 </footer>
-<script src="../site.js?v=15"></script>
-<script src="heading-links.js"></script>
+<script>
+for (const heading of document.querySelectorAll(".chapter-head h1[id], .prose :is(h2, h3, h4)[id]")) {
+  const link = document.createElement("a");
+  link.className = "heading-link";
+  link.href = "#" + heading.id;
+  link.textContent = "#";
+  link.title = "Copy link to this heading";
+  link.setAttribute("aria-label", "Copy link to " + heading.textContent.trim());
+  heading.append(link);
+
+  let resetTimer;
+  link.addEventListener("click", async (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    try {
+      await navigator.clipboard.writeText(link.href);
+      link.textContent = "✓";
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => { link.textContent = "#"; }, 1800);
+    } catch {
+      // The native link still opens the fragment and supports Copy Link Address.
+    }
+  });
+}
+</script>
 </body></html>

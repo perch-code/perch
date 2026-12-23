@@ -3,14 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#faf8f1" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#19241f" media="(prefers-color-scheme: dark)">
+<link rel="preload" href="${prefix}fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="${prefix}fonts/newsreader.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="${prefix}fonts/newsreader-italic.woff2" as="font" type="font/woff2" crossorigin>
 <title>$title</title>
 <meta name="description" content="$description">
 $social$site_name
 <link rel="icon" href="${prefix}img/wren-ink.svg?v=5" type="image/svg+xml" sizes="any">
-<link rel="stylesheet" href="${prefix}site.css?v=45">
+<link rel="stylesheet" href="${prefix}site.css?v=46">
 $page_css
+<script>
+  // WebKit can still swap optional fonts after paint. Choose once for this page.
+  const webFonts = [...document.fonts].filter(face => face.display === "optional");
+  Promise.allSettled(webFonts.map(face => face.load()));
+  requestAnimationFrame(() => {
+    if (webFonts.some(face => face.status !== "loaded")) {
+      document.documentElement.classList.add("system-fonts");
+    }
+  });
+</script>
+<script defer src="${prefix}site.js?v=16"></script>
 </head>
 <body class="$page_class">
 <a class="skip-link" href="#main-content">Skip to content</a>
@@ -27,6 +42,18 @@ $page_css
       <a class="nav-github" href="https://github.com/perch-code/perch" aria-label="GitHub" title="Perch on GitHub">
         <img class="icon" src="${prefix}img/github.svg" alt="">
       </a>
+      <form class="header-search" action="${prefix}guide/index.html" role="search" aria-label="Site header">
+        <button class="submit-query" type="submit" aria-label="Submit search" title="Search" hidden>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></svg>
+        </button>
+        <input id="header-query" type="search" name="q" aria-label="Search the guide" placeholder="Search the guide" enterkeyhint="search" required hidden>
+        <button type="button" class="search-toggle" aria-label="Search guide" title="Search guide" aria-expanded="false" aria-controls="header-query" aria-keyshortcuts="Meta+K Control+K /">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <g class="magnifier"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></g>
+            <path class="close-search" d="m6 6 12 12M18 6 6 18"/>
+          </svg>
+        </button>
+      </form>
     </nav>
   </div>
 </header>
@@ -48,6 +75,5 @@ $content
     </div>
   </div>
 </footer>
-<script src="${prefix}site.js?v=15"></script>
 $page_scripts
 </body></html>

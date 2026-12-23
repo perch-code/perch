@@ -27,15 +27,6 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   });
 }
 
-// Guide sidebar is collapsible on narrow screens and open on desktop.
-const toc = document.querySelector("details.toc");
-if (toc) {
-  const wide = matchMedia("(min-width: 58.01rem)");
-  const sync = () => (toc.open = wide.matches);
-  wide.addEventListener("change", sync);
-  sync();
-}
-
 // Match the browser's surrounding canvas to the footer as it comes into view.
 const footer = document.querySelector(".foot");
 if (footer && "IntersectionObserver" in window) {
@@ -61,23 +52,7 @@ if (footer && "IntersectionObserver" in window) {
 
 // Search from any page using the guide's existing GET endpoint.
 const headerNav = document.querySelector('.bar nav');
-const headerSearch = document.createElement("form");
-headerSearch.className = "header-search";
-headerSearch.action = headerNav.querySelector(".nav-guide").href;
-headerSearch.setAttribute("role", "search");
-headerSearch.setAttribute("aria-label", "Site header");
-headerSearch.innerHTML = `
-  <button class="submit-query" type="submit" aria-label="Submit search" title="Search" hidden>
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></svg>
-  </button>
-  <input id="header-query" type="search" name="q" aria-label="Search the guide" placeholder="Search the guide" enterkeyhint="search" required hidden>
-  <button type="button" class="search-toggle" aria-label="Search guide" title="Search guide" aria-expanded="false" aria-controls="header-query" aria-keyshortcuts="Meta+K Control+K /">
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-      <g class="magnifier"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></g>
-      <path class="close-search" d="m6 6 12 12M18 6 6 18"/>
-    </svg>
-  </button>`;
-headerNav.append(headerSearch);
+const headerSearch = headerNav.querySelector(".header-search");
 const toggleSearch = headerSearch.querySelector(".search-toggle");
 const headerQuery = headerSearch.elements.q;
 const submitQuery = headerSearch.querySelector(".submit-query");

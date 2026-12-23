@@ -1,19 +1,32 @@
 @font-face {
-  font-family: "Newsreader"; font-weight: 200 800; font-display: swap;
+  font-family: "Newsreader"; font-weight: 400 600; font-display: optional;
   src: url(fonts/newsreader.woff2) format("woff2");
 }
 @font-face {
-  font-family: "Newsreader"; font-weight: 200 800; font-style: italic; font-display: swap;
+  font-family: "Newsreader"; font-weight: 400 420; font-style: italic; font-display: optional;
   src: url(fonts/newsreader-italic.woff2) format("woff2");
 }
 @font-face {
-  font-family: "Hanken Grotesk"; font-weight: 100 900; font-display: swap;
+  font-family: "Hanken Grotesk"; font-weight: 400 700; font-display: optional;
   src: url(fonts/hanken-grotesk.woff2) format("woff2");
 }
+/* Keep the same line breaks when the wider Linux system fonts stand in. */
+@font-face {
+  font-family: "Display fallback"; src: local("DejaVu Serif"); size-adjust: 86%;
+}
+@font-face {
+  font-family: "Body fallback"; src: local("DejaVu Sans"); size-adjust: 90%;
+}
+@font-face {
+  font-family: "Body fallback"; font-weight: 600; size-adjust: 80%;
+  src: local("DejaVuSans-Bold"), local("DejaVu Sans Bold"), local("DejaVu Sans");
+}
 :root {
-  --body: "Hanken Grotesk", "Segoe UI", system-ui, sans-serif;
+  --system-body: "Segoe UI", Arial, "Body fallback", system-ui, sans-serif;
+  --system-display: Georgia, "Times New Roman", "Display fallback", serif;
+  --body: "Hanken Grotesk", var(--system-body);
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
-  --display: "Newsreader", Georgia, serif;
+  --display: "Newsreader", var(--system-display);
   --gutter: clamp(1.25rem, 6vw, 5rem);
   --wide: 83rem;
   --paper: #faf8f1;
@@ -26,6 +39,10 @@
   --band-deep: #17352c;
   --code-surface: color-mix(in srgb, var(--ink) 7%, var(--paper));
   color-scheme: light dark;
+}
+:root.system-fonts {
+  --body: var(--system-body);
+  --display: var(--system-display);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -86,6 +103,9 @@ kbd {
 }
 
 .header-search { display: flex; align-items: center; margin: 0; }
+@media (scripting: none) {
+  .header-search { display: none; }
+}
 @media (min-width: 48.01rem) {
   nav:not(.search-open) :is(.nav-github, .header-search) { margin-inline: max(-.75rem, -1vw); }
 }

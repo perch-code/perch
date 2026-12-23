@@ -839,9 +839,12 @@ def render_page(
     contents = path == "guide/index.html"
     prefix = "../" if guide else ""
     stylesheet = "guide.css?v=4" if guide else "tour.css?v=4"
-    scripts = '<script src="heading-links.js"></script>' if guide else '<script src="tour.js?v=9"></script>'
     if contents:
-        scripts = '<script src="search-index.js"></script>\n<script src="search.js"></script>'
+        scripts = '<script defer src="search-index.js"></script>\n<script defer src="search.js"></script>'
+    else:
+        # Initialize controls that affect layout without waiting for a script request.
+        controls = GUIDE / "heading-links.js" if guide else WEBSITE / "tour.js"
+        scripts = f"<script>\n{controls.read_text()}</script>"
     current = ""
     if guide:
         current = ' aria-current="page"' if contents else ' aria-current="location"'
@@ -863,7 +866,15 @@ def render_page(
 
 
 def build_toc_html(current_slug: str) -> str:
-    lines = ['<details class="toc" open><summary>Guide contents</summary><nav aria-label="Guide contents">']
+    # Choose the initial state before the list can push the chapter off screen.
+    lines = ['''<details class="toc" open><summary>Guide contents</summary>
+<script>
+  const toc = document.currentScript.parentElement;
+  const narrow = matchMedia("(max-width: 58rem)");
+  toc.open = !narrow.matches;
+  narrow.addEventListener("change", () => { toc.open = !narrow.matches; });
+</script>
+<nav aria-label="Guide contents">''']
     for part in PARTS:
         lines.append(f'<h2>{html.escape(part["title"])}</h2><ul>')
         for page in part["pages"]:
