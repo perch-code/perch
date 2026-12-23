@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from string import Template
 
-from build_guide import HOME_CARD_DESCRIPTION, HOME_CARD_TITLE, PARTS, TEMPLATES, WEBSITE
+from build_guide import HOME_INTRO, HOME_HEADING_HTML, PARTS, TEMPLATES, WEBSITE
 
 
 def book(title: str = "", section: str = "") -> str:
@@ -28,10 +28,10 @@ def main() -> None:
     parser.add_argument("--chrome", default="chromium", help="Chromium or Chrome executable")
     args = parser.parse_args()
     template = Template((TEMPLATES / "social-card.tmpl").read_text())
-    cover = f"""<div class="brand"><img src="img/wren.svg" alt="">Perch</div>
-      <div class="home-copy"><h1>{html.escape(HOME_CARD_TITLE)}</h1>
-      <p>{html.escape(HOME_CARD_DESCRIPTION)}</p></div>
-      <img class="screen" src="img/tour/overview-light.webp" alt="">"""
+    cover = f"""<div class="brand"><img src="img/wren-ink.svg" alt="">Perch</div>
+      <div class="home-copy"><h1>{HOME_HEADING_HTML}</h1>
+      <p>{html.escape(HOME_INTRO)}</p></div>
+      <img class="branch" src="img/wren-pine.webp" alt="">"""
     cards = [("index", "home", cover), ("guide/index", "guide", book())]
     for part in PARTS:
         for page in part["pages"]:

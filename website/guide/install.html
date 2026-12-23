@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#faf1d8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#24231f" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#faf8f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#19241f" media="(prefers-color-scheme: dark)">
 <title>Install Perch · Perch Field Guide</title>
 <meta name="description" content="Install the desktop app, connect a GitHub, GitLab, or Bitbucket account, and open a repository.">
 <link rel="canonical" href="https://perch.chat/guide/install.html">
@@ -23,25 +23,25 @@
 <meta name="twitter:description" content="Install the desktop app, connect a GitHub, GitLab, or Bitbucket account, and open a repository.">
 <meta name="twitter:image" content="https://perch.chat/img/social/guide/install.png">
 <meta name="twitter:image:alt" content="Field Guide cover with the Perch wren and the title “Install Perch”.">
-<link rel="icon" href="../img/wren-ink.svg?v=4" type="image/svg+xml" sizes="any">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Hanken+Grotesk:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="../site.css?v=40">
-<link rel="stylesheet" href="../guide.css?v=2">
+<link rel="icon" href="../img/wren-ink.svg?v=5" type="image/svg+xml" sizes="any">
+<link rel="stylesheet" href="../site.css?v=45">
+<link rel="stylesheet" href="../guide.css?v=4">
 </head>
 <body class="guide-page">
 <a class="skip-link" href="#main-content">Skip to content</a>
 
 <header class="bar">
   <div class="wrap">
-    <a class="brand" href="../index.html"><img src="../img/wren-ink.svg?v=4" alt="">Perch</a>
+    <a class="brand" href="../index.html"><img src="../img/wren-ink.svg?v=5" alt="">Perch</a>
     <nav aria-label="Main">
-      <a class="nav-guide" aria-current="location" href="../guide/index.html" aria-label="Field guide" title="Field guide"></a>
-      <a class="nav-download" href="#footer-install" aria-label="Install Perch" title="Install Perch">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+      <a class="nav-features" href="../index.html#features">Features</a>
+      <a class="nav-guide" aria-current="location" href="../guide/index.html" aria-label="Field Guide">
+        <img class="icon" src="../img/book.svg" alt="">
+        <span>Field Guide</span>
       </a>
-      <a class="nav-github" href="https://github.com/perch-code/perch"><span>GitHub</span></a>
+      <a class="nav-github" href="https://github.com/perch-code/perch" aria-label="GitHub" title="Perch on GitHub">
+        <img class="icon" src="../img/github.svg" alt="">
+      </a>
     </nav>
   </div>
 </header>
@@ -82,13 +82,33 @@
         <p class="lede">Install the desktop app, connect a GitHub, GitLab, or Bitbucket account, and open a repository.</p>
       </header>
       <article class="prose">
-<p class="note"><b>Using SSH?</b><a href="#install">Install Perch</a> on your desktop, then <a href="remote-engine.html#setting-up-a-host">set up the host</a> where your code lives.</p>
-
-<h2 id="install">1. Install Perch</h2>
-<p>Perch runs on macOS (Apple Silicon or Intel) and Linux (<code>x86_64</code> or <code>arm64</code> with glibc 2.35+, GTK 3, and ALSA). Install Git, then run the installer.</p>
-<pre><code>curl -fsSL https://perch.chat/install.sh | sh</code></pre>
-<p>On macOS, the installer puts the signed and notarized <code>Perch.app</code> in <code>/Applications</code>. On Linux, it installs Perch in <code>~/.local/share/perch</code>. Both create a launcher at <code>~/.local/bin/perch</code>. Set <code>PERCH_NO_MODIFY_PATH=1</code> if you manage your shell’s <code>PATH</code> yourself.</p>
-<p>You can also download the archive for your platform from <a href="https://github.com/perch-code/perch/releases/latest">Releases</a>.</p>
+<h2 id="install">1. Get the desktop app</h2>
+<p>Install Git, then run this command in your terminal or download an archive below.</p>
+<div class="cmd">
+  <pre id="guide-install-cmd"><code>curl -fsSL https://perch.chat/install.sh | sh</code></pre>
+  <button type="button" data-copy="guide-install-cmd" aria-label="Copy install command" title="Copy install command">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <g class="copy-icon"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></g>
+      <path class="copied-icon" d="m4 12 5 5L20 6"/>
+    </svg>
+  </button>
+</div>
+<span class="copy-status" role="status"></span>
+<dl class="downloads">
+  <div>
+    <dt>macOS</dt>
+    <dd><a href="https://github.com/perch-code/perch/releases/latest/download/Perch-macos-arm64.tar.gz" aria-label="Download for macOS, Apple silicon">Apple silicon</a></dd>
+    <dd><a href="https://github.com/perch-code/perch/releases/latest/download/Perch-macos-x86_64.tar.gz" aria-label="Download for macOS, Intel">Intel</a></dd>
+  </div>
+  <div>
+    <dt>Linux</dt>
+    <dd><a href="https://github.com/perch-code/perch/releases/latest/download/Perch-linux-x86_64.tar.gz" aria-label="Download for Linux, x86_64">x86_64</a></dd>
+    <dd><a href="https://github.com/perch-code/perch/releases/latest/download/Perch-linux-arm64.tar.gz" aria-label="Download for Linux, ARM64">ARM64</a></dd>
+  </div>
+</dl>
+<p>On macOS, the installer puts the signed and notarized <code>Perch.app</code> in <code>/Applications</code>. On Linux, it installs Perch in <code>~/.local/share/perch</code>. Linux requires glibc 2.35 or later, GTK 3, and ALSA.</p>
+<p>Both installers create a launcher at <code>~/.local/bin/perch</code>. Set <code>PERCH_NO_MODIFY_PATH=1</code> if you manage your shell’s <code>PATH</code> yourself.</p>
+<p class="note"><b>Using SSH?</b> Install Perch on your desktop, then <a href="remote-engine.html#setting-up-a-host">set up the host</a> where your code lives.</p>
 
 <h2 id="sign-in">2. Connect your forge account</h2>
 <p>Launch Perch from Applications on macOS or run <code>perch</code> on Linux. If no account is signed in yet, Perch shows CLI sign-in commands and a <b>Source forge settings…</b> button.</p>
@@ -146,7 +166,7 @@
     <div class="closing-spread">
       <section class="install" id="footer-install" aria-labelledby="install-title">
         <h2 id="install-title">Install <em>Perch</em></h2>
-        <p>For macOS and Linux.</p>
+        <p>Run this command in your terminal on macOS or Linux.</p>
         <div class="cmd">
           <pre id="install-cmd"><code>curl -fsSL https://perch.chat/install.sh | sh</code></pre>
           <button type="button" data-copy="install-cmd" aria-label="Copy install command" title="Copy install command">
@@ -157,6 +177,7 @@
           </button>
         </div>
         <span class="copy-status" role="status"></span>
+        <p class="install-links"><a href="../guide/install.html">Setup instructions</a> · <a href="https://github.com/perch-code/perch/releases/latest">Download a release ↗</a></p>
       </section>
       <a id="field-guide" class="guide-cover" href="../guide/index.html">
         <span class="cover-title">The Perch <em>Field Guide</em></span>
@@ -165,6 +186,6 @@
     </div>
   </div>
 </footer>
-<script src="../site.js?v=13"></script>
+<script src="../site.js?v=15"></script>
 <script src="heading-links.js"></script>
 </body></html>

@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="200 210 950 810">
   <title>Perch</title>
   <style>
-    :root { color: #000; }
+    :root { color: #1a332a; }
     @media (prefers-color-scheme: dark) {
-      :root { color: #e5e0d6; }
+      :root { color: #f5efdf; }
     }
   </style>
   <g fill="currentColor" transform="translate(640 640) scale(1.1577889447) translate(-627.5 -628)">

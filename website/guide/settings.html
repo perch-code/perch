@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#faf1d8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#24231f" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#faf8f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#19241f" media="(prefers-color-scheme: dark)">
 <title>Settings window · Perch Field Guide</title>
 <meta name="description" content="Change preferences for your desktop or the machine running your agents. Settings shows which changes need a restart.">
 <link rel="canonical" href="https://perch.chat/guide/settings.html">
@@ -23,25 +23,25 @@
 <meta name="twitter:description" content="Change preferences for your desktop or the machine running your agents. Settings shows which changes need a restart.">
 <meta name="twitter:image" content="https://perch.chat/img/social/guide/settings.png">
 <meta name="twitter:image:alt" content="Field Guide cover with the Perch wren and the title “Settings window”.">
-<link rel="icon" href="../img/wren-ink.svg?v=4" type="image/svg+xml" sizes="any">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Hanken+Grotesk:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="../site.css?v=40">
-<link rel="stylesheet" href="../guide.css?v=2">
+<link rel="icon" href="../img/wren-ink.svg?v=5" type="image/svg+xml" sizes="any">
+<link rel="stylesheet" href="../site.css?v=45">
+<link rel="stylesheet" href="../guide.css?v=4">
 </head>
 <body class="guide-page">
 <a class="skip-link" href="#main-content">Skip to content</a>
 
 <header class="bar">
   <div class="wrap">
-    <a class="brand" href="../index.html"><img src="../img/wren-ink.svg?v=4" alt="">Perch</a>
+    <a class="brand" href="../index.html"><img src="../img/wren-ink.svg?v=5" alt="">Perch</a>
     <nav aria-label="Main">
-      <a class="nav-guide" aria-current="location" href="../guide/index.html" aria-label="Field guide" title="Field guide"></a>
-      <a class="nav-download" href="#footer-install" aria-label="Install Perch" title="Install Perch">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+      <a class="nav-features" href="../index.html#features">Features</a>
+      <a class="nav-guide" aria-current="location" href="../guide/index.html" aria-label="Field Guide">
+        <img class="icon" src="../img/book.svg" alt="">
+        <span>Field Guide</span>
       </a>
-      <a class="nav-github" href="https://github.com/perch-code/perch"><span>GitHub</span></a>
+      <a class="nav-github" href="https://github.com/perch-code/perch" aria-label="GitHub" title="Perch on GitHub">
+        <img class="icon" src="../img/github.svg" alt="">
+      </a>
     </nav>
   </div>
 </header>
@@ -109,7 +109,7 @@
     <div class="closing-spread">
       <section class="install" id="footer-install" aria-labelledby="install-title">
         <h2 id="install-title">Install <em>Perch</em></h2>
-        <p>For macOS and Linux.</p>
+        <p>Run this command in your terminal on macOS or Linux.</p>
         <div class="cmd">
           <pre id="install-cmd"><code>curl -fsSL https://perch.chat/install.sh | sh</code></pre>
           <button type="button" data-copy="install-cmd" aria-label="Copy install command" title="Copy install command">
@@ -120,6 +120,7 @@
           </button>
         </div>
         <span class="copy-status" role="status"></span>
+        <p class="install-links"><a href="../guide/install.html">Setup instructions</a> · <a href="https://github.com/perch-code/perch/releases/latest">Download a release ↗</a></p>
       </section>
       <a id="field-guide" class="guide-cover" href="../guide/index.html">
         <span class="cover-title">The Perch <em>Field Guide</em></span>
@@ -128,6 +129,6 @@
     </div>
   </div>
 </footer>
-<script src="../site.js?v=13"></script>
+<script src="../site.js?v=15"></script>
 <script src="heading-links.js"></script>
 </body></html>

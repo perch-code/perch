@@ -13,6 +13,7 @@ import pathlib
 import re
 import struct
 from string import Template
+from textwrap import indent
 from xml.etree import ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -23,8 +24,9 @@ TEMPLATES = WEBSITE / "templates"
 PUBLIC_ORIGIN = "https://perch.chat"
 HOME_TITLE = "Perch — Review pull requests and merge requests with coding agents"
 HOME_DESCRIPTION = "Review changes on GitHub, GitLab, and Bitbucket, explore the code, and work with coding agents in one native app for macOS and Linux."
-HOME_CARD_TITLE = "Agent PRs suck."
-HOME_CARD_DESCRIPTION = "Review GitHub and Bitbucket pull requests or GitLab merge requests with your team and coding agents."
+HOME_HEADLINE = ("Code review,", "in context.")
+HOME_HEADING_HTML = f"{html.escape(HOME_HEADLINE[0])}<br><em>{html.escape(HOME_HEADLINE[1])}</em>"
+HOME_INTRO = "Perch brings pull requests, code navigation, and coding agents together in one native app for macOS and Linux."
 GUIDE_TITLE = "The Perch Field Guide"
 DOC_ANCHOR = re.compile(r'^<a id="([a-z0-9_-]+)"></a>$', re.MULTILINE)
 
@@ -810,8 +812,8 @@ def social_metadata(path: str, title: str, description: str) -> str:
     if not (WEBSITE / image).is_file():
         raise FileNotFoundError(f"Missing {image}. Run website/build_social_cards.py to generate it.")
     if path == "index.html":
-        title, description = HOME_CARD_TITLE, HOME_CARD_DESCRIPTION
-        image_alt = f"{title} {description} Beside the text, Perch shows a pull request in Warm Linen."
+        title, description = " ".join(HOME_HEADLINE), HOME_INTRO
+        image_alt = f"{title} {description} A wren perches on a pine branch against a pattern of tree rings."
     else:
         image_alt = f"Field Guide cover with the Perch wren and the title “{title.removesuffix(' · Perch Field Guide')}”."
     template = Template((TEMPLATES / "social.tmpl").read_text())
@@ -824,14 +826,20 @@ def social_metadata(path: str, title: str, description: str) -> str:
     ).strip()
 
 
+def install_command(command_id: str, spaces: int) -> str:
+    template = Template((TEMPLATES / "command.inc").read_text())
+    command = template.substitute(command_id=command_id, install_url=f"{PUBLIC_ORIGIN}/install.sh")
+    return indent(command, " " * spaces).strip()
+
+
 def render_page(
     shell: Template, *, path: str, title: str, description: str, content: str,
 ) -> str:
     guide = path.startswith("guide/")
     contents = path == "guide/index.html"
     prefix = "../" if guide else ""
-    stylesheet = "guide.css?v=2" if guide else "tour.css?v=1"
-    scripts = '<script src="heading-links.js"></script>' if guide else '<script src="tour.js?v=6"></script>'
+    stylesheet = "guide.css?v=4" if guide else "tour.css?v=4"
+    scripts = '<script src="heading-links.js"></script>' if guide else '<script src="tour.js?v=9"></script>'
     if contents:
         scripts = '<script src="search-index.js"></script>\n<script src="search.js"></script>'
     current = ""
@@ -845,9 +853,10 @@ def render_page(
         title=html.escape(title), description=html.escape(description, quote=True),
         social=social_metadata(path, title, description),
         site_name=site_name,
-        prefix=prefix, page_class="guide-page" if guide else "tour-page",
+        prefix=prefix, home="../index.html" if guide else "",
+        page_class="guide-page" if guide else "tour-page",
         guide_current=current, install_id="footer-install" if guide else "install",
-        install_url=f"{PUBLIC_ORIGIN}/install.sh",
+        command=install_command("install-cmd", 8),
         page_css=f'<link rel="stylesheet" href="{prefix}{stylesheet}">',
         content=content.strip(), page_scripts=scripts,
     )
@@ -1010,6 +1019,8 @@ def main() -> None:
         slug = page["slug"]
         if page.get("handwritten"):
             body_html = (TEMPLATES / "chapters" / f"{slug}.inc").read_text().strip()
+            if slug == "install":
+                body_html = body_html.replace("$install_command", install_command("guide-install-cmd", 0))
         else:
             body_html = render_markdown(page_markdowns[slug], page, anchor_map)
         content = wrap_guide_page(part_title, page, body_html, build_pager_html(flat_pages, idx))
@@ -1025,7 +1036,9 @@ def main() -> None:
     ))
     (WEBSITE / "index.html").write_text(render_page(
         shell, path="index.html", title=HOME_TITLE, description=HOME_DESCRIPTION,
-        content=(TEMPLATES / "tour.inc").read_text(),
+        content=Template((TEMPLATES / "tour.inc").read_text()).substitute(
+            heading=HOME_HEADING_HTML, intro=html.escape(HOME_INTRO),
+        ),
     ))
     redirect = Template((TEMPLATES / "redirect.tmpl").read_text())
     (WEBSITE / "field-notes.html").write_text(redirect.substitute(

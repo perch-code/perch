@@ -1,10 +1,21 @@
-<p class="note"><b>Using SSH?</b><a href="#install">Install Perch</a> on your desktop, then <a href="remote-engine.html#setting-up-a-host">set up the host</a> where your code lives.</p>
-
-<h2 id="install">1. Install Perch</h2>
-<p>Perch runs on macOS (Apple Silicon or Intel) and Linux (<code>x86_64</code> or <code>arm64</code> with glibc 2.35+, GTK 3, and ALSA). Install Git, then run the installer.</p>
-<pre><code>curl -fsSL https://perch.chat/install.sh | sh</code></pre>
-<p>On macOS, the installer puts the signed and notarized <code>Perch.app</code> in <code>/Applications</code>. On Linux, it installs Perch in <code>~/.local/share/perch</code>. Both create a launcher at <code>~/.local/bin/perch</code>. Set <code>PERCH_NO_MODIFY_PATH=1</code> if you manage your shell’s <code>PATH</code> yourself.</p>
-<p>You can also download the archive for your platform from <a href="https://github.com/perch-code/perch/releases/latest">Releases</a>.</p>
+<h2 id="install">1. Get the desktop app</h2>
+<p>Install Git, then run this command in your terminal or download an archive below.</p>
+$install_command
+<dl class="downloads">
+  <div>
+    <dt>macOS</dt>
+    <dd><a href="https://github.com/perch-code/perch/releases/latest/download/Perch-macos-arm64.tar.gz" aria-label="Download for macOS, Apple silicon">Apple silicon</a></dd>
+    <dd><a href="https://github.com/perch-code/perch/releases/latest/download/Perch-macos-x86_64.tar.gz" aria-label="Download for macOS, Intel">Intel</a></dd>
+  </div>
+  <div>
+    <dt>Linux</dt>
+    <dd><a href="https://github.com/perch-code/perch/releases/latest/download/Perch-linux-x86_64.tar.gz" aria-label="Download for Linux, x86_64">x86_64</a></dd>
+    <dd><a href="https://github.com/perch-code/perch/releases/latest/download/Perch-linux-arm64.tar.gz" aria-label="Download for Linux, ARM64">ARM64</a></dd>
+  </div>
+</dl>
+<p>On macOS, the installer puts the signed and notarized <code>Perch.app</code> in <code>/Applications</code>. On Linux, it installs Perch in <code>~/.local/share/perch</code>. Linux requires glibc 2.35 or later, GTK 3, and ALSA.</p>
+<p>Both installers create a launcher at <code>~/.local/bin/perch</code>. Set <code>PERCH_NO_MODIFY_PATH=1</code> if you manage your shell’s <code>PATH</code> yourself.</p>
+<p class="note"><b>Using SSH?</b> Install Perch on your desktop, then <a href="remote-engine.html#setting-up-a-host">set up the host</a> where your code lives.</p>
 
 <h2 id="sign-in">2. Connect your forge account</h2>
 <p>Launch Perch from Applications on macOS or run <code>perch</code> on Linux. If no account is signed in yet, Perch shows CLI sign-in commands and a <b>Source forge settings…</b> button.</p>

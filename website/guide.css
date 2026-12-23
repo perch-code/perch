@@ -1,5 +1,10 @@
 /* Keep the rings in the margins of long articles and let the text lead. */
-.guide-page { --grain-strength: .16; }
+.guide-page main { position: relative; isolation: isolate; }
+.guide-page main::before {
+  content: ""; position: absolute; z-index: -1; inset: 0;
+  background: url(img/end-grain.svg) right top / max(60vw, 45rem) auto no-repeat;
+  mask-image: radial-gradient(ellipse 55% 32rem at 88% 14rem, black, transparent 78%); opacity: .12;
+}
 .guide-index, .guide-layout {
   display: grid;
   align-items: start;
@@ -8,10 +13,10 @@
 }
 .guide-index { grid-template-columns: minmax(16rem, .8fr) minmax(0, 1.65fr); }
 .guide-intro h1, .chapter-head h1 {
-  font: 400 clamp(3.3rem, 5.5vw, 5.8rem)/.99 var(--display);
+  font: 400 clamp(2.8rem, 4.6vw, 4.25rem)/1.06 var(--display);
   letter-spacing: -.045em;
 }
-.guide-intro h1 em { display: block; color: var(--accent-ink); }
+.guide-intro h1 em { display: block; color: var(--mark); }
 .guide-intro p, .lede { color: var(--muted); }
 .guide-intro p { max-width: 32ch; margin-top: 1.25rem; }
 .guide-search {
@@ -32,7 +37,7 @@
 .guide-search button:hover { color: var(--mark); }
 .parts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3rem clamp(2rem, 3vw, 4rem); }
 .parts[hidden] { display: none; }
-.parts h2, #search-results h2 { font-size: clamp(2rem, 2.7vw, 2.85rem); letter-spacing: -.035em; line-height: 1.06; }
+.parts h2, #search-results h2 { font-size: clamp(1.75rem, 2.3vw, 2.25rem); letter-spacing: -.035em; line-height: 1.06; }
 .parts p { margin-top: .7rem; max-width: 33ch; color: var(--muted); }
 .parts ul, #search-results ul, .toc ul { list-style: none; padding: 0; margin: 0; }
 .parts ul { margin-top: .85rem; }
@@ -59,13 +64,13 @@
 .crumb { margin-bottom: 1.3rem; font-size: .93rem; color: var(--muted); }
 .crumb span { padding-inline: .3em; color: var(--mark); }
 .crumb a { color: inherit; }
-.chapter-head h1 { font-size: clamp(2.85rem, 4.8vw, 4.65rem); text-wrap: initial; }
+.chapter-head h1 { font-size: clamp(2.4rem, 4vw, 3.85rem); text-wrap: initial; }
 .lede { margin-top: 1rem; font-size: clamp(1.1rem, 1.55vw, 1.28rem); line-height: 1.5; max-width: 57ch; }
 
 .prose { margin-top: clamp(2.5rem, 4vw, 4rem); overflow-wrap: anywhere; }
 .prose > * { margin: 0; }
 .prose > * + * { margin-top: 1rem; }
-.prose h2 { margin-top: 2.9rem; font-size: clamp(2rem, 2.8vw, 2.7rem); line-height: 1.12; letter-spacing: -.03em; text-wrap: initial; }
+.prose h2 { margin-top: 2.9rem; font-size: clamp(1.8rem, 2.5vw, 2.35rem); line-height: 1.12; letter-spacing: -.03em; text-wrap: initial; }
 .prose h3 { margin-top: 1.9rem; font: 600 1.15rem/1.35 var(--body); text-wrap: initial; }
 .prose h4 { margin-top: 1.5rem; }
 .heading-link {
@@ -81,8 +86,17 @@
 .prose ul, .prose ol { padding-inline-start: 1.35rem; }
 .prose li + li { margin-top: .45rem; }
 .prose li::marker { color: var(--mark); }
-.prose pre { max-width: 100%; padding: 1rem 1.2rem; overflow: auto; background: var(--band-deep); color: var(--cream); border-radius: 5px; font-size: .875rem; line-height: 1.55; }
+.prose > pre { max-width: 100%; padding: 1rem 1.2rem; overflow: auto; background: var(--band-deep); color: var(--cream); border-radius: 5px; font-size: .875rem; line-height: 1.55; }
 .prose pre code { padding: 0; background: transparent; font-size: inherit; }
+.prose .cmd { width: 100%; }
+.downloads { margin-top: .5rem; }
+.downloads div {
+  display: grid; align-items: center; grid-template-columns: 1fr auto 4em;
+  gap: clamp(.75rem, 3vw, 2rem); border-bottom: 1px solid var(--rule);
+}
+.downloads dt { font-weight: 600; }
+.downloads dd { margin: 0; text-align: right; }
+.downloads a { display: inline-block; padding-block: .55rem; font-weight: 550; color: var(--mark); }
 .table { max-width: 100%; overflow-x: auto; }
 .prose table { width: 100%; border-collapse: collapse; font-size: .95rem; overflow-wrap: normal; }
 .prose th, .prose td { text-align: start; vertical-align: top; padding: .55rem 1rem .55rem 0; }
@@ -103,7 +117,7 @@
 .next-steps b { text-decoration: underline; }
 .next-steps span { color: var(--muted); }
 .pager { display: flex; justify-content: space-between; gap: 2rem; margin-top: 3.5rem; }
-.pager a { max-width: 47%; text-decoration: none; font: 400 clamp(1.4rem, 2vw, 1.8rem)/1.15 var(--display); }
+.pager a { max-width: 47%; text-decoration: none; font: 400 clamp(1.25rem, 1.7vw, 1.55rem)/1.15 var(--display); }
 .pager a:last-child { text-align: end; }
 .pager span { display: block; color: var(--muted); margin-bottom: .35rem; font: 400 .89rem/1.4 var(--body); }
 

@@ -1,9 +1,3 @@
-// Keep the mobile scroll offset in sync with the sticky header, including its safe area.
-const siteBar = document.querySelector(".bar");
-new ResizeObserver(() => {
-  document.documentElement.style.setProperty("--mobile-header-height", siteBar.offsetHeight + "px");
-}).observe(siteBar, {box: "border-box"});
-
 // Copy buttons beside install commands.
 for (const button of document.querySelectorAll("[data-copy]")) {
   const status = button.parentElement.nextElementSibling;
@@ -52,7 +46,7 @@ if (footer && "IntersectionObserver" in window) {
   function syncTheme() {
     const atFooter = footerVisible && window.scrollY > 0;
     root.classList.toggle("at-footer", atFooter);
-    const property = atFooter ? "--band-deep" : "--band";
+    const property = atFooter ? "--band-deep" : "--paper";
     const color = getComputedStyle(root).getPropertyValue(property).trim();
     for (const meta of themeColors) {
       if (matchMedia(meta.media).matches) meta.content = color;
@@ -62,7 +56,6 @@ if (footer && "IntersectionObserver" in window) {
     footerVisible = entry.isIntersecting;
     syncTheme();
   }).observe(footer);
-  window.addEventListener("scroll", syncTheme, {passive: true});
   scheme.addEventListener("change", syncTheme);
 }
 
@@ -84,7 +77,7 @@ headerSearch.innerHTML = `
       <path class="close-search" d="m6 6 12 12M18 6 6 18"/>
     </svg>
   </button>`;
-headerNav.prepend(headerSearch);
+headerNav.append(headerSearch);
 const toggleSearch = headerSearch.querySelector(".search-toggle");
 const headerQuery = headerSearch.elements.q;
 const submitQuery = headerSearch.querySelector(".submit-query");

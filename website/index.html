@@ -3,159 +3,200 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#faf1d8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#24231f" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#faf8f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#19241f" media="(prefers-color-scheme: dark)">
 <title>Perch — Review pull requests and merge requests with coding agents</title>
 <meta name="description" content="Review changes on GitHub, GitLab, and Bitbucket, explore the code, and work with coding agents in one native app for macOS and Linux.">
 <link rel="canonical" href="https://perch.chat/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Perch">
-<meta property="og:title" content="Agent PRs suck.">
-<meta property="og:description" content="Review GitHub and Bitbucket pull requests or GitLab merge requests with your team and coding agents.">
+<meta property="og:title" content="Code review, in context.">
+<meta property="og:description" content="Perch brings pull requests, code navigation, and coding agents together in one native app for macOS and Linux.">
 <meta property="og:url" content="https://perch.chat/">
 <meta property="og:image" content="https://perch.chat/img/social/index.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Agent PRs suck. Review GitHub and Bitbucket pull requests or GitLab merge requests with your team and coding agents. Beside the text, Perch shows a pull request in Warm Linen.">
+<meta property="og:image:alt" content="Code review, in context. Perch brings pull requests, code navigation, and coding agents together in one native app for macOS and Linux. A wren perches on a pine branch against a pattern of tree rings.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Agent PRs suck.">
-<meta name="twitter:description" content="Review GitHub and Bitbucket pull requests or GitLab merge requests with your team and coding agents.">
+<meta name="twitter:title" content="Code review, in context.">
+<meta name="twitter:description" content="Perch brings pull requests, code navigation, and coding agents together in one native app for macOS and Linux.">
 <meta name="twitter:image" content="https://perch.chat/img/social/index.png">
-<meta name="twitter:image:alt" content="Agent PRs suck. Review GitHub and Bitbucket pull requests or GitLab merge requests with your team and coding agents. Beside the text, Perch shows a pull request in Warm Linen.">
+<meta name="twitter:image:alt" content="Code review, in context. Perch brings pull requests, code navigation, and coding agents together in one native app for macOS and Linux. A wren perches on a pine branch against a pattern of tree rings.">
 <script type="application/ld+json">{"@context": "https://schema.org", "@type": "WebSite", "name": "Perch", "url": "https://perch.chat/"}</script>
-<link rel="icon" href="img/wren-ink.svg?v=4" type="image/svg+xml" sizes="any">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Hanken+Grotesk:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="site.css?v=40">
-<link rel="stylesheet" href="tour.css?v=1">
+<link rel="icon" href="img/wren-ink.svg?v=5" type="image/svg+xml" sizes="any">
+<link rel="stylesheet" href="site.css?v=45">
+<link rel="stylesheet" href="tour.css?v=4">
 </head>
 <body class="tour-page">
 <a class="skip-link" href="#main-content">Skip to content</a>
 
 <header class="bar">
   <div class="wrap">
-    <a class="brand" href="index.html"><img src="img/wren-ink.svg?v=4" alt="">Perch</a>
+    <a class="brand" href="index.html"><img src="img/wren-ink.svg?v=5" alt="">Perch</a>
     <nav aria-label="Main">
-      <a class="nav-guide" href="guide/index.html" aria-label="Field guide" title="Field guide"></a>
-      <a class="nav-download" href="#install" aria-label="Install Perch" title="Install Perch">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+      <a class="nav-features" href="#features">Features</a>
+      <a class="nav-guide" href="guide/index.html" aria-label="Field Guide">
+        <img class="icon" src="img/book.svg" alt="">
+        <span>Field Guide</span>
       </a>
-      <a class="nav-github" href="https://github.com/perch-code/perch"><span>GitHub</span></a>
+      <a class="nav-github" href="https://github.com/perch-code/perch" aria-label="GitHub" title="Perch on GitHub">
+        <img class="icon" src="img/github.svg" alt="">
+      </a>
     </nav>
   </div>
 </header>
 
 <main id="main-content">
-  <section class="tour wrap" aria-label="A tour of Perch">
-    <div class="tour-stage" hidden>
-      <div class="tour-captions"></div>
-      <div class="tour-screen"><a class="tour-frame"><canvas aria-hidden="true"></canvas></a></div>
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="wrap">
+      <div class="hero-copy">
+        <h1 id="hero-title">Code review,<br><em>in context.</em></h1>
+        <p>Perch brings pull requests, code navigation, and coding agents together in one native app for macOS and Linux.</p>
+        <div class="hero-actions">
+          <a class="button primary" href="guide/install.html">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+            Install Perch
+          </a>
+          <a class="button" href="https://github.com/perch-code/perch">
+            <img class="icon" src="img/github.svg" alt="">
+            View source
+          </a>
+        </div>
+        <div class="compatibility">
+          <span>Works with</span>
+          <ul class="forges" aria-label="Supported platforms">
+            <li><img class="icon" src="img/github.svg" alt="">GitHub</li>
+            <li><img class="icon" src="img/gitlab.svg" alt="">GitLab</li>
+            <li><img class="icon" src="img/bitbucket.svg" alt="">Bitbucket</li>
+          </ul>
+        </div>
+      </div>
     </div>
-    <div class="tour-steps">
-      <article class="tour-step" id="tour-overview" data-view="overview">
-        <div class="tour-copy">
-          <div class="tour-intro">
-            <h1>Agent PRs suck. <em>Perch helps you review them.</em></h1>
-            <p>Read GitHub and Bitbucket pull requests or GitLab merge requests, follow the code, and ask an agent about a line in the diff.</p>
-            <a class="button" href="#install"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Install Perch</a>
-          </div>
-        </div>
-        <a class="tour-still" href="img/tour/overview-light.webp" aria-label="View full screenshot. Perch in Warm Linen with the GitHub inbox, an inline Rust review thread, and the file tree.">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="img/tour/overview-dark.webp">
-            <img src="img/tour/overview-light.webp" width="2760" height="1760" fetchpriority="high" alt="Perch in Warm Linen with the GitHub inbox, an inline Rust review thread, and the file tree.">
-          </picture>
-        </a>
-      </article>
-      <article class="tour-step" id="tour-thread" data-view="thread">
-        <div class="tour-copy">
-          <h2>Multiple agents, one thread</h2>
-          <p>Ask Claude about a line of code, then bring Codex, Gemini, or OpenCode into the same conversation.</p>
-        </div>
-        <a class="tour-still" href="img/tour/thread-light.webp" aria-label="View full screenshot. Two developers, Claude, and Codex discuss snapshot retention in one inline thread.">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="img/tour/thread-dark.webp">
-            <img src="img/tour/thread-light.webp" width="2760" height="1760" loading="lazy" alt="Two developers, Claude, and Codex discuss snapshot retention in one inline thread.">
-          </picture>
-        </a>
-      </article>
-      <article class="tour-step" id="tour-code" data-view="code">
-        <div class="tour-copy">
-          <h2>Browse the whole codebase</h2>
-          <p>Follow a symbol beyond the diff. Open the file tree and use call hierarchy to see who calls a function.</p>
-        </div>
-        <a class="tour-still" href="img/tour/code-light.webp" aria-label="View full screenshot. The SlateDB repository tree beside the Rust editor, with the callers of start_compaction_job open below.">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="img/tour/code-dark.webp">
-            <img src="img/tour/code-light.webp" width="2760" height="1760" loading="lazy" alt="The SlateDB repository tree beside the Rust editor, with the callers of start_compaction_job open below.">
-          </picture>
-        </a>
-      </article>
-      <article class="tour-step" id="tour-review" data-view="review">
-        <div class="tour-copy">
-          <h2>Multi-agent code reviews</h2>
-          <p>Choose the agents you want on a review. Their findings land as draft comments for you to check before posting.</p>
-        </div>
-        <a class="tour-still" href="img/tour/review-light.webp" aria-label="View full screenshot. The Review menu with Claude and Codex checked, each with its own model and effort setting.">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="img/tour/review-dark.webp">
-            <img src="img/tour/review-light.webp" width="2760" height="1760" loading="lazy" alt="The Review menu with Claude and Codex checked, each with its own model and effort setting.">
-          </picture>
-        </a>
-      </article>
-      <article class="tour-step" id="tour-issue" data-view="issue">
-        <div class="tour-copy">
-          <h2>Start work from an issue</h2>
-          <p>Start from a GitHub or GitLab issue. Give an agent its own Git worktree and keep the issue discussion alongside the changes.</p>
-        </div>
-        <a class="tour-still" href="img/tour/issue-light.webp" aria-label="View full screenshot. The Create worktree confirmation above SlateDB issue 2233.">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="img/tour/issue-dark.webp">
-            <img src="img/tour/issue-light.webp" width="2760" height="1760" loading="lazy" alt="The Create worktree confirmation above SlateDB issue 2233.">
-          </picture>
-        </a>
-      </article>
-      <article class="tour-step" id="tour-agents" data-view="agents">
-        <div class="tour-copy">
-          <h2>Bring your coding agents</h2>
-          <p>Use Claude Code, Codex, Gemini through Antigravity, or OpenCode. Pick your default in Settings.</p>
-        </div>
-        <a class="tour-still" href="img/tour/agents-light.webp" aria-label="View full screenshot. Perch’s Agents settings show the executables and models for the four supported agents.">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="img/tour/agents-dark.webp">
-            <img src="img/tour/agents-light.webp" width="2760" height="1760" loading="lazy" alt="Perch’s Agents settings show the executables and models for the four supported agents.">
-          </picture>
-        </a>
-      </article>
-      <article class="tour-step" id="tour-environment" data-view="environment">
-        <div class="tour-copy">
-          <h2>Local or remote</h2>
-          <p>Switch environments from your profile. Git, language servers, and agents run where your code lives.</p>
-        </div>
-        <a class="tour-still" href="img/tour/environment-light.webp" aria-label="View full screenshot. The account menu with the current computer selected and two saved SSH hosts.">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="img/tour/environment-dark.webp">
-            <img src="img/tour/environment-light.webp" width="2760" height="1760" loading="lazy" alt="The account menu with the current computer selected and two saved SSH hosts.">
-          </picture>
-        </a>
-      </article>
+    <img class="wren" src="img/wren-pine.webp" width="1536" height="1024" alt="" fetchpriority="high"
+      srcset="img/wren-pine-small.webp 768w, img/wren-pine.webp 1536w"
+      sizes="(max-width: 46rem) min(87vw, 26rem), min(45vw, 47rem)">
+  </section>
+
+  <section id="features" class="tour wrap" aria-label="Explore Perch">
+    <div class="tour-controls">
+      <div class="tour-tabs" role="group" aria-label="Features">
+        <a href="#tour-overview"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0V8a3 3 0 0 0-3-3h-4m3-3-3 3 3 3"/></svg>Overview</a>
+        <a href="#tour-thread"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14a3 3 0 0 1-3 3H9l-6 4V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3zM7 8h9M7 12h5"/></svg>Inline chat</a>
+        <a href="#tour-code"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/></svg>Code navigation</a>
+        <a href="#tour-review"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13c4.8-.9 6-2.5 7-8 1 5.5 2.2 7.1 7 8-4.8.9-6 2.5-7 8-1-5.5-2.2-7.1-7-8Zm15-11v6m-3-3h6M19 17v4m-2-2h4"/></svg>Agent reviews</a>
+        <a href="#tour-issue"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 8v8m12-7.5c0 5.5-12 1-12 8"/></svg>Worktrees</a>
+        <a href="#tour-agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="7" width="16" height="13" rx="3"/><path d="M2 12v3m20-3v3M12 7V3H9m0 9v2m6-2v2"/></svg>Agent setup</a>
+        <a href="#tour-environment"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>Remote SSH</a>
+      </div>
+      <div class="appearance" role="group" aria-label="Screenshot appearance" hidden>
+        <button type="button" value="light" aria-label="Light screenshots" title="Light screenshots">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+        </button>
+        <button type="button" value="dark" aria-label="Dark screenshots" title="Dark screenshots">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 0 1 11 3 9 9 0 1 0 21 13Z"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="tour-panel" id="tour-overview">
+      <a class="tour-still" title="Open full screenshot" href="img/tour/overview-light.webp">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/tour/overview-dark.webp">
+          <img src="img/tour/overview-light.webp" width="2760" height="1760" alt="Perch with the GitHub inbox, an inline Rust review thread, and the file tree.">
+        </picture>
+      </a>
+      <div class="tour-caption">
+        <h2>Review a pull request</h2>
+        <p>Paste a pull request or merge request URL to open it in Perch. Read comments alongside the lines they refer to and draft your replies as you go.</p>
+        <a href="guide/first-review.html">Read the guide <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+    <div class="tour-panel" id="tour-thread">
+      <a class="tour-still" title="Open full screenshot" href="img/tour/thread-light.webp">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/tour/thread-dark.webp">
+          <img src="img/tour/thread-light.webp" width="2760" height="1760" loading="lazy" alt="Two developers, Claude, and Codex discuss snapshot retention in one inline thread.">
+        </picture>
+      </a>
+      <div class="tour-caption">
+        <h2>Ask about a line</h2>
+        <p>Ask Claude about a change, then bring Codex into the same thread. Their replies stay in Perch until you choose to share them.</p>
+        <a href="guide/posting.html#review-threads-and-perch-only-replies">Read the guide <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+    <div class="tour-panel" id="tour-code">
+      <a class="tour-still" title="Open full screenshot" href="img/tour/code-light.webp">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/tour/code-dark.webp">
+          <img src="img/tour/code-light.webp" width="2760" height="1760" loading="lazy" alt="The SlateDB repository tree beside the Rust editor, with the callers of start_compaction_job open below.">
+        </picture>
+      </a>
+      <div class="tour-caption">
+        <h2>Follow a function beyond the diff</h2>
+        <p>Jump to its definition, see who calls it, and go back to your review without losing your place.</p>
+        <a href="guide/code-navigation.html">Read the guide <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+    <div class="tour-panel" id="tour-review">
+      <a class="tour-still" title="Open full screenshot" href="img/tour/review-light.webp">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/tour/review-dark.webp">
+          <img src="img/tour/review-light.webp" width="2760" height="1760" loading="lazy" alt="The Review menu with Claude and Codex checked, each with its own model and effort setting.">
+        </picture>
+      </a>
+      <div class="tour-caption">
+        <h2>Get a second opinion</h2>
+        <p>Ask several agents to review the same changes. Their findings arrive as drafts you can edit, post, or discard.</p>
+        <a href="guide/worktree-reviews.html">Read the guide <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+    <div class="tour-panel" id="tour-issue">
+      <a class="tour-still" title="Open full screenshot" href="img/tour/issue-light.webp">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/tour/issue-dark.webp">
+          <img src="img/tour/issue-light.webp" width="2760" height="1760" loading="lazy" alt="The Create worktree confirmation above SlateDB issue 2233.">
+        </picture>
+      </a>
+      <div class="tour-caption">
+        <h2>Start work from an issue</h2>
+        <p>Give an agent its own Git worktree. Check the changes alongside the original issue before opening a pull request.</p>
+        <a href="guide/first-branch.html">Read the guide <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+    <div class="tour-panel" id="tour-agents">
+      <a class="tour-still" title="Open full screenshot" href="img/tour/agents-light.webp">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/tour/agents-dark.webp">
+          <img src="img/tour/agents-light.webp" width="2760" height="1760" loading="lazy" alt="Perch’s Agents settings show the executables and models for the four supported agents.">
+        </picture>
+      </a>
+      <div class="tour-caption">
+        <h2>Bring your coding agents</h2>
+        <p>Connect Claude Code, Codex, Gemini through Antigravity, or OpenCode. Set a default agent and choose which models to use.</p>
+        <a href="guide/install.html#tools">Read the guide <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+    <div class="tour-panel" id="tour-environment">
+      <a class="tour-still" title="Open full screenshot" href="img/tour/environment-light.webp">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/tour/environment-dark.webp">
+          <img src="img/tour/environment-light.webp" width="2760" height="1760" loading="lazy" alt="The account menu with the current computer selected and two saved SSH hosts.">
+        </picture>
+      </a>
+      <div class="tour-caption">
+        <h2>Work over SSH</h2>
+        <p>Keep Perch on your desktop while Git, language servers, and agents run on the machine where your code lives.</p>
+        <a href="guide/remote-engine.html">Read the guide <span aria-hidden="true">→</span></a>
+      </div>
     </div>
   </section>
 </main>
-<dialog class="tour-viewer" aria-label="Full-size Perch screenshot">
-  <div class="viewer-image"></div>
-  <button type="button" class="viewer-close" aria-label="Close screenshot" autofocus>
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-  </button>
-</dialog>
 <footer class="foot">
   <div class="wrap">
     <div class="closing-spread">
       <section class="install" id="install" aria-labelledby="install-title">
         <h2 id="install-title">Install <em>Perch</em></h2>
-        <p>For macOS and Linux.</p>
+        <p>Run this command in your terminal on macOS or Linux.</p>
         <div class="cmd">
           <pre id="install-cmd"><code>curl -fsSL https://perch.chat/install.sh | sh</code></pre>
           <button type="button" data-copy="install-cmd" aria-label="Copy install command" title="Copy install command">
@@ -166,6 +207,7 @@
           </button>
         </div>
         <span class="copy-status" role="status"></span>
+        <p class="install-links"><a href="guide/install.html">Setup instructions</a> · <a href="https://github.com/perch-code/perch/releases/latest">Download a release ↗</a></p>
       </section>
       <a id="field-guide" class="guide-cover" href="guide/index.html">
         <span class="cover-title">The Perch <em>Field Guide</em></span>
@@ -174,6 +216,6 @@
     </div>
   </div>
 </footer>
-<script src="site.js?v=13"></script>
-<script src="tour.js?v=6"></script>
+<script src="site.js?v=15"></script>
+<script src="tour.js?v=9"></script>
 </body></html>
