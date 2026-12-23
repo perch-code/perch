@@ -1710,7 +1710,8 @@ mod tests {
         dials: Arc<std::sync::atomic::AtomicUsize>,
         hangups: Arc<std::sync::atomic::AtomicUsize>,
         failing: Arc<Mutex<Option<String>>>,
-        /// What a dial says last as it is hung up, ssh's last line.
+        /// What each new dial says last as it is hung up, ssh's last line.
+        /// Captured when the dial starts, so set it before the dial runs.
         last: Arc<Mutex<Option<String>>>,
         /// How each dial was asked to treat another build.
         asked: Arc<Mutex<Vec<Replace>>>,
@@ -2355,6 +2356,7 @@ mod tests {
                 }),
             )
         });
+        *pipes.last.lock().unwrap() = Some(MISSING.into());
         let (_backend, events) = link(
             "halo",
             dial,
@@ -2362,7 +2364,6 @@ mod tests {
             QUICK,
             &tokio::runtime::Handle::current(),
         );
-        *pipes.last.lock().unwrap() = Some(MISSING.into());
         drop(pipes.next().await);
         assert!(matches!(
             next_link(&events).await,
@@ -2428,6 +2429,7 @@ mod tests {
             first: Duration::from_secs(30),
             ..QUICK
         };
+        *pipes.last.lock().unwrap() = Some(MISSING.into());
         let (_backend, events) = link(
             "halo",
             dial,
@@ -2435,8 +2437,9 @@ mod tests {
             backoff,
             &tokio::runtime::Handle::current(),
         );
-        *pipes.last.lock().unwrap() = Some(MISSING.into());
-        drop(pipes.next().await);
+        let first = pipes.next().await;
+        *pipes.last.lock().unwrap() = None;
+        drop(first);
         assert_eq!(
             next_link(&events).await,
             EngineLink::Connecting {
@@ -2451,20 +2454,21 @@ mod tests {
                 progress: None,
             }
         );
-        *pipes.last.lock().unwrap() = None;
         assert_eq!(
             next_link(&events).await,
             EngineLink::Connecting {
                 host: "halo".into()
             }
         );
-        pipes.next().await.welcome(1).await;
+        let mut kept = pipes.next().await;
+        kept.welcome(1).await;
         assert!(matches!(next_link(&events).await, EngineLink::Up { .. }));
         assert_eq!(
             *asked.lock().unwrap(),
             [Platform::new(provision::Os::Linux, provision::Arch::Arm64)]
         );
         assert_eq!(pipes.dials(), 2);
+        drop(kept);
     }
 
     /// An install that went through, with the host still saying it has
@@ -2473,6 +2477,7 @@ mod tests {
     async fn a_host_still_missing_perchd_after_an_install_stops_the_tries() {
         let (dial, mut pipes) = pipes();
         let asked = Arc::new(Mutex::new(Vec::new()));
+        *pipes.last.lock().unwrap() = Some(MISSING.into());
         let (backend, events) = link(
             "halo",
             dial,
@@ -2480,7 +2485,6 @@ mod tests {
             QUICK,
             &tokio::runtime::Handle::current(),
         );
-        *pipes.last.lock().unwrap() = Some(MISSING.into());
         drop(pipes.next().await);
         drop(pipes.next().await);
         loop {
