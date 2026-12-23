@@ -688,13 +688,15 @@ pub fn zoom() -> f64 {
     display().zoom
 }
 
-/// Both the native title bar and floem's button constraints use window
-/// points. The strip scales with the UI while the buttons stay 14pt tall.
+/// Both the native title bar and the window buttons use window points.
+/// The strip scales with the UI while the buttons keep AppKit's native size.
+#[cfg(any(target_os = "macos", test))]
 pub struct WindowedTitlebar {
     pub height: f64,
-    leading: f64,
+    pub leading: f64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl WindowedTitlebar {
     pub fn new(zoom: f64) -> Self {
         Self {
@@ -703,36 +705,25 @@ impl WindowedTitlebar {
         }
     }
 
-    /// Top-left corner of the close button, relative to the strip.
-    pub fn traffic_lights_offset(&self) -> (f64, f64) {
-        (self.leading, (self.height - 14.0) / 2.0)
+    /// Leading and top insets of a traffic light button of height
+    /// `button_height` points, centred in the strip and snapped to whole points.
+    pub fn traffic_lights_offset(&self, button_height: f64) -> (f64, f64) {
+        let button_height = if button_height.is_finite() && button_height > 0.0 {
+            button_height
+        } else {
+            14.0
+        };
+        (
+            self.leading.round(),
+            ((self.height - button_height) / 2.0).max(0.0).round(),
+        )
     }
 }
 
-/// The height macOS gives its standard title bar (`NSTitlebarView`) without a
-/// toolbar: in full screen AppKit slides this opaque bar under the menu bar
-/// with the traffic lights inside it.
+/// The fallback height macOS gives its standard title bar (`NSTitlebarView`)
+/// without a toolbar, used only if the live native height could not be read.
 #[cfg(any(target_os = "macos", test))]
 pub const NATIVE_TITLEBAR_HEIGHT: f64 = 28.0;
-
-/// Where the red traffic light's top-left corner sits inside macOS's
-/// full-screen title bar of height `bar_height`, in unscaled points.
-///
-/// The full-screen bar is native, does not zoom, and is much shorter than
-/// `TITLEBAR_HEIGHT` (28pt by default); keeping the windowed offset pushed
-/// the 14pt buttons across its bottom border and shadow. Centring vertically
-/// and matching that inset on the leading edge puts the 12pt circles 8pt
-/// from the top, bottom and left edges of a 28pt bar.
-#[cfg(any(target_os = "macos", test))]
-pub fn full_screen_traffic_lights_offset(bar_height: f64) -> (f64, f64) {
-    let height = if bar_height.is_finite() && bar_height >= 14.0 {
-        bar_height
-    } else {
-        NATIVE_TITLEBAR_HEIGHT
-    };
-    let inset = ((height - 14.0) / 2.0).round();
-    (inset, inset)
-}
 
 /// The lane the lights sit in. Under a zoom below 1 the lights stay their
 /// size and 16pt in while the lane shrinks, so it widens back to the
@@ -1543,28 +1534,28 @@ mod tests {
 
     #[test]
     fn windowed_titlebar_contains_the_traffic_lights_at_every_zoom() {
-        for (zoom, height, left, top) in [
-            (0.75, 42.0, 16.0, 14.0),
-            (1.0, 56.0, 16.0, 21.0),
-            (1.25, 70.0, 20.0, 28.0),
-            (2.0, 112.0, 32.0, 49.0),
+        for (zoom, height, left, top_14, top_16) in [
+            (0.75, 42.0, 16.0, 14.0, 13.0),
+            (1.0, 56.0, 16.0, 21.0, 20.0),
+            (1.25, 70.0, 20.0, 28.0, 27.0),
+            (2.0, 112.0, 32.0, 49.0, 48.0),
         ] {
             let bar = WindowedTitlebar::new(zoom);
             assert_eq!(bar.height, height);
-            assert_eq!(bar.traffic_lights_offset(), (left, top));
-            assert_eq!(bar.height - top - 14.0, top);
+            assert_eq!(bar.traffic_lights_offset(14.0), (left, top_14));
+            assert_eq!(bar.traffic_lights_offset(16.0), (left, top_16));
+            assert_eq!(bar.height - top_14 - 14.0, top_14);
+            assert_eq!(bar.height - top_16 - 16.0, top_16);
         }
+
+        // Degenerate button heights fall back to 14pt.
+        let bar = WindowedTitlebar::new(1.0);
+        assert_eq!(bar.traffic_lights_offset(0.0), (16.0, 21.0));
+        assert_eq!(bar.traffic_lights_offset(f64::NAN), (16.0, 21.0));
     }
 
     #[test]
-    fn full_screen_traffic_lights_centre_in_the_native_bar() {
-        assert_eq!(
-            full_screen_traffic_lights_offset(NATIVE_TITLEBAR_HEIGHT),
-            (7.0, 7.0)
-        );
-        assert_eq!(full_screen_traffic_lights_offset(32.0), (9.0, 9.0));
-        assert_eq!(full_screen_traffic_lights_offset(0.0), (7.0, 7.0));
-        assert_eq!(full_screen_traffic_lights_offset(f64::NAN), (7.0, 7.0));
+    fn full_screen_collapses_lights_lane_width() {
         assert_eq!(lights_lane_width_for(true), REVIEW_HEADER_PADDING);
         assert_eq!(lights_lane_width_for(false), lights_lane_width());
     }
