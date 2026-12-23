@@ -2215,10 +2215,11 @@ fn cut_fade(shown: Memo<f64>) -> impl IntoView {
     })
 }
 
-/// A summary's byline, with the full model id on hover even when the
-/// name is too long to fit.
+/// A gauge marks faster speeds. Hover for the full model id and exact speed.
 fn summary_credit(model: String) -> impl IntoView {
-    let backend = threads::agent_backend("", &model);
+    let (base, speed) = perch_agent::ModelSpeed::split(&model);
+    let backend = threads::agent_backend("", base);
+    let icon = |s: floem::style::Style| s.size(13.0, 13.0).flex_shrink(0.0_f32);
     let credit = Stack::horizontal((
         Label::new("Summarized by").style(|s| {
             s.font_size(theme::TEXT_BADGE)
@@ -2226,9 +2227,8 @@ fn summary_credit(model: String) -> impl IntoView {
                 .flex_shrink(0.0_f32)
                 .selectable(false)
         }),
-        crate::ui::widgets::agent_avatar_glyph(backend, theme::fg_muted)
-            .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32)),
-        Label::new(threads::model_label(&model)).style(|s| {
+        crate::ui::widgets::agent_avatar_glyph(backend, theme::fg_muted).style(icon),
+        Label::new(threads::model_label(base)).style(|s| {
             s.font_size(theme::TEXT_BADGE)
                 .font_weight(theme::weight_emphasis())
                 .color(theme::fg_muted())
@@ -2236,6 +2236,14 @@ fn summary_credit(model: String) -> impl IntoView {
                 .min_width(0.0)
                 .text_ellipsis()
         }),
+        if speed.is_some() {
+            sidebar_glyph(SidebarIcon::Gauge, theme::fg_muted)
+                .debug_name("description-summary-speed")
+                .style(icon)
+                .into_any()
+        } else {
+            absent()
+        },
     ))
     .style(|s| s.min_width(0.0).items_center().gap(5.0));
     tip(credit, model)
@@ -6201,6 +6209,30 @@ mod tests {
     use floem::headless::{HeadlessHarness, TestRoot};
 
     use crate::review::header::tests::{named, rect};
+
+    #[test]
+    fn summary_credit_shows_a_gauge_only_for_faster_speeds() {
+        for (model, faster) in [
+            ("gpt-6.3-astra", false),
+            ("gpt-6.3-astra (Fast)", true),
+            ("gpt-6.3-astra (Ultrafast)", true),
+        ] {
+            let root = TestRoot::new();
+            let credit = summary_credit(model.into());
+            let mut harness = HeadlessHarness::new_with_size(root, credit, 300.0, 40.0);
+            harness.rebuild();
+            harness.paint();
+
+            let name = rect(&harness, "\"Astra 6.3\"");
+            let gauge = named(harness.root_id(), "description-summary-speed");
+            assert_eq!(gauge.is_some(), faster, "{model}");
+            if let Some(gauge) = gauge {
+                let gauge = gauge.get_visual_rect_no_clip();
+                assert!(gauge.width() > 0.0 && gauge.x0 > name.x1);
+                assert!((gauge.center().y - name.center().y).abs() < 1.0);
+            }
+        }
+    }
 
     fn hearts(count: u32, mine: bool, reactors: &[&str]) -> ReactionGroup {
         ReactionGroup {
