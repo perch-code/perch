@@ -5,14 +5,14 @@
 //! and effort. On a miss, it starts a read-only agent, stores the result, and emits
 //! [`Event::DescriptionRewrite`] so the UI can show the summary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use perch_agent::Backend;
 use perch_cache::DescriptionRewriteRecord;
-use perch_core::{AgentConfig, Issue, PullRequest};
+use perch_core::{AgentConfig, Issue, ItemKind, PullRequest, SubjectKey};
 use perch_git::review_snapshot::{is_noisy_summary_path, remove_readonly_tree, SummaryCheckout};
 
 use super::{Ctx, Event};
@@ -20,6 +20,16 @@ use super::{Ctx, Event};
 pub(super) const SUMMARY_RUNS_DIR: &str = "summary-runs";
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Minimum interval between background inbox summary runs for the same item,
+/// so rapid pushes or edits don't burn tokens on every poll.
+const INBOX_ITEM_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+
+/// Base backoff after a background inbox summary CLI run fails, growing
+/// exponentially up to [`INBOX_FAILURE_MAX_BACKOFF`] until the item or config
+/// changes.
+const INBOX_FAILURE_BASE_BACKOFF: Duration = Duration::from_secs(5 * 60);
+const INBOX_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 /// Larger patches are inspected on disk instead of sending a partial diff.
 const MAX_DIFF_LINES: usize = 2_500;
@@ -88,19 +98,98 @@ pub enum DescriptionRewrite {
     },
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InboxObservation {
+    updated_at: jiff::Timestamp,
+    title: String,
+    churn: Option<(u32, u32)>,
+    state: Option<perch_core::SubjectState>,
+    revision: u64,
+}
+
+pub(super) struct ReloadPlan {
+    restart_open: Vec<Vec<String>>,
+    cancel_background: Vec<Vec<String>>,
+    scan_inbox: bool,
+}
+
 pub(super) struct RewriteState {
     revision: u64,
-    flights: HashMap<String, Flight>,
-    // A discussion refresh can ask for the same summary again. Remember
-    // the stopped input until the reader restarts it or the input changes.
-    stopped: HashMap<String, Arc<String>>,
+    inbox_generation: u64,
+    inbox_scan_active: bool,
+    inbox_rescan_pending: bool,
+    inbox_wake: Arc<tokio::sync::Notify>,
+    inbox_observed: HashMap<SubjectKey, InboxObservation>,
+    /// Last settled diff churn `(additions, deletions)` seen for each inbox PR,
+    /// used to detect commit pushes on already-read open PRs without
+    /// summarizing untouched read PRs on startup or when first enabled.
+    inbox_pr_churn: HashMap<SubjectKey, Option<(u32, u32)>>,
+    /// When the last background inbox CLI summary completed for a subject, for
+    /// enforcing the per-item refresh throttle.
+    inbox_last_run: HashMap<SubjectKey, Instant>,
+    /// Earliest time to retry a subject after a subject-specific failure (such
+    /// as a failed bare git fetch), paired with consecutive failure count.
+    inbox_retry_after: HashMap<SubjectKey, (Instant, u32)>,
+    /// Shared pause after a background summary CLI run fails (for example a
+    /// usage limit or auth error), paired with consecutive failure count, so
+    /// subsequent polls don't fail one item per poll across the whole inbox.
+    inbox_cli_retry_after: Option<(Instant, u32)>,
+    inbox_item_cooldown: Duration,
+    inbox_failure_backoff: Duration,
+    flights: HashMap<SubjectKey, Flight>,
+    // A discussion refresh or inbox poll can ask for the same summary again.
+    // Remember the stopped input until the reader restarts it or the input changes.
+    stopped: HashMap<SubjectKey, Arc<String>>,
+}
+
+impl Default for RewriteState {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            inbox_generation: 0,
+            inbox_scan_active: false,
+            inbox_rescan_pending: false,
+            inbox_wake: Arc::new(tokio::sync::Notify::new()),
+            inbox_observed: HashMap::new(),
+            inbox_pr_churn: HashMap::new(),
+            inbox_last_run: HashMap::new(),
+            inbox_retry_after: HashMap::new(),
+            inbox_cli_retry_after: None,
+            inbox_item_cooldown: INBOX_ITEM_COOLDOWN,
+            inbox_failure_backoff: INBOX_FAILURE_BASE_BACKOFF,
+            flights: HashMap::new(),
+            stopped: HashMap::new(),
+        }
+    }
 }
 
 struct Flight {
     key: Arc<String>,
+    model: String,
+    effort: String,
+    /// `true` while started by background inbox auto-summarize with no open
+    /// window attached. Opening the item upgrades this to `false` so disabling
+    /// `auto_summarize_inbox` does not cancel an active open-item summary.
+    background_only: bool,
+    /// Every id (`item.id` and/or `subject.summary_id()`) that received
+    /// `DescriptionRewrite::Running` for this flight, so terminal events clear
+    /// every listener (sidebar sparkles and open description tabs).
+    listeners: Vec<String>,
+    /// Cache key to persist under (`item.id` when known, else `subject.summary_id()`).
+    cache_id: String,
     // Dropping the entry wakes cancellation, whether queued or already running.
     _cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+fn agent_summary_execution_changed(before: &AgentConfig, after: &AgentConfig) -> bool {
+    if before == after {
+        return false;
+    }
+    let mut b = before.clone();
+    let mut a = after.clone();
+    b.auto_summarize_inbox = false;
+    a.auto_summarize_inbox = false;
+    b != a
 }
 
 impl RewriteState {
@@ -109,22 +198,87 @@ impl RewriteState {
         before: &perch_core::Config,
         after: &perch_core::Config,
         explicit_reload: bool,
-    ) -> Vec<String> {
-        if explicit_reload
-            || before.agent != after.agent
+    ) -> ReloadPlan {
+        let execution_changed = explicit_reload
+            || agent_summary_execution_changed(&before.agent, &after.agent)
             || before.prompts != after.prompts
-            || before.forge != after.forge
-        {
+            || before.forge != after.forge;
+        if execution_changed {
             self.revision = self.revision.wrapping_add(1);
-            self.flights.drain().map(|(id, _)| id).collect()
+            self.inbox_generation = self.inbox_generation.wrapping_add(1);
+            self.inbox_observed.clear();
+            self.inbox_last_run.clear();
+            self.inbox_retry_after.clear();
+            self.inbox_cli_retry_after = None;
+            self.inbox_wake.notify_waiters();
+            let mut restart_open = Vec::new();
+            let mut cancel_background = Vec::new();
+            for (_, flight) in self.flights.drain() {
+                if flight.background_only {
+                    cancel_background.push(flight.listeners);
+                } else {
+                    restart_open.push(flight.listeners);
+                }
+            }
+            ReloadPlan {
+                restart_open,
+                cancel_background,
+                scan_inbox: after.agent.auto_summarize_inbox,
+            }
+        } else if !before.agent.auto_summarize_inbox && after.agent.auto_summarize_inbox {
+            self.inbox_observed.clear();
+            self.inbox_pr_churn.clear();
+            self.inbox_retry_after.clear();
+            self.inbox_cli_retry_after = None;
+            ReloadPlan {
+                restart_open: Vec::new(),
+                cancel_background: Vec::new(),
+                scan_inbox: true,
+            }
+        } else if before.agent.auto_summarize_inbox && !after.agent.auto_summarize_inbox {
+            self.inbox_generation = self.inbox_generation.wrapping_add(1);
+            self.inbox_observed.clear();
+            self.inbox_pr_churn.clear();
+            self.inbox_retry_after.clear();
+            self.inbox_cli_retry_after = None;
+            self.inbox_wake.notify_waiters();
+            let mut cancel_background = Vec::new();
+            let background_keys: Vec<_> = self
+                .flights
+                .iter()
+                .filter(|(_, flight)| flight.background_only)
+                .map(|(subject, _)| subject.clone())
+                .collect();
+            for subject in background_keys {
+                if let Some(flight) = self.flights.remove(&subject) {
+                    cancel_background.push(flight.listeners);
+                }
+            }
+            ReloadPlan {
+                restart_open: Vec::new(),
+                cancel_background,
+                scan_inbox: false,
+            }
         } else {
-            Vec::new()
+            ReloadPlan {
+                restart_open: Vec::new(),
+                cancel_background: Vec::new(),
+                scan_inbox: false,
+            }
         }
     }
 
-    fn is_current(&self, item_id: &str, flight: &Arc<String>) -> bool {
+    pub(super) fn shutdown(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.inbox_generation = self.inbox_generation.wrapping_add(1);
+        self.inbox_rescan_pending = false;
+        self.inbox_wake.notify_waiters();
+        self.flights.clear();
+    }
+
+    fn is_current(&self, subject: &SubjectKey, flight: &Arc<String>) -> bool {
         self.flights
-            .get(item_id)
+            .get(subject)
             .is_some_and(|f| Arc::ptr_eq(&f.key, flight))
     }
 }
@@ -281,7 +435,8 @@ enum Target {
         forge: Option<perch_core::ForgeKind>,
         pull: Arc<PullRequest>,
         body: String,
-        worktree: PathBuf,
+        /// A worktree or bare repository containing `merge_base` and `pull.head_sha`.
+        git_repo: PathBuf,
         merge_base: String,
     },
     Issue {
@@ -317,7 +472,7 @@ impl Target {
                     forge: ctx.forge_kind_for_repo(&pr.repo),
                     pull: pr.clone(),
                     body: body.clone(),
-                    worktree: open.checkout.worktree.clone(),
+                    git_repo: open.checkout.worktree.clone(),
                     merge_base: open.checkout.merge_base.clone(),
                 })
         } else {
@@ -325,6 +480,17 @@ impl Target {
             Some(Self::Issue {
                 issue: Box::new(issue.clone()),
             })
+        }
+    }
+
+    fn subject(&self) -> SubjectKey {
+        match self {
+            Self::Pull { pull, .. } => {
+                SubjectKey::new(pull.repo.clone(), ItemKind::PullRequest, pull.number)
+            }
+            Self::Issue { issue } => {
+                SubjectKey::new(issue.repo.clone(), ItemKind::Issue, issue.number)
+            }
         }
     }
 
@@ -372,7 +538,7 @@ impl Target {
     ) -> Result<(crate::ask::Prompt, Option<SummaryCheckout>), String> {
         let Self::Pull {
             pull,
-            worktree,
+            git_repo,
             merge_base,
             ..
         } = self
@@ -402,7 +568,7 @@ impl Target {
         let range = format!("{merge_base}..{head}");
         let (commits, stat, diff) = tokio::try_join!(
             git.run_preview(
-                worktree,
+                git_repo,
                 [
                     "log",
                     "--max-count=30",
@@ -415,7 +581,7 @@ impl Target {
                 8 * 1024
             ),
             git.run_preview(
-                worktree,
+                git_repo,
                 [
                     "diff",
                     "--no-ext-diff",
@@ -430,7 +596,7 @@ impl Target {
                 12 * 1024
             ),
             git.run_preview(
-                worktree,
+                git_repo,
                 [
                     "diff",
                     "--no-ext-diff",
@@ -464,7 +630,7 @@ impl Target {
         // Before spilling to a multi-turn checkout run, check whether omitting
         // lockfiles / generated artifacts lets the human-authored diff fit inline.
         if let Some((filtered, omitted_noisy)) =
-            try_inline_without_noisy(&git, worktree, merge_base, head).await
+            try_inline_without_noisy(&git, git_repo, merge_base, head).await
         {
             return Ok((
                 self.prompt(
@@ -481,7 +647,7 @@ impl Target {
         }
         let checkout = SummaryCheckout::prepare(
             &git,
-            worktree,
+            git_repo,
             merge_base,
             head,
             summary_directory_in(summary_root)?,
@@ -555,213 +721,1159 @@ async fn try_inline_without_noisy(
 
 pub(super) fn stop(ctx: &Ctx, item_id: &str) {
     let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+    let subject = state.flights.iter().find_map(|(subject, flight)| {
+        flight
+            .listeners
+            .iter()
+            .any(|id| id == item_id)
+            .then(|| subject.clone())
+    });
     // Removing the flight cancels even a queued run and prevents its
     // completion from publishing over a subsequent restart.
-    if let Some(flight) = state.flights.remove(item_id) {
-        state.stopped.insert(item_id.to_owned(), flight.key);
-        let _ = ctx.events.send(Event::DescriptionRewrite {
-            item_id: item_id.to_owned(),
-            state: DescriptionRewrite::Stopped,
-        });
+    if let Some(subject) = subject {
+        if let Some(flight) = state.flights.remove(&subject) {
+            state.stopped.insert(subject, flight.key);
+            for listener in flight.listeners {
+                let _ = ctx.events.send(Event::DescriptionRewrite {
+                    item_id: listener,
+                    state: DescriptionRewrite::Stopped,
+                });
+            }
+        }
+    }
+}
+
+/// Cancel background-only inbox flights whose notifications have left the inbox
+/// (for example marked Done or Snoozed) and prune their observation entries.
+pub(super) fn prune_inbox_flights(ctx: &Ctx) {
+    let live: HashSet<SubjectKey> = ctx
+        .notifications
+        .lock()
+        .map(|threads| {
+            threads
+                .iter()
+                .filter_map(|thread| {
+                    let (kind, number) = thread.subject_identity()?;
+                    Some(SubjectKey::new(thread.repository.key.clone(), kind, number))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    prune_inbox_flights_for_live(ctx, &live);
+}
+
+fn prune_inbox_flights_for_live(ctx: &Ctx, live: &HashSet<SubjectKey>) {
+    let now = Instant::now();
+    let cancelled: Vec<Vec<String>> = {
+        let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .inbox_observed
+            .retain(|subject, _| live.contains(subject));
+        state
+            .inbox_pr_churn
+            .retain(|subject, _| live.contains(subject));
+        state
+            .inbox_retry_after
+            .retain(|subject, _| live.contains(subject));
+        let cooldown = state.inbox_item_cooldown;
+        state
+            .inbox_last_run
+            .retain(|_, at| now.saturating_duration_since(*at) < cooldown);
+        let gone: Vec<_> = state
+            .flights
+            .iter()
+            .filter(|(subject, flight)| flight.background_only && !live.contains(*subject))
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        gone.into_iter()
+            .filter_map(|subject| {
+                state
+                    .flights
+                    .remove(&subject)
+                    .map(|flight| flight.listeners)
+            })
+            .collect()
+    };
+    for listeners in cancelled {
+        for item_id in listeners {
+            let _ = ctx.events.send(Event::DescriptionRewrite {
+                item_id,
+                state: DescriptionRewrite::Stopped,
+            });
+        }
     }
 }
 
 /// Finish or restart work interrupted by a change to the provider, prompt, or
-/// configured environment. Unrelated Settings changes leave ongoing work alone.
-pub(super) fn restart(ctx: &Ctx, interrupted: Vec<String>) {
-    for item_id in interrupted {
-        let view = ctx.view_for(&item_id);
-        let _ = view.events.send(Event::DescriptionRewrite {
-            item_id: item_id.clone(),
-            state: DescriptionRewrite::Failed {
-                message: "Summary configuration changed".into(),
-            },
-        });
-        maybe_start(&view, &item_id);
+/// configured environment, and react to `auto_summarize_inbox` toggles.
+/// Unrelated Settings changes leave ongoing work alone.
+pub(super) fn apply_reload(ctx: &Ctx, plan: ReloadPlan) {
+    for listeners in plan.cancel_background {
+        for item_id in listeners {
+            let _ = ctx.events.send(Event::DescriptionRewrite {
+                item_id,
+                state: DescriptionRewrite::Stopped,
+            });
+        }
+    }
+    for listeners in plan.restart_open {
+        for item_id in &listeners {
+            let view = ctx.view_for(item_id);
+            let _ = view.events.send(Event::DescriptionRewrite {
+                item_id: item_id.clone(),
+                state: DescriptionRewrite::Failed {
+                    message: "Summary configuration changed".into(),
+                },
+            });
+        }
+        for item_id in listeners {
+            let view = ctx.view_for(&item_id);
+            maybe_start(&view, &item_id);
+        }
+    }
+    if plan.scan_inbox {
+        schedule_inbox_summaries(ctx);
     }
 }
 
 /// Serve a cached rewrite or schedule a run for the item's current source.
 pub(super) fn maybe_start(ctx: &Ctx, item_id: &str) {
-    start(ctx, item_id, false);
+    start_open(ctx, item_id, false);
 }
 
 pub(super) fn restart_stopped(ctx: &Ctx, item_id: &str) {
-    start(ctx, item_id, true);
+    start_open(ctx, item_id, true);
 }
 
-fn start(ctx: &Ctx, item_id: &str, restart_stopped: bool) {
+/// Schedule a coalesced background pass over the inbox when
+/// `[agent] auto_summarize_inbox` is enabled.
+pub(super) fn schedule_inbox_summaries(ctx: &Ctx) {
+    if !ctx.config().agent.auto_summarize_inbox {
+        return;
+    }
+    if ctx
+        .notifications
+        .lock()
+        .is_ok_and(|threads| threads.is_empty())
+    {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let should_spawn = {
+        let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+        state.inbox_rescan_pending = true;
+        if state.inbox_scan_active {
+            false
+        } else {
+            state.inbox_scan_active = true;
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    let ctx = ctx.clone();
+    handle.spawn(async move {
+        run_inbox_summary_loop(&ctx).await;
+    });
+}
+
+async fn run_inbox_summary_loop(ctx: &Ctx) {
+    struct ClearActive<'a> {
+        ctx: &'a Ctx,
+        armed: bool,
+    }
+    impl Drop for ClearActive<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut state = self.ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+                state.inbox_scan_active = false;
+            }
+        }
+    }
+    let mut guard = ClearActive { ctx, armed: true };
     loop {
-        let cfg_guard = ctx.config.read().unwrap_or_else(|p| p.into_inner());
-        let config = cfg_guard.clone();
-        let revision = ctx
+        let generation = {
+            let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+            state.inbox_rescan_pending = false;
+            state.inbox_generation
+        };
+        scan_inbox_once(ctx, generation).await;
+        let again = {
+            // Follow the canonical `config` -> `rewrites` lock order (matching
+            // `take_up_config`, `replace_agent`, and `start_target`) so a
+            // concurrent settings change cannot deadlock or drop a toggle-on
+            // wakeup.
+            let config = ctx.config.read().unwrap_or_else(|p| p.into_inner());
+            let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+            if state.inbox_rescan_pending && config.agent.auto_summarize_inbox {
+                true
+            } else {
+                state.inbox_rescan_pending = false;
+                state.inbox_scan_active = false;
+                guard.armed = false;
+                false
+            }
+        };
+        if !again {
+            break;
+        }
+    }
+}
+
+fn inbox_scan_current(ctx: &Ctx, generation: u64) -> bool {
+    ctx.config().agent.auto_summarize_inbox
+        && ctx
             .rewrites
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .revision;
-        drop(cfg_guard);
+            .inbox_generation
+            == generation
+}
+
+async fn await_while_inbox_current<T>(
+    ctx: &Ctx,
+    generation: u64,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let wake = ctx
+        .rewrites
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .inbox_wake
+        .clone();
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !inbox_scan_current(ctx, generation) {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = notified => None,
+        result = future => Some(result),
+    }
+}
+
+fn subject_in_inbox(ctx: &Ctx, subject: &SubjectKey) -> bool {
+    ctx.notifications.lock().is_ok_and(|threads| {
+        threads
+            .iter()
+            .any(|thread| thread.is_about(&subject.repo, subject.kind, subject.number))
+    })
+}
+
+struct InboxCandidate {
+    subject: SubjectKey,
+    account: perch_core::ForgeId,
+    unread: bool,
+    observation: InboxObservation,
+}
+
+fn current_inbox_candidates(ctx: &Ctx, revision: u64) -> Vec<InboxCandidate> {
+    let config = ctx.config();
+    let routes = super::NotificationRoutes::new(&config, ctx.drivers.as_ref());
+    let threads = ctx
+        .notifications
+        .lock()
+        .map(|threads| threads.clone())
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for thread in &threads {
+        let Some((account, _)) = routes.origin(thread) else {
+            continue;
+        };
+        let Some((kind, number)) = thread.subject_identity() else {
+            continue;
+        };
+        let subject = SubjectKey::new(thread.repository.key.clone(), kind, number);
+        if !seen.insert(subject.clone()) {
+            continue;
+        }
+        let observation = InboxObservation {
+            updated_at: thread.updated_at,
+            title: thread.subject.title.clone(),
+            churn: thread.subject_snapshot.as_ref().and_then(|s| s.churn),
+            state: thread.subject_snapshot.as_ref().map(|s| s.state),
+            revision,
+        };
+        candidates.push(InboxCandidate {
+            subject,
+            account: account.clone(),
+            unread: thread.unread,
+            observation,
+        });
+    }
+    candidates
+}
+
+fn pick_next_inbox_candidate(
+    ctx: &Ctx,
+    generation: u64,
+    revision: u64,
+    candidates: Vec<InboxCandidate>,
+    blocked_accounts: &HashSet<perch_core::ForgeId>,
+    deferred_in_pass: &HashMap<SubjectKey, InboxObservation>,
+) -> Option<InboxCandidate> {
+    let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+    if state.inbox_generation != generation || state.revision != revision {
+        return None;
+    }
+    let now = Instant::now();
+    if state
+        .inbox_cli_retry_after
+        .is_some_and(|(until, _)| now < until)
+    {
+        return None;
+    }
+    for candidate in candidates {
+        if blocked_accounts.contains(&candidate.account)
+            || deferred_in_pass.get(&candidate.subject) == Some(&candidate.observation)
+        {
+            continue;
+        }
+        // Only summarize open items; skip closed/merged threads before hitting
+        // the forge.
+        if candidate
+            .observation
+            .state
+            .is_some_and(perch_core::SubjectState::is_closed)
+        {
+            settle_inbox_in_state(
+                &mut state,
+                candidate.subject,
+                candidate.observation,
+                false,
+                now,
+            );
+            continue;
+        }
+        let eligible = if candidate.unread {
+            state.inbox_observed.get(&candidate.subject) != Some(&candidate.observation)
+        } else if candidate.subject.kind == ItemKind::PullRequest {
+            match (
+                state
+                    .inbox_pr_churn
+                    .get(&candidate.subject)
+                    .copied()
+                    .flatten(),
+                candidate.observation.churn,
+            ) {
+                (Some(prev), Some(curr)) if curr != prev => true,
+                (None, Some(curr)) => {
+                    state
+                        .inbox_pr_churn
+                        .insert(candidate.subject.clone(), Some(curr));
+                    false
+                }
+                (None, None) => {
+                    state
+                        .inbox_pr_churn
+                        .entry(candidate.subject.clone())
+                        .or_insert(None);
+                    false
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !eligible {
+            continue;
+        }
+        // Never preempt or duplicate work for an active open-item summary.
+        if state
+            .flights
+            .get(&candidate.subject)
+            .is_some_and(|flight| !flight.background_only)
+        {
+            continue;
+        }
+        if state
+            .inbox_retry_after
+            .get(&candidate.subject)
+            .is_some_and(|(until, _)| now < *until)
+        {
+            continue;
+        }
+        if state
+            .inbox_last_run
+            .get(&candidate.subject)
+            .is_some_and(|last| now.saturating_duration_since(*last) < state.inbox_item_cooldown)
+        {
+            continue;
+        }
+        return Some(candidate);
+    }
+    None
+}
+
+async fn scan_inbox_once(ctx: &Ctx, generation: u64) {
+    let config = ctx.config();
+    if !config.agent.auto_summarize_inbox {
+        return;
+    }
+    if !matches!(runnable_summary(&config.agent), Ok(Some(_))) {
+        return;
+    }
+    let revision = ctx
+        .rewrites
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .revision;
+    let mut blocked_accounts = HashSet::new();
+    let mut deferred_in_pass: HashMap<SubjectKey, InboxObservation> = HashMap::new();
+    loop {
+        if !inbox_scan_current(ctx, generation) {
+            return;
+        }
+        let candidates = current_inbox_candidates(ctx, revision);
+        let live: HashSet<SubjectKey> = candidates.iter().map(|c| c.subject.clone()).collect();
+        prune_inbox_flights_for_live(ctx, &live);
+        let Some(candidate) = pick_next_inbox_candidate(
+            ctx,
+            generation,
+            revision,
+            candidates,
+            &blocked_accounts,
+            &deferred_in_pass,
+        ) else {
+            return;
+        };
+        let InboxCandidate {
+            subject,
+            observation,
+            ..
+        } = candidate;
+        if !subject_in_inbox(ctx, &subject) {
+            deferred_in_pass.insert(subject, observation);
+            continue;
+        }
+        let fetched =
+            match await_while_inbox_current(ctx, generation, fetch_inbox_target(ctx, &subject))
+                .await
+            {
+                Some(fetched) => fetched,
+                None => return,
+            };
+        let (target, item_id, alt_cache_id) = match fetched {
+            FetchTargetOutcome::Ready {
+                target,
+                item_id,
+                alt_cache_id,
+            } => (target, item_id, alt_cache_id),
+            FetchTargetOutcome::SkipObservation => {
+                record_inbox_settled(ctx, generation, revision, subject, observation, false);
+                continue;
+            }
+            FetchTargetOutcome::AccountBlocked(id) => {
+                blocked_accounts.insert(id);
+                continue;
+            }
+            FetchTargetOutcome::Backoff => {
+                record_inbox_item_failure(ctx, generation, revision, subject.clone());
+                deferred_in_pass.insert(subject, observation);
+                continue;
+            }
+            FetchTargetOutcome::RetryLater => {
+                deferred_in_pass.insert(subject, observation);
+                continue;
+            }
+        };
+        if !inbox_scan_current(ctx, generation) {
+            return;
+        }
+        if !subject_in_inbox(ctx, &subject) {
+            deferred_in_pass.insert(subject, observation);
+            continue;
+        }
+        let outcome = start_target(
+            ctx,
+            target,
+            StartMode::Inbox {
+                item_id,
+                alt_cache_id,
+                inbox_generation: generation,
+            },
+        );
+        match outcome {
+            StartOutcome::Started(done) => {
+                let completed = await_while_inbox_current(ctx, generation, done).await;
+                let Some(result) = completed else {
+                    return;
+                };
+                match result.unwrap_or(RunCompletion::Cancelled) {
+                    RunCompletion::Succeeded => {
+                        if inbox_scan_current(ctx, generation) {
+                            record_inbox_settled(
+                                ctx,
+                                generation,
+                                revision,
+                                subject,
+                                observation,
+                                true,
+                            );
+                        }
+                    }
+                    RunCompletion::Failed => {
+                        // Pause background CLI runs with exponential backoff so
+                        // a usage limit or auth failure doesn't cascade across
+                        // the inbox or fail one item on every subsequent poll.
+                        record_inbox_cli_failure(ctx, generation, revision);
+                        return;
+                    }
+                    RunCompletion::Cancelled => {
+                        deferred_in_pass.insert(subject, observation);
+                    }
+                }
+            }
+            StartOutcome::CacheHit => {
+                record_inbox_settled(ctx, generation, revision, subject, observation, false);
+            }
+            StartOutcome::Stopped | StartOutcome::AlreadyRunning | StartOutcome::Skipped => {
+                record_inbox_settled(ctx, generation, revision, subject, observation, false);
+            }
+            StartOutcome::OpenFlightActive => {
+                deferred_in_pass.insert(subject, observation);
+                continue;
+            }
+            StartOutcome::Superseded | StartOutcome::Unavailable => return,
+            StartOutcome::Failed => {
+                record_inbox_cli_failure(ctx, generation, revision);
+                return;
+            }
+        }
+    }
+}
+
+fn settle_inbox_in_state(
+    state: &mut RewriteState,
+    subject: SubjectKey,
+    observation: InboxObservation,
+    ran_agent: bool,
+    now: Instant,
+) {
+    if subject.kind == ItemKind::PullRequest {
+        if let Some(churn) = observation.churn {
+            state.inbox_pr_churn.insert(subject.clone(), Some(churn));
+        }
+    }
+    state.inbox_retry_after.remove(&subject);
+    if ran_agent {
+        state.inbox_cli_retry_after = None;
+        state.inbox_last_run.insert(subject.clone(), now);
+    }
+    state.inbox_observed.insert(subject, observation);
+}
+
+fn record_inbox_settled(
+    ctx: &Ctx,
+    generation: u64,
+    revision: u64,
+    subject: SubjectKey,
+    observation: InboxObservation,
+    ran_agent: bool,
+) {
+    let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+    if state.inbox_generation == generation && state.revision == revision {
+        settle_inbox_in_state(&mut state, subject, observation, ran_agent, Instant::now());
+    }
+}
+
+fn backoff_delay(base: Duration, count: u32) -> Duration {
+    let shift = count.saturating_sub(1).min(4);
+    let multiplier = 1u32 << shift;
+    base.saturating_mul(multiplier)
+        .min(INBOX_FAILURE_MAX_BACKOFF)
+}
+
+fn record_inbox_item_failure(ctx: &Ctx, generation: u64, revision: u64, subject: SubjectKey) {
+    let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+    if state.inbox_generation == generation && state.revision == revision {
+        let count = state
+            .inbox_retry_after
+            .get(&subject)
+            .map_or(1, |(_, prev)| prev.saturating_add(1));
+        let delay = backoff_delay(state.inbox_failure_backoff, count);
+        state
+            .inbox_retry_after
+            .insert(subject, (Instant::now() + delay, count));
+    }
+}
+
+fn record_inbox_cli_failure(ctx: &Ctx, generation: u64, revision: u64) {
+    let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+    if state.inbox_generation == generation && state.revision == revision {
+        let count = state
+            .inbox_cli_retry_after
+            .map_or(1, |(_, prev)| prev.saturating_add(1));
+        let delay = backoff_delay(state.inbox_failure_backoff, count);
+        state.inbox_cli_retry_after = Some((Instant::now() + delay, count));
+    }
+}
+
+enum FetchTargetOutcome {
+    Ready {
+        target: Target,
+        item_id: String,
+        alt_cache_id: Option<String>,
+    },
+    SkipObservation,
+    AccountBlocked(perch_core::ForgeId),
+    Backoff,
+    RetryLater,
+}
+
+fn open_checkout_for_pull(
+    ctx: &Ctx,
+    repo: &perch_core::RepoKey,
+    number: u64,
+    head_sha: &str,
+) -> Option<(PathBuf, String)> {
+    for view in ctx.views() {
+        let Ok(slot) = view.slot.lock() else {
+            continue;
+        };
+        let Some(open) = slot.as_ref() else {
+            continue;
+        };
+        let Some(pr) = open.pull_request.as_ref() else {
+            continue;
+        };
+        if &pr.repo == repo
+            && pr.number == number
+            && pr.head_sha.eq_ignore_ascii_case(head_sha)
+            && open.checkout.worktree.join(".git").exists()
+        {
+            return Some((
+                open.checkout.worktree.clone(),
+                open.checkout.merge_base.clone(),
+            ));
+        }
+    }
+    None
+}
+
+async fn fetch_inbox_target(ctx: &Ctx, subject: &SubjectKey) -> FetchTargetOutcome {
+    let existing_item_id = ctx
+        .with_cache(|c| {
+            c.find_item_by_subject(&subject.repo, subject.kind, subject.number)
+                .ok()
+                .flatten()
+        })
+        .flatten()
+        .filter(|item| !item.is_archived())
+        .map(|item| item.id);
+    let summary_id = subject.summary_id();
+    // Always store background pre-summaries under `summary_id` (using any
+    // existing non-archived Item row only as a read-only cache fallback) so a
+    // newer upstream version never overwrites the local snapshot's cached
+    // summary before the user opens or refreshes that item.
+    let (item_id, alt_cache_id) = (summary_id, existing_item_id);
+    let Some(reader) = super::ForgeReader::new(ctx, &subject.repo, subject.kind, subject.number)
+    else {
+        return FetchTargetOutcome::RetryLater;
+    };
+    let account = reader.forge.id().clone();
+    let classify_forge_error = |err: perch_forge::ForgeError| match err {
+        err @ perch_forge::ForgeError::RateLimited { .. } => {
+            super::notification_poll::defer_account(ctx, &reader.forge, &err);
+            FetchTargetOutcome::AccountBlocked(account.clone())
+        }
+        perch_forge::ForgeError::Unauthorized { .. }
+        | perch_forge::ForgeError::Unconfigured { .. } => {
+            FetchTargetOutcome::AccountBlocked(account.clone())
+        }
+        perch_forge::ForgeError::NotFound { .. } => FetchTargetOutcome::SkipObservation,
+        other => {
+            tracing::debug!(
+                repo = %subject.repo,
+                number = subject.number,
+                error = %other,
+                "background inbox summary could not read subject from forge"
+            );
+            FetchTargetOutcome::RetryLater
+        }
+    };
+    match subject.kind {
+        ItemKind::Issue => {
+            let Some(issues) = reader.forge.issues() else {
+                return FetchTargetOutcome::SkipObservation;
+            };
+            let view = match reader.fenced(|| issues.fetch_issue_view(&reader.key)).await {
+                Ok(view) => view,
+                Err(err) => return classify_forge_error(err),
+            };
+            if view.issue.repo != reader.key.repo
+                || view.issue.number != reader.key.number
+                || !view.issue.is_open()
+            {
+                return FetchTargetOutcome::SkipObservation;
+            }
+            FetchTargetOutcome::Ready {
+                target: Target::Issue {
+                    issue: Box::new(view.issue),
+                },
+                item_id,
+                alt_cache_id,
+            }
+        }
+        ItemKind::PullRequest => {
+            let mut pr = match reader.pull().await {
+                Ok(pr) => pr,
+                Err(err) => return classify_forge_error(err),
+            };
+            if pr.head_sha.is_empty() || pr.merged || !pr.is_open() {
+                return FetchTargetOutcome::SkipObservation;
+            }
+            let discussion = match reader.discussion().await {
+                Ok(discussion) => discussion,
+                Err(err) => return classify_forge_error(err),
+            };
+            let (git_repo, merge_base) = if let Some(open) =
+                open_checkout_for_pull(ctx, &pr.repo, pr.number, &pr.head_sha)
+            {
+                open
+            } else {
+                super::size_up_clone(ctx, &pr.repo).await;
+                let (_, ref_spec) = match ctx.change_fetch_spec(&pr.repo, &pr) {
+                    Ok(spec) => spec,
+                    Err(error) => {
+                        tracing::debug!(
+                            repo = %pr.repo,
+                            number = pr.number,
+                            %error,
+                            "background inbox summary could not resolve change ref spec"
+                        );
+                        return FetchTargetOutcome::SkipObservation;
+                    }
+                };
+                let preparer = match ctx.preparer_for_change(&pr.repo, &pr).await {
+                    Ok(preparer) => preparer,
+                    Err(error) => {
+                        tracing::debug!(
+                            repo = %pr.repo,
+                            number = pr.number,
+                            %error,
+                            "background inbox summary could not prepare forge transport"
+                        );
+                        return FetchTargetOutcome::Backoff;
+                    }
+                };
+                match preparer
+                    .prepare_change_bare(&pr.repo, pr.number, &ref_spec, &pr.base_ref)
+                    .await
+                {
+                    Ok((bare, head_sha, merge_base)) => {
+                        pr.head_sha = head_sha;
+                        (bare, merge_base)
+                    }
+                    Err(perch_git::Error::NoMergeBase) => {
+                        return FetchTargetOutcome::SkipObservation;
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            repo = %pr.repo,
+                            number = pr.number,
+                            %error,
+                            "background inbox summary could not prepare bare git change"
+                        );
+                        return FetchTargetOutcome::Backoff;
+                    }
+                }
+            };
+            if merge_base.eq_ignore_ascii_case(&pr.head_sha) {
+                return FetchTargetOutcome::SkipObservation;
+            }
+            FetchTargetOutcome::Ready {
+                target: Target::Pull {
+                    forge: ctx.forge_kind_for_repo(&pr.repo),
+                    pull: Arc::new(pr),
+                    body: discussion.body,
+                    git_repo,
+                    merge_base,
+                },
+                item_id,
+                alt_cache_id,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunCompletion {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+enum StartMode {
+    Open {
+        item_id: String,
+        restart_stopped: bool,
+    },
+    Inbox {
+        item_id: String,
+        alt_cache_id: Option<String>,
+        inbox_generation: u64,
+    },
+}
+
+enum StartOutcome {
+    Started(tokio::sync::oneshot::Receiver<RunCompletion>),
+    CacheHit,
+    AlreadyRunning,
+    OpenFlightActive,
+    Stopped,
+    Skipped,
+    Failed,
+    Superseded,
+    Unavailable,
+}
+
+fn start_open(ctx: &Ctx, item_id: &str, restart_stopped: bool) {
+    loop {
         let Some(target) = Target::open(ctx, item_id) else {
             return;
         };
-        let agent = &config.agent;
-        let (backend, model, level) = match runnable_summary(agent) {
-            Ok(Some(choice)) => choice,
-            Ok(None) if restart_stopped => {
-                return ctx.notice("No summary model is available. Check Settings → Agents.");
-            }
-            Ok(None) => return,
-            Err(message) => {
-                let state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
-                if state.revision != revision {
-                    continue;
-                }
-                let _ = ctx.events.send(Event::DescriptionRewrite {
-                    item_id: item_id.to_owned(),
-                    state: DescriptionRewrite::Failed { message },
-                });
-                return;
-            }
-        };
-        let effort = if agent.has_efforts_for(backend.name(), &model) {
-            level.name().to_owned()
-        } else {
-            String::new()
-        };
-        let provenance = format!("cli/{}", backend.name());
-        let system = target.system(&config.prompts);
-        // All textual metadata in the actual prompt, plus the immutable commit
-        // pair that determines its log/stat/patch. Cache hits need no git process.
-        let hash = source_hash(
-            &provenance,
-            &system,
-            target.title(),
-            &target
-                .prompt(
-                    String::new(),
-                    "",
-                    "",
-                    DiffSection::Checkout { truncated: false },
-                )
-                .user,
-            match &target {
-                Target::Pull { pull, .. } => Some(&pull.head_sha),
-                Target::Issue { .. } => None,
+        let outcome = start_target(
+            ctx,
+            target,
+            StartMode::Open {
+                item_id: item_id.to_owned(),
+                restart_stopped,
             },
         );
-        let flight = Arc::new(format!("{hash}:{model}:{effort}"));
-        let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        {
-            // Serialize cache reads, publication, and flight replacement in this
-            // order so a stale completion cannot overtake a newly served hit.
-            let cache = ctx.cache.as_ref().and_then(|c| c.lock().ok());
-            let cached = cache
-                .as_ref()
-                .and_then(|c| c.load_description_rewrite(item_id).ok().flatten());
-            let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
-            if revision != state.revision {
-                continue;
+        if !matches!(outcome, StartOutcome::Superseded) {
+            return;
+        }
+    }
+}
+
+fn start_target(ctx: &Ctx, target: Target, mode: StartMode) -> StartOutcome {
+    let cfg_guard = ctx.config.read().unwrap_or_else(|p| p.into_inner());
+    let config = cfg_guard.clone();
+    let revision = ctx
+        .rewrites
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .revision;
+    drop(cfg_guard);
+
+    let (item_id, alt_cache_id, is_open, restart_stopped, inbox_generation) = match &mode {
+        StartMode::Open {
+            item_id,
+            restart_stopped,
+        } => (item_id.clone(), None, true, *restart_stopped, None),
+        StartMode::Inbox {
+            item_id,
+            alt_cache_id,
+            inbox_generation,
+        } => (
+            item_id.clone(),
+            alt_cache_id.clone(),
+            false,
+            false,
+            Some(*inbox_generation),
+        ),
+    };
+
+    let agent = &config.agent;
+    let (backend, model, level) = match runnable_summary(agent) {
+        Ok(Some(choice)) => choice,
+        Ok(None) if restart_stopped => {
+            ctx.notice("No summary model is available. Check Settings → Agents.");
+            return StartOutcome::Skipped;
+        }
+        Ok(None) => return StartOutcome::Unavailable,
+        Err(message) => {
+            if !is_open {
+                return StartOutcome::Unavailable;
             }
-            // Only consume Play once we have a usable model and source.
-            // A repeated Play must not disturb a run that has since finished.
-            let stopped = state.stopped.get(item_id);
-            if restart_stopped && stopped.is_none() {
-                return;
+            let state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+            if state.revision != revision {
+                return StartOutcome::Superseded;
             }
-            if !restart_stopped && stopped == Some(&flight) {
+            let _ = ctx.events.send(Event::DescriptionRewrite {
+                item_id,
+                state: DescriptionRewrite::Failed { message },
+            });
+            return StartOutcome::Failed;
+        }
+    };
+    let effort = if agent.has_efforts_for(backend.name(), &model) {
+        level.name().to_owned()
+    } else {
+        String::new()
+    };
+    let provenance = format!("cli/{}", backend.name());
+    let system = target.system(&config.prompts);
+    let subject = target.subject();
+    let summary_id = subject.summary_id();
+    // All textual metadata in the actual prompt, plus the immutable commit
+    // pair that determines its log/stat/patch. Cache hits need no git process.
+    let hash = source_hash(
+        &provenance,
+        &system,
+        target.title(),
+        &target
+            .prompt(
+                String::new(),
+                "",
+                "",
+                DiffSection::Checkout { truncated: false },
+            )
+            .user,
+        match &target {
+            Target::Pull { pull, .. } => Some(&pull.head_sha),
+            Target::Issue { .. } => None,
+        },
+    );
+    let flight = Arc::new(format!("{hash}:{model}:{effort}"));
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    {
+        // Serialize cache reads, publication, and flight replacement in this
+        // order so a stale completion cannot overtake a newly served hit.
+        let cache = ctx.cache.as_ref().and_then(|c| c.lock().ok());
+        let matches_key = |r: &DescriptionRewriteRecord| {
+            r.source_hash == hash
+                && r.model == model
+                && r.effort == effort
+                && !r.rewritten.is_empty()
+        };
+        let cached_for_item = cache
+            .as_ref()
+            .and_then(|c| c.load_description_rewrite(&item_id).ok().flatten())
+            .filter(matches_key);
+        let (cached, promoted_from_subject) = match cached_for_item {
+            Some(hit) => (Some(hit), false),
+            None => {
+                let fallback_key = alt_cache_id
+                    .as_deref()
+                    .or_else(|| (item_id != summary_id).then_some(summary_id.as_str()));
+                match fallback_key {
+                    Some(key) if key != item_id => {
+                        let fallback = cache
+                            .as_ref()
+                            .and_then(|c| c.load_description_rewrite(key).ok().flatten())
+                            .filter(matches_key);
+                        // Promote a subject-keyed cache entry onto a real Item
+                        // row, but never delete an Item row's cache entry when
+                        // an inbox check runs under `summary_id`.
+                        let promote = key == summary_id && item_id != summary_id;
+                        (fallback, promote)
+                    }
+                    _ => (None, false),
+                }
+            }
+        };
+        let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+        if revision != state.revision {
+            return StartOutcome::Superseded;
+        }
+        if let Some(generation) = inbox_generation {
+            if state.inbox_generation != generation || !config.agent.auto_summarize_inbox {
+                return StartOutcome::Superseded;
+            }
+        }
+        // Only consume Play once we have a usable model and source.
+        // A repeated Play must not disturb a run that has since finished.
+        let stopped = state.stopped.get(&subject);
+        if restart_stopped && stopped.is_none() {
+            return StartOutcome::Skipped;
+        }
+        if !restart_stopped && stopped == Some(&flight) {
+            if is_open {
                 // A newly opened window needs to offer Play too.
                 let _ = ctx.events.send(Event::DescriptionRewrite {
-                    item_id: item_id.to_owned(),
+                    item_id,
                     state: DescriptionRewrite::Stopped,
                 });
-                return;
             }
-            state.stopped.remove(item_id);
-            if let Some(cached) = cached.filter(|r| {
-                r.source_hash == hash
-                    && r.model == model
-                    && r.effort == effort
-                    && !r.rewritten.is_empty()
-            }) {
-                state.flights.remove(item_id);
+            return StartOutcome::Stopped;
+        }
+        // Never let a background inbox scan supersede, downgrade, or broadcast
+        // a stale cache hit over an active open-item summary.
+        if !is_open
+            && state
+                .flights
+                .get(&subject)
+                .is_some_and(|existing| !existing.background_only)
+        {
+            return StartOutcome::OpenFlightActive;
+        }
+        // Only open-item starts consume a user's Stop marker; background runs
+        // for a newer upstream version must not break Play on an open snapshot.
+        if is_open {
+            state.stopped.remove(&subject);
+        }
+        if let Some(cached) = cached {
+            if promoted_from_subject {
+                if let Some(cache) = cache.as_ref() {
+                    let promoted = DescriptionRewriteRecord {
+                        item_id: item_id.clone(),
+                        source_hash: cached.source_hash.clone(),
+                        model: cached.model.clone(),
+                        effort: cached.effort.clone(),
+                        rewritten: cached.rewritten.clone(),
+                    };
+                    let _ = cache.save_description_rewrite(&promoted);
+                    let _ = cache.delete_description_rewrite(&summary_id);
+                }
+            }
+            // Serving a cached summary for an item's local snapshot on open
+            // must not cancel an in-flight background summary for a newer
+            // upstream version; the subsequent refetch can attach to it.
+            let leave_background_flight = is_open
+                && state
+                    .flights
+                    .get(&subject)
+                    .is_some_and(|existing| existing.background_only && existing.key != flight);
+            let previous = if leave_background_flight {
+                None
+            } else {
+                state.flights.remove(&subject)
+            };
+            let mut notify = Vec::new();
+            if let Some(prev) = previous {
+                notify.extend(prev.listeners);
+            }
+            if is_open && !notify.contains(&item_id) {
+                notify.push(item_id);
+            }
+            for listener in notify {
                 let _ = ctx.events.send(Event::DescriptionRewrite {
-                    item_id: item_id.to_owned(),
+                    item_id: listener,
                     state: DescriptionRewrite::Ready {
-                        model,
-                        effort,
-                        body: cached.rewritten,
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        body: cached.rewritten.clone(),
                         fresh: false,
                     },
                 });
-                return;
             }
-            if state.flights.get(item_id).is_some_and(|f| f.key == flight) {
-                return;
+            return StartOutcome::CacheHit;
+        }
+        if let Some(existing) = state.flights.get_mut(&subject) {
+            if existing.key == flight {
+                if is_open {
+                    existing.background_only = false;
+                    existing.cache_id = item_id.clone();
+                    if !existing.listeners.contains(&item_id) {
+                        existing.listeners.push(item_id.clone());
+                        let _ = ctx.events.send(Event::DescriptionRewrite {
+                            item_id,
+                            state: DescriptionRewrite::Running {
+                                model: existing.model.clone(),
+                                effort: existing.effort.clone(),
+                            },
+                        });
+                    }
+                }
+                return StartOutcome::AlreadyRunning;
             }
-            state.flights.insert(
-                item_id.to_owned(),
-                Flight {
-                    key: flight.clone(),
-                    _cancel: cancel,
-                },
-            );
-            let _ = ctx.events.send(Event::DescriptionRewrite {
-                item_id: item_id.to_owned(),
-                state: DescriptionRewrite::Running {
+        }
+        let previous = state.flights.insert(
+            subject.clone(),
+            Flight {
+                key: flight.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                background_only: !is_open,
+                listeners: vec![item_id.clone()],
+                cache_id: item_id.clone(),
+                _cancel: cancel,
+            },
+        );
+        if let Some(prev) = previous {
+            for listener in prev.listeners {
+                if listener != item_id {
+                    let _ = ctx.events.send(Event::DescriptionRewrite {
+                        item_id: listener,
+                        state: DescriptionRewrite::Stopped,
+                    });
+                }
+            }
+        }
+        let _ = ctx.events.send(Event::DescriptionRewrite {
+            item_id,
+            state: DescriptionRewrite::Running {
+                model: model.clone(),
+                effort: effort.clone(),
+            },
+        });
+    }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let outcome = run_rewrite(
+            &ctx,
+            (backend, &model, level),
+            &config,
+            &target,
+            system,
+            cancelled,
+        )
+        .await;
+        let cache = ctx.cache.as_ref().and_then(|c| c.lock().ok());
+        let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.is_current(&subject, &flight) {
+            let _ = done_tx.send(RunCompletion::Cancelled);
+            return;
+        }
+        let Some(finished) = state.flights.remove(&subject) else {
+            let _ = done_tx.send(RunCompletion::Cancelled);
+            return;
+        };
+        let (completion, event_state) = match outcome {
+            Ok(body) => {
+                state.inbox_cli_retry_after = None;
+                let record = DescriptionRewriteRecord {
+                    item_id: finished.cache_id.clone(),
+                    source_hash: hash,
                     model: model.clone(),
                     effort: effort.clone(),
-                },
-            });
-        }
-        let ctx = ctx.clone();
-        let item_id = item_id.to_owned();
-        tokio::spawn(async move {
-            let outcome = run_rewrite(
-                &ctx,
-                (backend, &model, level),
-                &config,
-                &target,
-                system,
-                cancelled,
-            )
-            .await;
-            let cache = ctx.cache.as_ref().and_then(|c| c.lock().ok());
-            let mut state = ctx.rewrites.lock().unwrap_or_else(|p| p.into_inner());
-            if !state.is_current(&item_id, &flight) {
-                return;
-            }
-            state.flights.remove(&item_id);
-            let state = match outcome {
-                Ok(body) => {
-                    let record = DescriptionRewriteRecord {
-                        item_id: item_id.clone(),
-                        source_hash: hash,
-                        model: model.clone(),
-                        effort: effort.clone(),
-                        rewritten: body.clone(),
-                    };
-                    if let Some(cache) = cache.as_ref() {
-                        if let Err(error) = cache.save_description_rewrite(&record) {
-                            tracing::warn!(%item_id, %error, "could not cache description rewrite");
-                        }
+                    rewritten: body.clone(),
+                };
+                if let Some(cache) = cache.as_ref() {
+                    if let Err(error) = cache.save_description_rewrite(&record) {
+                        tracing::warn!(item_id = %finished.cache_id, %error, "could not cache description rewrite");
+                    } else if finished.cache_id != summary_id {
+                        let _ = cache.delete_description_rewrite(&summary_id);
                     }
+                }
+                (
+                    RunCompletion::Succeeded,
                     DescriptionRewrite::Ready {
                         model,
                         effort,
                         body,
                         fresh: true,
-                    }
-                }
-                Err(message) => {
-                    tracing::warn!(%item_id, %message, "description rewrite failed");
-                    DescriptionRewrite::Failed { message }
-                }
-            };
-            let _ = ctx
-                .events
-                .send(Event::DescriptionRewrite { item_id, state });
-        });
-        return;
-    }
+                    },
+                )
+            }
+            Err(message) => {
+                tracing::warn!(item_id = %finished.cache_id, %message, "description rewrite failed");
+                (
+                    RunCompletion::Failed,
+                    DescriptionRewrite::Failed { message },
+                )
+            }
+        };
+        drop(state);
+        drop(cache);
+        for listener in finished.listeners {
+            let _ = ctx.events.send(Event::DescriptionRewrite {
+                item_id: listener,
+                state: event_state.clone(),
+            });
+        }
+        let _ = done_tx.send(completion);
+    });
+    StartOutcome::Started(done_rx)
 }
 
 async fn run_rewrite(
@@ -2192,5 +3304,1672 @@ exec sleep 60
             source_hash("issue", &default_issue, "t", "b", None),
             source_hash("issue", &custom_issue, "t", "b", None),
         );
+    }
+
+    #[cfg(unix)]
+    fn issue_thread(number: u64, updated_at: &str) -> perch_core::Thread {
+        let mut t = super::super::tests::thread(&number.to_string(), &format!("Issue {number}"));
+        t.subject.kind = perch_core::SubjectKind::Issue;
+        t.subject.url = Some(format!("https://api.github.com/repos/a/b/issues/{number}"));
+        t.updated_at = updated_at.parse().unwrap();
+        t
+    }
+
+    #[cfg(unix)]
+    fn issue_json(number: u64, title: &str, body: &str, updated_at: &str) -> String {
+        serde_json::json!({
+            "number": number,
+            "node_id": format!("I_{number}"),
+            "title": title,
+            "body": body,
+            "state": "open",
+            "user": { "login": "rohan", "avatar_url": "" },
+            "labels": [],
+            "comments": 0,
+            "updated_at": updated_at,
+        })
+        .to_string()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_off_by_default_skips_unopened_items() {
+        use super::super::tests::{ctx, serve_by_request};
+        let (base, paths) = serve_by_request(|path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/issues/8" => (
+                    "200 OK",
+                    issue_json(8, "Bug", "Body v1", "2026-09-17T18:00:00Z"),
+                ),
+                "/repos/a/b/issues/8/comments" | "/repos/a/b/issues/8/events" => {
+                    ("200 OK", "[]".into())
+                }
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        let config = cli_config(dir.path());
+        assert!(!config.agent.auto_summarize_inbox);
+        ctx.replace_config(config);
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:00:00Z")], Some("e1"));
+
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+        assert!(paths.lock().unwrap().is_empty());
+        assert!(requests(dir.path()).is_empty());
+        assert!(!events
+            .try_iter()
+            .any(|e| matches!(e, Event::DescriptionRewrite { .. })));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_summarizes_unopened_issue_resummarizes_on_change_and_promotes_cache_on_open(
+    ) {
+        use super::super::tests::{ctx, open_in_slot, serve_by_request, store_issue};
+        let body = Arc::new(std::sync::Mutex::new("Initial issue body".to_string()));
+        let served_body = body.clone();
+        let (base, _) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/issues/8" => {
+                    let current = served_body.lock().unwrap().clone();
+                    (
+                        "200 OK",
+                        issue_json(8, "Bug", &current, "2026-09-17T18:00:00Z"),
+                    )
+                }
+                "/repos/a/b/issues/8/comments" | "/repos/a/b/issues/8/events" => {
+                    ("200 OK", "[]".into())
+                }
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        ctx.rewrites.lock().unwrap().inbox_item_cooldown = Duration::ZERO;
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config);
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:00:00Z")], Some("e1"));
+
+        let subject = SubjectKey::new(
+            perch_core::RepoKey::github("a/b").unwrap(),
+            ItemKind::Issue,
+            8,
+        );
+        let summary_id = subject.summary_id();
+
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 1);
+        assert!(requests(dir.path())[0]["user"]
+            .as_str()
+            .unwrap()
+            .contains("Initial issue body"));
+        assert!(ctx
+            .with_cache(|c| c.load_description_rewrite(&summary_id).unwrap())
+            .unwrap()
+            .is_some());
+
+        // Re-scanning an unchanged inbox does not invoke the agent again.
+        scan_inbox_once(&ctx, gen).await;
+        assert_eq!(requests(dir.path()).len(), 1);
+
+        // Activity that leaves the issue body/title/labels unchanged (e.g. a
+        // new comment) hits the cache and does not re-run the agent.
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:05:00Z")], Some("e2"));
+        scan_inbox_once(&ctx, gen).await;
+        assert_eq!(requests(dir.path()).len(), 1);
+
+        // Editing the issue body and advancing thread activity triggers a
+        // background re-summary.
+        *body.lock().unwrap() = "Edited issue body with root cause".into();
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:10:00Z")], Some("e3"));
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 2);
+        assert!(requests(dir.path())[1]["user"]
+            .as_str()
+            .unwrap()
+            .contains("Edited issue body with root cause"));
+
+        // Opening the issue later promotes the subject-cached summary to the
+        // new Item id with zero additional CLI calls.
+        let item = store_issue(&ctx, 8);
+        open_in_slot(&ctx, &item);
+        let mut opened_issue = item.issue().unwrap().clone();
+        opened_issue.title = "Bug".into();
+        opened_issue.author_login = "rohan".into();
+        opened_issue.body = "Edited issue body with root cause".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((opened_issue, Vec::new())));
+        maybe_start(&ctx, &item.id);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", false);
+        assert_eq!(requests(dir.path()).len(), 2);
+        assert!(ctx
+            .with_cache(|c| c.load_description_rewrite(&item.id).unwrap())
+            .unwrap()
+            .is_some());
+        assert!(ctx
+            .with_cache(|c| c.load_description_rewrite(&summary_id).unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_summarizes_and_resummarizes_unopened_pr_from_bare_repo() {
+        use super::super::tests::{ctx, git, serve_by_request, serve_fixture_git, thread};
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let work = dir.path().join("work");
+        std::fs::create_dir(&remote).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        git(&remote, &["init", "--bare", "-q"]);
+        git(&work, &["init", "-q"]);
+        git(&work, &["checkout", "-qb", "main"]);
+        std::fs::write(work.join("lib.rs"), "pub fn v0() {}\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "base"]);
+        git(&work, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        git(&work, &["checkout", "-qb", "feature"]);
+        std::fs::write(work.join("lib.rs"), "pub fn v1() {}\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "First PR commit"]);
+        let h1 = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/12/head",
+            ],
+        );
+
+        let state = Arc::new(std::sync::Mutex::new((
+            h1.clone(),
+            "Initial PR body".to_string(),
+        )));
+        let served = state.clone();
+        let (base, _) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            let (head, body) = served.lock().unwrap().clone();
+            match path {
+                "/repos/a/b/pulls/12" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "number": 12,
+                        "title": "Add feature",
+                        "body": body,
+                        "state": "open",
+                        "draft": false,
+                        "user": { "login": "alice", "avatar_url": "" },
+                        "head": { "sha": head, "ref": "feature", "repo": { "full_name": "a/b" } },
+                        "base": { "sha": "0000000000000000000000000000000000000000", "ref": "main", "repo": { "full_name": "a/b" } },
+                        "updated_at": "2026-09-17T18:00:00Z",
+                    })
+                    .to_string(),
+                ),
+                "/repos/a/b/issues/12" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "number": 12,
+                        "node_id": "PR_12",
+                        "title": "Add feature",
+                        "body": body,
+                        "state": "open",
+                        "user": { "login": "alice", "avatar_url": "" },
+                        "updated_at": "2026-09-17T18:00:00Z",
+                    })
+                    .to_string(),
+                ),
+                "/repos/a/b/issues/12/comments"
+                | "/repos/a/b/pulls/12/comments"
+                | "/repos/a/b/pulls/12/reviews"
+                | "/repos/a/b/issues/12/events" => ("200 OK", "[]".into()),
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        ctx.rewrites.lock().unwrap().inbox_item_cooldown = Duration::ZERO;
+        let repo_key = perch_core::RepoKey::github("a/b").unwrap();
+        let bare = ctx.preparer.store().bare_path(&repo_key);
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                remote.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config);
+        serve_fixture_git(&ctx, &repo_key, &bare, &remote);
+
+        let mut pr_thread = thread("12", "Add feature");
+        pr_thread.updated_at = "2026-09-17T18:00:00Z".parse().unwrap();
+        ctx.replace_notifications(vec![pr_thread.clone()], Some("e1"));
+
+        let subject = SubjectKey::new(repo_key.clone(), ItemKind::PullRequest, 12);
+        let summary_id = subject.summary_id();
+
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert!(
+            ctx.preparer.worktree_dirs().is_empty(),
+            "background inbox PR summary must not create a worktree"
+        );
+        let calls = requests(dir.path());
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["user"].as_str().unwrap().contains("+pub fn v1()"));
+
+        // Push a new commit to the PR and advance the notification thread.
+        std::fs::write(work.join("lib.rs"), "pub fn v2() {}\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "Second PR commit"]);
+        let h2 = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/12/head",
+            ],
+        );
+        state.lock().unwrap().0 = h2;
+        pr_thread.updated_at = "2026-09-17T18:10:00Z".parse().unwrap();
+        ctx.replace_notifications(vec![pr_thread], Some("e2"));
+
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert!(ctx.preparer.worktree_dirs().is_empty());
+        let calls = requests(dir.path());
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1]["user"].as_str().unwrap().contains("+pub fn v2()"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_attaches_to_inflight_inbox_summary_and_disabling_cancels_only_background_flights(
+    ) {
+        use super::super::tests::{ctx, nowhere, open_in_slot, store_issue};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let mut config = cli_config(dir.path());
+        config.agent.max_concurrent_runs = 1;
+        config.agent.auto_summarize_inbox = true;
+        ctx.runs
+            .set_limits(super::super::runs::BackendLimits::from_agent(&config.agent));
+        ctx.replace_config(config.clone());
+
+        let occupied = ctx
+            .runs
+            .background_slot(perch_core::CLAUDE_CODE)
+            .await
+            .unwrap();
+
+        let item21 = store_issue(&ctx, 21);
+        let issue21 = item21.issue().unwrap().clone();
+        let subject21 = SubjectKey::new(issue21.repo.clone(), ItemKind::Issue, 21);
+        let summary21 = subject21.summary_id();
+
+        let item22 = store_issue(&ctx, 22);
+        let issue22 = item22.issue().unwrap().clone();
+        let subject22 = SubjectKey::new(issue22.repo.clone(), ItemKind::Issue, 22);
+        let summary22 = subject22.summary_id();
+
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        assert!(matches!(
+            start_target(
+                &ctx,
+                Target::Issue {
+                    issue: Box::new(issue21.clone()),
+                },
+                StartMode::Inbox {
+                    item_id: summary21.clone(),
+                    alt_cache_id: None,
+                    inbox_generation: gen,
+                },
+            ),
+            StartOutcome::Started(_)
+        ));
+        assert!(matches!(
+            rewrite_event(&events, &summary21),
+            DescriptionRewrite::Running { .. }
+        ));
+
+        // Opening item 21 while its background summary is in flight attaches
+        // without starting a duplicate CLI run.
+        open_in_slot(&ctx, &item21);
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((issue21.clone(), Vec::new())));
+        maybe_start(&ctx, &item21.id);
+        assert!(matches!(
+            rewrite_event(&events, &item21.id),
+            DescriptionRewrite::Running { .. }
+        ));
+
+        // Start a second background-only flight for unopened item 22.
+        assert!(matches!(
+            start_target(
+                &ctx,
+                Target::Issue {
+                    issue: Box::new(issue22.clone()),
+                },
+                StartMode::Inbox {
+                    item_id: summary22.clone(),
+                    alt_cache_id: None,
+                    inbox_generation: gen,
+                },
+            ),
+            StartOutcome::Started(_)
+        ));
+        assert!(matches!(
+            rewrite_event(&events, &summary22),
+            DescriptionRewrite::Running { .. }
+        ));
+
+        // Turning auto_summarize_inbox off cancels background-only item 22,
+        // leaves attached open item 21 running, and does not mark 22 stopped.
+        let mut off = config;
+        off.agent.auto_summarize_inbox = false;
+        ctx.replace_config(off);
+        assert_eq!(
+            rewrite_event(&events, &summary22),
+            DescriptionRewrite::Stopped
+        );
+        {
+            let state = ctx.rewrites.lock().unwrap();
+            assert!(state.flights.contains_key(&subject21));
+            assert!(!state.flights.contains_key(&subject22));
+            assert!(!state.stopped.contains_key(&subject22));
+        }
+
+        drop(occupied);
+        let mut ready_ids = Vec::new();
+        let end = std::time::Instant::now() + Duration::from_secs(8);
+        while ready_ids.len() < 2 {
+            if let Event::DescriptionRewrite { item_id, state } = events
+                .recv_timeout(end.saturating_duration_since(std::time::Instant::now()))
+                .expect("ready event")
+            {
+                if matches!(state, DescriptionRewrite::Ready { fresh: true, .. }) {
+                    ready_ids.push(item_id);
+                }
+            }
+        }
+        ready_ids.sort();
+        let mut expected = vec![item21.id.clone(), summary21.clone()];
+        expected.sort();
+        assert_eq!(ready_ids, expected);
+        assert_eq!(requests(dir.path()).len(), 1);
+        assert!(ctx
+            .with_cache(|c| c.load_description_rewrite(&item21.id).unwrap())
+            .unwrap()
+            .is_some());
+        assert!(ctx
+            .with_cache(|c| c.load_description_rewrite(&summary21).unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    fn snapshot_with(
+        state: perch_core::SubjectState,
+        churn: Option<(u32, u32)>,
+        at: &str,
+    ) -> perch_core::SubjectSnapshot {
+        perch_core::SubjectSnapshot {
+            author_login: "alice".into(),
+            author_account: None,
+            author_avatar_url: String::new(),
+            state,
+            churn,
+            review_requested: false,
+            participants: Some(Vec::new()),
+            closed_at: None,
+            closed_by: None,
+            at: at.parse().unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_skips_closed_and_merged_items() {
+        use super::super::tests::{ctx, git, serve_by_request, serve_fixture_git, thread};
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let work = dir.path().join("work");
+        std::fs::create_dir(&remote).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        git(&remote, &["init", "--bare", "-q"]);
+        git(&work, &["init", "-q"]);
+        git(&work, &["checkout", "-qb", "main"]);
+        std::fs::write(work.join("lib.rs"), "pub fn v0() {}\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "base"]);
+        git(&work, &["checkout", "-qb", "feature"]);
+        std::fs::write(work.join("lib.rs"), "pub fn v1() {}\n").unwrap();
+        git(&work, &["commit", "-qam", "PR commit"]);
+        let h1 = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/12/head",
+            ],
+        );
+        git(&work, &["checkout", "-q", "main"]);
+        git(&work, &["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
+        git(&work, &["push", "-q", remote.to_str().unwrap(), "main"]);
+
+        let (base, paths) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/pulls/12" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "number": 12,
+                        "title": "Merged PR",
+                        "body": "already merged",
+                        "state": "closed",
+                        "merged": true,
+                        "merged_at": "2026-09-17T18:00:00Z",
+                        "draft": false,
+                        "user": { "login": "alice", "avatar_url": "" },
+                        "head": { "sha": h1, "ref": "feature", "repo": { "full_name": "a/b" } },
+                        "base": { "sha": "0000000000000000000000000000000000000000", "ref": "main", "repo": { "full_name": "a/b" } },
+                        "updated_at": "2026-09-17T18:00:00Z",
+                    })
+                    .to_string(),
+                ),
+                "/repos/a/b/issues/9" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "number": 9,
+                        "node_id": "I_9",
+                        "title": "Closed issue",
+                        "body": "closed upstream",
+                        "state": "closed",
+                        "user": { "login": "rohan", "avatar_url": "" },
+                        "labels": [],
+                        "comments": 0,
+                        "updated_at": "2026-09-17T18:00:00Z",
+                    })
+                    .to_string(),
+                ),
+                "/repos/a/b/issues/9/comments" | "/repos/a/b/issues/9/events" => {
+                    ("200 OK", "[]".into())
+                }
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        let repo_key = perch_core::RepoKey::github("a/b").unwrap();
+        let bare = ctx.preparer.store().bare_path(&repo_key);
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                remote.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config);
+        serve_fixture_git(&ctx, &repo_key, &bare, &remote);
+
+        // Issue #10 already has a closed snapshot: skipped before even querying the forge.
+        let mut closed_snapshot_issue = issue_thread(10, "2026-09-17T18:00:00Z");
+        closed_snapshot_issue.subject_snapshot = Some(snapshot_with(
+            perch_core::SubjectState::IssueClosed,
+            None,
+            "2026-09-17T18:00:00Z",
+        ));
+        // Issue #9 and PR #12 have no snapshot yet; the forge reports them closed/merged.
+        let closed_remote_issue = issue_thread(9, "2026-09-17T18:00:00Z");
+        let mut merged_pr = thread("12", "Merged PR");
+        merged_pr.updated_at = "2026-09-17T18:00:00Z".parse().unwrap();
+
+        ctx.replace_notifications(
+            vec![closed_snapshot_issue, closed_remote_issue, merged_pr],
+            Some("e1"),
+        );
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+
+        assert!(requests(dir.path()).is_empty());
+        assert!(!events
+            .try_iter()
+            .any(|e| matches!(e, Event::DescriptionRewrite { .. })));
+        assert!(
+            !paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("/issues/10")),
+            "known-closed snapshot should not query the forge"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_retries_after_cli_failure_backoff_and_stops_pass_on_failure() {
+        use super::super::tests::{ctx, serve_by_request};
+        let (base, paths) = serve_by_request(|path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/issues/8" => (
+                    "200 OK",
+                    issue_json(8, "First", "Body 8", "2026-09-17T18:00:00Z"),
+                ),
+                "/repos/a/b/issues/9" => (
+                    "200 OK",
+                    issue_json(9, "Second", "Body 9", "2026-09-17T17:59:00Z"),
+                ),
+                "/repos/a/b/issues/10" => (
+                    "200 OK",
+                    issue_json(10, "Third", "Body 10", "2026-09-17T17:58:00Z"),
+                ),
+                "/repos/a/b/issues/8/comments"
+                | "/repos/a/b/issues/8/events"
+                | "/repos/a/b/issues/9/comments"
+                | "/repos/a/b/issues/9/events"
+                | "/repos/a/b/issues/10/comments"
+                | "/repos/a/b/issues/10/events" => ("200 OK", "[]".into()),
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        ctx.rewrites.lock().unwrap().inbox_failure_backoff = Duration::from_secs(60);
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        let good_cli = std::fs::read(dir.path().join("summary-cli")).unwrap();
+        let failed_log = dir.path().join("failed-launches");
+        std::fs::write(
+            dir.path().join("summary-cli"),
+            format!(
+                "#!/bin/sh\necho x >> '{}'\necho usage limit >&2\nexit 1\n",
+                failed_log.display()
+            ),
+        )
+        .unwrap();
+        ctx.replace_config(config);
+        ctx.replace_notifications(
+            vec![
+                issue_thread(8, "2026-09-17T18:00:00Z"),
+                issue_thread(9, "2026-09-17T17:59:00Z"),
+                issue_thread(10, "2026-09-17T17:58:00Z"),
+            ],
+            Some("e1"),
+        );
+
+        let subject8 = SubjectKey::new(
+            perch_core::RepoKey::github("a/b").unwrap(),
+            ItemKind::Issue,
+            8,
+        );
+        let subject9 = SubjectKey::new(
+            perch_core::RepoKey::github("a/b").unwrap(),
+            ItemKind::Issue,
+            9,
+        );
+        let subject10 = SubjectKey::new(
+            perch_core::RepoKey::github("a/b").unwrap(),
+            ItemKind::Issue,
+            10,
+        );
+        let summary8 = subject8.summary_id();
+        let summary9 = subject9.summary_id();
+        let summary10 = subject10.summary_id();
+
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary8),
+            DescriptionRewrite::Running { .. }
+        ));
+        assert!(matches!(
+            rewrite_event(&events, &summary8),
+            DescriptionRewrite::Failed { .. }
+        ));
+        // Failing on #8 aborts the rest of the pass before touching #9 or #10.
+        assert!(!paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("/issues/9") || p.contains("/issues/10")));
+        assert!(!ctx
+            .rewrites
+            .lock()
+            .unwrap()
+            .inbox_observed
+            .contains_key(&subject8));
+        assert!(ctx.rewrites.lock().unwrap().inbox_cli_retry_after.is_some());
+        let failed_count = || {
+            std::fs::read_to_string(&failed_log)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        assert_eq!(failed_count(), 1);
+        let paths_after_first = paths.lock().unwrap().len();
+
+        // Subsequent polls while the shared CLI pause is active must not launch
+        // more failing runs or even hit the forge for remaining unread items.
+        scan_inbox_once(&ctx, gen).await;
+        scan_inbox_once(&ctx, gen).await;
+        assert_eq!(failed_count(), 1);
+        assert_eq!(paths.lock().unwrap().len(), paths_after_first);
+
+        // Restore the CLI and expire the shared CLI pause: the next scan
+        // retries #8 and summarizes all three unread items in order, clearing
+        // the shared pause.
+        std::fs::write(dir.path().join("summary-cli"), good_cli).unwrap();
+        ctx.rewrites
+            .lock()
+            .unwrap()
+            .inbox_cli_retry_after
+            .as_mut()
+            .unwrap()
+            .0 = Instant::now() - Duration::from_secs(1);
+        scan_inbox_once(&ctx, gen).await;
+        for summary in [&summary8, &summary9, &summary10] {
+            assert!(matches!(
+                rewrite_event(&events, summary),
+                DescriptionRewrite::Running { .. }
+            ));
+            expect_ready(rewrite_event(&events, summary), "default-model", true);
+        }
+        assert_eq!(requests(dir.path()).len(), 3);
+        assert!(ctx.rewrites.lock().unwrap().inbox_cli_retry_after.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_does_not_preempt_or_downgrade_active_open_flight() {
+        use super::super::tests::{ctx, nowhere, open_in_slot, store_issue};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let mut config = cli_config(dir.path());
+        config.agent.max_concurrent_runs = 1;
+        config.agent.auto_summarize_inbox = true;
+        ctx.runs
+            .set_limits(super::super::runs::BackendLimits::from_agent(&config.agent));
+        ctx.replace_config(config.clone());
+
+        let occupied = ctx
+            .runs
+            .background_slot(perch_core::CLAUDE_CODE)
+            .await
+            .unwrap();
+        let item = store_issue(&ctx, 21);
+        let issue = item.issue().unwrap().clone();
+        let subject = SubjectKey::new(issue.repo.clone(), ItemKind::Issue, 21);
+        open_in_slot(&ctx, &item);
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((issue.clone(), Vec::new())));
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+
+        let mut edited = issue.clone();
+        edited.body = "edited upstream".into();
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        assert!(matches!(
+            start_target(
+                &ctx,
+                Target::Issue {
+                    issue: Box::new(edited),
+                },
+                StartMode::Inbox {
+                    item_id: subject.summary_id(),
+                    alt_cache_id: Some(item.id.clone()),
+                    inbox_generation: gen,
+                },
+            ),
+            StartOutcome::OpenFlightActive
+        ));
+        assert!(!ctx.rewrites.lock().unwrap().flights[&subject].background_only);
+
+        let mut off = config;
+        off.agent.auto_summarize_inbox = false;
+        ctx.replace_config(off);
+        assert!(ctx.rewrites.lock().unwrap().flights.contains_key(&subject));
+        drop(occupied);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_skips_read_items_until_pr_churn_changes() {
+        use super::super::tests::{ctx, git, serve_by_request, serve_fixture_git, thread};
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let work = dir.path().join("work");
+        std::fs::create_dir(&remote).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        git(&remote, &["init", "--bare", "-q"]);
+        git(&work, &["init", "-q"]);
+        git(&work, &["checkout", "-qb", "main"]);
+        std::fs::write(work.join("lib.rs"), "pub fn v0() {}\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "base"]);
+        git(&work, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        git(&work, &["checkout", "-qb", "feature"]);
+        std::fs::write(work.join("lib.rs"), "pub fn v1() {}\n").unwrap();
+        git(&work, &["commit", "-qam", "PR v1"]);
+        let h1 = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/15/head",
+            ],
+        );
+
+        let head = Arc::new(std::sync::Mutex::new(h1));
+        let served_head = head.clone();
+        let (base, paths) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            let sha = served_head.lock().unwrap().clone();
+            match path {
+                "/repos/a/b/pulls/15" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "number": 15,
+                        "title": "Read PR",
+                        "body": "pr body",
+                        "state": "open",
+                        "draft": false,
+                        "user": { "login": "alice", "avatar_url": "" },
+                        "head": { "sha": sha, "ref": "feature", "repo": { "full_name": "a/b" } },
+                        "base": { "sha": "0000000000000000000000000000000000000000", "ref": "main", "repo": { "full_name": "a/b" } },
+                        "updated_at": "2026-09-17T18:00:00Z",
+                    })
+                    .to_string(),
+                ),
+                "/repos/a/b/issues/15" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "number": 15,
+                        "node_id": "PR_15",
+                        "title": "Read PR",
+                        "body": "pr body",
+                        "state": "open",
+                        "user": { "login": "alice", "avatar_url": "" },
+                        "updated_at": "2026-09-17T18:00:00Z",
+                    })
+                    .to_string(),
+                ),
+                "/repos/a/b/issues/15/comments"
+                | "/repos/a/b/pulls/15/comments"
+                | "/repos/a/b/pulls/15/reviews"
+                | "/repos/a/b/issues/15/events" => ("200 OK", "[]".into()),
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        let repo_key = perch_core::RepoKey::github("a/b").unwrap();
+        let bare = ctx.preparer.store().bare_path(&repo_key);
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                remote.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config);
+        serve_fixture_git(&ctx, &repo_key, &bare, &remote);
+
+        let mut read_issue = issue_thread(8, "2026-09-17T18:00:00Z");
+        read_issue.unread = false;
+        let mut read_pr = thread("15", "Read PR");
+        read_pr.unread = false;
+        read_pr.subject_snapshot = Some(snapshot_with(
+            perch_core::SubjectState::PrOpen,
+            Some((1, 1)),
+            "2026-09-17T18:00:00Z",
+        ));
+        ctx.replace_notifications(vec![read_issue.clone(), read_pr.clone()], Some("e1"));
+
+        // First scan baselines the read PR's churn without fetching or running.
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+        assert!(paths.lock().unwrap().is_empty());
+        assert!(requests(dir.path()).is_empty());
+
+        // Push a new commit and advance the read PR's churn (still read).
+        std::fs::write(work.join("lib.rs"), "pub fn v2() {}\npub fn extra() {}\n").unwrap();
+        git(&work, &["commit", "-qam", "PR v2"]);
+        let h2 = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/15/head",
+            ],
+        );
+        *head.lock().unwrap() = h2;
+        read_pr.subject_snapshot = Some(snapshot_with(
+            perch_core::SubjectState::PrOpen,
+            Some((2, 1)),
+            "2026-09-17T18:05:00Z",
+        ));
+        ctx.replace_notifications(vec![read_issue, read_pr], Some("e2"));
+
+        let summary_id = SubjectKey::new(repo_key, ItemKind::PullRequest, 15).summary_id();
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        let calls = requests(dir.path());
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["user"]
+            .as_str()
+            .unwrap()
+            .contains("+pub fn extra()"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_throttles_per_item_refreshes_and_runs_after_cooldown() {
+        use super::super::tests::{ctx, serve_by_request};
+        let body = Arc::new(std::sync::Mutex::new("Body v1".to_string()));
+        let served_body = body.clone();
+        let (base, paths) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/issues/8" => (
+                    "200 OK",
+                    issue_json(
+                        8,
+                        "Bug",
+                        &served_body.lock().unwrap(),
+                        "2026-09-17T18:00:00Z",
+                    ),
+                ),
+                "/repos/a/b/issues/8/comments" | "/repos/a/b/issues/8/events" => {
+                    ("200 OK", "[]".into())
+                }
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        // Default 5-minute cooldown stays active.
+        assert_eq!(
+            ctx.rewrites.lock().unwrap().inbox_item_cooldown,
+            INBOX_ITEM_COOLDOWN
+        );
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config);
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:00:00Z")], Some("e1"));
+
+        let subject = SubjectKey::new(
+            perch_core::RepoKey::github("a/b").unwrap(),
+            ItemKind::Issue,
+            8,
+        );
+        let summary_id = subject.summary_id();
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+
+        // First summary runs immediately.
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 1);
+        let paths_after_first = paths.lock().unwrap().len();
+
+        // A quick follow-up edit inside the 5-minute window is throttled
+        // without hitting the forge or running the agent.
+        *body.lock().unwrap() = "Body v2".into();
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:01:00Z")], Some("e2"));
+        scan_inbox_once(&ctx, gen).await;
+        assert_eq!(paths.lock().unwrap().len(), paths_after_first);
+        assert_eq!(requests(dir.path()).len(), 1);
+
+        // Once the 5-minute cooldown elapses, the deferred update runs.
+        ctx.rewrites.lock().unwrap().inbox_last_run.insert(
+            subject,
+            Instant::now() - INBOX_ITEM_COOLDOWN - Duration::from_secs(1),
+        );
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 2);
+        assert!(requests(dir.path())[1]["user"]
+            .as_str()
+            .unwrap()
+            .contains("Body v2"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_preserves_open_item_summary_and_promotes_on_refresh() {
+        use super::super::tests::{ctx, open_in_slot, serve_by_request, store_issue};
+        let body = Arc::new(std::sync::Mutex::new("Body v1".to_string()));
+        let served_body = body.clone();
+        let (base, _) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/issues/8" => (
+                    "200 OK",
+                    issue_json(
+                        8,
+                        "Bug",
+                        &served_body.lock().unwrap(),
+                        "2026-09-17T18:00:00Z",
+                    ),
+                ),
+                "/repos/a/b/issues/8/comments" | "/repos/a/b/issues/8/events" => {
+                    ("200 OK", "[]".into())
+                }
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        ctx.rewrites.lock().unwrap().inbox_item_cooldown = Duration::ZERO;
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config);
+
+        // Open issue #8 at v1 and let its normal open-item summary finish.
+        let item = store_issue(&ctx, 8);
+        open_in_slot(&ctx, &item);
+        let mut opened = item.issue().unwrap().clone();
+        opened.title = "Bug".into();
+        opened.author_login = "rohan".into();
+        opened.body = "Body v1".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((opened.clone(), Vec::new())));
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &item.id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 1);
+
+        let subject = SubjectKey::new(opened.repo.clone(), ItemKind::Issue, 8);
+        let summary_id = subject.summary_id();
+
+        // Comment-only inbox update while open hits item.id's cache (0 runs).
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:02:00Z")], Some("e1"));
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+        assert_eq!(requests(dir.path()).len(), 1);
+
+        // Upstream edit to v2 while open summarizes under summary_id without
+        // disturbing item.id's open v1 summary.
+        *body.lock().unwrap() = "Body v2".into();
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:05:00Z")], Some("e2"));
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 2);
+
+        // Refreshing the open view to v2 promotes summary_id -> item.id with
+        // zero additional CLI calls.
+        opened.body = "Body v2".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue = Some(Arc::new((opened, Vec::new())));
+        maybe_start(&ctx, &item.id);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", false);
+        assert_eq!(requests(dir.path()).len(), 2);
+        assert!(ctx
+            .with_cache(|c| c.load_description_rewrite(&summary_id).unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_summarize_inbox_concurrent_settings_reload_does_not_deadlock() {
+        use super::super::tests::{ctx, nowhere};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
+        let mut config = cli_config(dir.path());
+        config.agent.summary_model = Some("off".into());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config.clone());
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:00:00Z")], Some("e1"));
+
+        let scanner_ctx = ctx.clone();
+        let scanner = tokio::spawn(async move {
+            for _ in 0..400 {
+                schedule_inbox_summaries(&scanner_ctx);
+                tokio::task::yield_now().await;
+            }
+        });
+        let reloader_ctx = ctx.clone();
+        let reloader = tokio::spawn(async move {
+            for i in 0..400 {
+                let mut next = config.clone();
+                next.agent.auto_summarize_inbox = i % 2 == 0;
+                reloader_ctx.replace_config(next);
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            scanner.await.unwrap();
+            reloader.await.unwrap();
+        })
+        .await
+        .expect("concurrent inbox scan loop and config reload must not deadlock");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_previously_opened_item_reopen_joins_running_and_avoids_stale_rerun(
+    ) {
+        use super::super::tests::{ctx, open_in_slot, serve_by_request, store_issue};
+        let body = Arc::new(std::sync::Mutex::new("Body v1".to_string()));
+        let served_body = body.clone();
+        let (base, _) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/issues/8" => (
+                    "200 OK",
+                    issue_json(
+                        8,
+                        "Bug",
+                        &served_body.lock().unwrap(),
+                        "2026-09-17T18:00:00Z",
+                    ),
+                ),
+                "/repos/a/b/issues/8/comments" | "/repos/a/b/issues/8/events" => {
+                    ("200 OK", "[]".into())
+                }
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        ctx.rewrites.lock().unwrap().inbox_item_cooldown = Duration::ZERO;
+        let mut config = cli_config(dir.path());
+        config.agent.max_concurrent_runs = 1;
+        config.agent.auto_summarize_inbox = true;
+        ctx.runs
+            .set_limits(super::super::runs::BackendLimits::from_agent(&config.agent));
+        ctx.replace_config(config);
+
+        // Open issue #8 at v1, cache its summary under item.id, then close it.
+        let item = store_issue(&ctx, 8);
+        open_in_slot(&ctx, &item);
+        let mut opened = item.issue().unwrap().clone();
+        opened.title = "Bug".into();
+        opened.author_login = "rohan".into();
+        opened.body = "Body v1".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((opened.clone(), Vec::new())));
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &item.id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 1);
+        *ctx.slot.lock().unwrap() = None;
+
+        let subject = SubjectKey::new(opened.repo.clone(), ItemKind::Issue, 8);
+        let summary_id = subject.summary_id();
+
+        // Scenario 1 (background finishes before user clicks):
+        // Upstream edits #8 to v2 while closed. Background scan summarizes v2
+        // under summary_id, leaving item.id's cached v1 summary intact.
+        *body.lock().unwrap() = "Body v2".into();
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:05:00Z")], Some("e1"));
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 2);
+
+        // Clicking #8 opens the cached local v1 snapshot first: must hit
+        // item.id's v1 cache with zero throwaway CLI runs, then refetching v2
+        // promotes summary_id -> item.id with zero additional CLI runs.
+        open_in_slot(&ctx, &item);
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((opened.clone(), Vec::new())));
+        maybe_start(&ctx, &item.id);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", false);
+        assert_eq!(requests(dir.path()).len(), 2);
+
+        opened.body = "Body v2".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((opened.clone(), Vec::new())));
+        maybe_start(&ctx, &item.id);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", false);
+        assert_eq!(requests(dir.path()).len(), 2);
+        assert!(ctx
+            .with_cache(|c| c.load_description_rewrite(&summary_id).unwrap())
+            .unwrap()
+            .is_none());
+
+        // Scenario 2 (user clicks while background is still running):
+        // Close #8, hold the sole background slot so v3's background summary
+        // stays in flight, then reopen #8 at cached v2 followed by v3 refetch.
+        *ctx.slot.lock().unwrap() = None;
+        let occupied = ctx
+            .runs
+            .background_slot(perch_core::CLAUDE_CODE)
+            .await
+            .unwrap();
+        let mut issue_v3 = opened.clone();
+        issue_v3.body = "Body v3".into();
+        assert!(matches!(
+            start_target(
+                &ctx,
+                Target::Issue {
+                    issue: Box::new(issue_v3.clone()),
+                },
+                StartMode::Inbox {
+                    item_id: summary_id.clone(),
+                    alt_cache_id: Some(item.id.clone()),
+                    inbox_generation: gen,
+                },
+            ),
+            StartOutcome::Started(_)
+        ));
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+
+        // Opening cached local snapshot v2 hits item.id's cache AND leaves the
+        // in-flight background v3 run alive.
+        open_in_slot(&ctx, &item);
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((opened.clone(), Vec::new())));
+        maybe_start(&ctx, &item.id);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", false);
+        assert!(
+            ctx.rewrites.lock().unwrap().flights.contains_key(&subject),
+            "serving cached local v2 must not cancel the in-flight background v3 summary"
+        );
+
+        // Refetch delivers v3 and attaches to the already-running v3 flight.
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue = Some(Arc::new((issue_v3, Vec::new())));
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+        assert!(!ctx.rewrites.lock().unwrap().flights[&subject].background_only);
+
+        drop(occupied);
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 3);
+        assert!(requests(dir.path())[2]["user"]
+            .as_str()
+            .unwrap()
+            .contains("Body v3"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_background_cache_hit_does_not_preempt_active_open_flight() {
+        use super::super::tests::{ctx, nowhere, open_in_slot, store_issue};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let mut config = cli_config(dir.path());
+        config.agent.max_concurrent_runs = 1;
+        config.agent.auto_summarize_inbox = true;
+        ctx.runs
+            .set_limits(super::super::runs::BackendLimits::from_agent(&config.agent));
+        ctx.replace_config(config);
+
+        // Cache v1 under item.id first.
+        let item = store_issue(&ctx, 25);
+        open_in_slot(&ctx, &item);
+        let mut issue_v1 = item.issue().unwrap().clone();
+        issue_v1.body = "Body v1".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((issue_v1.clone(), Vec::new())));
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &item.id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 1);
+
+        // Hold slot and start an active open-item flight for v2.
+        let occupied = ctx
+            .runs
+            .background_slot(perch_core::CLAUDE_CODE)
+            .await
+            .unwrap();
+        let mut issue_v2 = issue_v1.clone();
+        issue_v2.body = "Body v2".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue = Some(Arc::new((issue_v2, Vec::new())));
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+
+        // A stale background inbox check for v1 (which hits cache!) must return
+        // OpenFlightActive without killing the open v2 flight or emitting v1.
+        let subject = SubjectKey::new(issue_v1.repo.clone(), ItemKind::Issue, 25);
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        assert!(matches!(
+            start_target(
+                &ctx,
+                Target::Issue {
+                    issue: Box::new(issue_v1),
+                },
+                StartMode::Inbox {
+                    item_id: subject.summary_id(),
+                    alt_cache_id: Some(item.id.clone()),
+                    inbox_generation: gen,
+                },
+            ),
+            StartOutcome::OpenFlightActive
+        ));
+        assert!(ctx.rewrites.lock().unwrap().flights.contains_key(&subject));
+        assert!(!events
+            .try_iter()
+            .any(|e| matches!(e, Event::DescriptionRewrite { .. })));
+
+        drop(occupied);
+        expect_ready(rewrite_event(&events, &item.id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_background_run_preserves_stopped_state_for_play() {
+        use super::super::tests::{ctx, open_in_slot, serve_by_request, store_issue};
+        let (base, _) = serve_by_request(|path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/issues/8" => (
+                    "200 OK",
+                    issue_json(8, "Bug", "Body v2", "2026-09-17T18:05:00Z"),
+                ),
+                "/repos/a/b/issues/8/comments" | "/repos/a/b/issues/8/events" => {
+                    ("200 OK", "[]".into())
+                }
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        ctx.rewrites.lock().unwrap().inbox_item_cooldown = Duration::ZERO;
+        let mut config = cli_config(dir.path());
+        config.agent.max_concurrent_runs = 1;
+        config.agent.auto_summarize_inbox = true;
+        ctx.runs
+            .set_limits(super::super::runs::BackendLimits::from_agent(&config.agent));
+        ctx.replace_config(config);
+
+        // Open issue #8 at v1 while slot is occupied, then click Stop.
+        let occupied = ctx
+            .runs
+            .background_slot(perch_core::CLAUDE_CODE)
+            .await
+            .unwrap();
+        let item = store_issue(&ctx, 8);
+        open_in_slot(&ctx, &item);
+        let mut opened = item.issue().unwrap().clone();
+        opened.title = "Bug".into();
+        opened.author_login = "rohan".into();
+        opened.body = "Body v1".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue =
+            Some(Arc::new((opened.clone(), Vec::new())));
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+        stop(&ctx, &item.id);
+        assert_eq!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Stopped
+        );
+        drop(occupied);
+
+        // Background scan summarizes newer upstream v2 under summary_id.
+        let subject = SubjectKey::new(opened.repo.clone(), ItemKind::Issue, 8);
+        let summary_id = subject.summary_id();
+        ctx.replace_notifications(vec![issue_thread(8, "2026-09-17T18:05:00Z")], Some("e1"));
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &summary_id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 1);
+        assert!(
+            ctx.rewrites.lock().unwrap().stopped.contains_key(&subject),
+            "background inbox run must not clear the open view's Stop marker"
+        );
+
+        // Clicking Play on the open v1 view must still restart its summary.
+        restart_stopped(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(rewrite_event(&events, &item.id), "default-model", true);
+        assert_eq!(requests(dir.path()).len(), 2);
+        assert!(requests(dir.path())[1]["user"]
+            .as_str()
+            .unwrap()
+            .contains("Body v1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_git_fetch_failure_backs_off_and_retries() {
+        use super::super::tests::{ctx, git, serve_by_request, serve_fixture_git, thread};
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let backup = dir.path().join("remote-backup.git");
+        let work = dir.path().join("work");
+        std::fs::create_dir(&remote).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        git(&remote, &["init", "--bare", "-q"]);
+        git(&work, &["init", "-q"]);
+        git(&work, &["checkout", "-qb", "main"]);
+        std::fs::write(work.join("lib.rs"), "pub fn v0() {}\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "base"]);
+        git(&work, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        git(&work, &["checkout", "-qb", "feature"]);
+        std::fs::write(work.join("lib.rs"), "pub fn v1() {}\n").unwrap();
+        git(&work, &["commit", "-qam", "PR v1"]);
+        let h1 = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/12/head",
+            ],
+        );
+
+        let (base, _) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            match path {
+                "/repos/a/b/pulls/12" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "number": 12,
+                        "title": "Flaky git PR",
+                        "body": "pr body",
+                        "state": "open",
+                        "draft": false,
+                        "user": { "login": "alice", "avatar_url": "" },
+                        "head": { "sha": h1, "ref": "feature", "repo": { "full_name": "a/b" } },
+                        "base": { "sha": "0000000000000000000000000000000000000000", "ref": "main", "repo": { "full_name": "a/b" } },
+                        "updated_at": "2026-09-17T18:00:00Z",
+                    })
+                    .to_string(),
+                ),
+                "/repos/a/b/issues/12" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "number": 12,
+                        "node_id": "PR_12",
+                        "title": "Flaky git PR",
+                        "body": "pr body",
+                        "state": "open",
+                        "user": { "login": "alice", "avatar_url": "" },
+                        "updated_at": "2026-09-17T18:00:00Z",
+                    })
+                    .to_string(),
+                ),
+                "/repos/a/b/issues/9" => (
+                    "200 OK",
+                    issue_json(9, "Healthy issue", "Body 9", "2026-09-17T17:59:00Z"),
+                ),
+                "/repos/a/b/issues/12/comments"
+                | "/repos/a/b/pulls/12/comments"
+                | "/repos/a/b/pulls/12/reviews"
+                | "/repos/a/b/issues/12/events"
+                | "/repos/a/b/issues/9/comments"
+                | "/repos/a/b/issues/9/events" => ("200 OK", "[]".into()),
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        ctx.rewrites.lock().unwrap().inbox_failure_backoff = Duration::from_secs(60);
+        let repo_key = perch_core::RepoKey::github("a/b").unwrap();
+        let bare = ctx.preparer.store().bare_path(&repo_key);
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                remote.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config);
+        serve_fixture_git(&ctx, &repo_key, &bare, &remote);
+
+        // Temporarily take the remote offline so git fetch fails with Error::Git.
+        std::fs::rename(&remote, &backup).unwrap();
+
+        let mut pr_thread = thread("12", "Flaky git PR");
+        pr_thread.updated_at = "2026-09-17T18:00:00Z".parse().unwrap();
+        let healthy_issue = issue_thread(9, "2026-09-17T17:59:00Z");
+        ctx.replace_notifications(vec![pr_thread, healthy_issue], Some("e1"));
+
+        let pr_subject = SubjectKey::new(repo_key.clone(), ItemKind::PullRequest, 12);
+        let pr_summary_id = pr_subject.summary_id();
+        let issue_summary_id = SubjectKey::new(repo_key, ItemKind::Issue, 9).summary_id();
+
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+
+        // PR #12 failed git fetch -> backed off (not settled), while issue #9
+        // still completed in the same pass.
+        assert!(matches!(
+            rewrite_event(&events, &issue_summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(
+            rewrite_event(&events, &issue_summary_id),
+            "default-model",
+            true,
+        );
+        assert_eq!(requests(dir.path()).len(), 1);
+        {
+            let state = ctx.rewrites.lock().unwrap();
+            assert!(!state.inbox_observed.contains_key(&pr_subject));
+            assert!(state.inbox_retry_after.contains_key(&pr_subject));
+            assert!(state.inbox_cli_retry_after.is_none());
+        }
+
+        // Bring the remote back. While #12's backoff is still active, a poll
+        // skips #12; once backoff expires, #12 is retried and succeeds without
+        // waiting for new PR activity.
+        std::fs::rename(&backup, &remote).unwrap();
+        scan_inbox_once(&ctx, gen).await;
+        assert_eq!(requests(dir.path()).len(), 1);
+
+        ctx.rewrites
+            .lock()
+            .unwrap()
+            .inbox_retry_after
+            .get_mut(&pr_subject)
+            .unwrap()
+            .0 = Instant::now() - Duration::from_secs(1);
+        scan_inbox_once(&ctx, gen).await;
+        assert!(matches!(
+            rewrite_event(&events, &pr_summary_id),
+            DescriptionRewrite::Running { .. }
+        ));
+        expect_ready(
+            rewrite_event(&events, &pr_summary_id),
+            "default-model",
+            true,
+        );
+        assert_eq!(requests(dir.path()).len(), 2);
+        assert!(!ctx
+            .rewrites
+            .lock()
+            .unwrap()
+            .inbox_retry_after
+            .contains_key(&pr_subject));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_summarize_inbox_new_arrival_preempts_remaining_queue_mid_pass() {
+        use super::super::tests::{ctx, serve_by_request};
+        let injected_ctx: Arc<std::sync::Mutex<Option<Ctx>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let inject = injected_ctx.clone();
+        let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let injected_flag = injected.clone();
+        let (base, _) = serve_by_request(move |path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/repos/a/b/issues/1"
+                && !injected_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(ctx) = inject.lock().unwrap().as_ref() {
+                    ctx.replace_notifications(
+                        vec![
+                            issue_thread(99, "2026-09-17T18:05:00Z"),
+                            issue_thread(1, "2026-09-17T18:03:00Z"),
+                            issue_thread(2, "2026-09-17T18:02:00Z"),
+                            issue_thread(3, "2026-09-17T18:01:00Z"),
+                        ],
+                        Some("e2"),
+                    );
+                }
+            }
+            match path {
+                "/repos/a/b/issues/1" => (
+                    "200 OK",
+                    issue_json(1, "Issue 1", "Body 1", "2026-09-17T18:03:00Z"),
+                ),
+                "/repos/a/b/issues/2" => (
+                    "200 OK",
+                    issue_json(2, "Issue 2", "Body 2", "2026-09-17T18:02:00Z"),
+                ),
+                "/repos/a/b/issues/3" => (
+                    "200 OK",
+                    issue_json(3, "Issue 3", "Body 3", "2026-09-17T18:01:00Z"),
+                ),
+                "/repos/a/b/issues/99" => (
+                    "200 OK",
+                    issue_json(99, "Issue 99", "Body 99", "2026-09-17T18:05:00Z"),
+                ),
+                p if p.ends_with("/comments") || p.ends_with("/events") => ("200 OK", "[]".into()),
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = ctx(dir.path(), &base, &[]);
+        *injected_ctx.lock().unwrap() = Some(ctx.clone());
+        let mut config = cli_config(dir.path());
+        config.agent.auto_summarize_inbox = true;
+        ctx.replace_config(config);
+        ctx.replace_notifications(
+            vec![
+                issue_thread(1, "2026-09-17T18:03:00Z"),
+                issue_thread(2, "2026-09-17T18:02:00Z"),
+                issue_thread(3, "2026-09-17T18:01:00Z"),
+            ],
+            Some("e1"),
+        );
+
+        let gen = ctx.rewrites.lock().unwrap().inbox_generation;
+        scan_inbox_once(&ctx, gen).await;
+
+        let order: Vec<String> = requests(dir.path())
+            .into_iter()
+            .map(|r| {
+                let user = r["user"].as_str().unwrap();
+                for n in [99, 1, 2, 3] {
+                    if user.contains(&format!("Body {n}")) {
+                        return format!("#{n}");
+                    }
+                }
+                panic!("unexpected prompt: {user}");
+            })
+            .collect();
+        assert_eq!(order, vec!["#1", "#99", "#2", "#3"]);
     }
 }

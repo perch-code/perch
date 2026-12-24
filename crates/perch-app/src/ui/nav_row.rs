@@ -100,19 +100,26 @@ impl AgentActivity {
     pub fn new(state: AppState) -> Self {
         let items = Memo::new(move |_| state.active_agent_items());
         // Inbox notifications and Browse results know the subject, not
-        // which of its checkouts an agent is working on.
+        // which of its checkouts an agent is working on. Unopened inbox
+        // background summaries emit under `SubjectKey::summary_id`.
         let subjects = Memo::new(move |_| {
             items.with(|active| {
                 if active.is_empty() {
                     return HashSet::new();
                 }
+                let mut subjects: HashSet<SubjectKey> = active
+                    .iter()
+                    .filter_map(|id| SubjectKey::parse_summary_id(id))
+                    .collect();
                 state.items.with(|all| {
-                    all.iter()
-                        .filter(|item| active.contains(&item.id))
-                        .filter_map(|item| item.subject.as_ref())
-                        .map(crate::state::subject_key)
-                        .collect()
-                })
+                    subjects.extend(
+                        all.iter()
+                            .filter(|item| active.contains(&item.id))
+                            .filter_map(|item| item.subject.as_ref())
+                            .map(crate::state::subject_key),
+                    );
+                });
+                subjects
             })
         });
         Self { items, subjects }

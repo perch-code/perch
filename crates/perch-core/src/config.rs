@@ -969,6 +969,8 @@ pub struct RawAgentConfig {
     #[serde(default)]
     pub summary_effort: Option<String>,
     #[serde(default)]
+    pub auto_summarize_inbox: bool,
+    #[serde(default)]
     pub review_consolidation_model: Option<String>,
     #[serde(default)]
     pub review_consolidation_effort: Option<String>,
@@ -1009,6 +1011,7 @@ impl Default for RawAgentConfig {
             model: default_model(),
             summary_model: None,
             summary_effort: None,
+            auto_summarize_inbox: false,
             review_consolidation_model: None,
             review_consolidation_effort: None,
             effort: default_effort(),
@@ -1036,6 +1039,7 @@ impl std::fmt::Debug for RawAgentConfig {
             .field("model", &self.model)
             .field("summary_model", &self.summary_model)
             .field("summary_effort", &self.summary_effort)
+            .field("auto_summarize_inbox", &self.auto_summarize_inbox)
             .field(
                 "review_consolidation_model",
                 &self.review_consolidation_model,
@@ -1073,6 +1077,7 @@ impl RawAgentConfig {
             model: self.model,
             summary_model: self.summary_model,
             summary_effort: self.summary_effort,
+            auto_summarize_inbox: self.auto_summarize_inbox,
             review_consolidation_model: self.review_consolidation_model,
             review_consolidation_effort: self.review_consolidation_effort,
             effort: self.effort,
@@ -1323,6 +1328,11 @@ pub struct AgentConfig {
     /// Effort for automatic summaries (`None` defaults to `medium`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_effort: Option<String>,
+    /// Automatically summarize and re-summarize PRs, merge requests, and issues
+    /// in the inbox whenever polling detects a new or changed item, even before
+    /// opening them. Off by default.
+    #[serde(default)]
+    pub auto_summarize_inbox: bool,
     /// Model for consolidating and ranking duplicate findings across reviewers.
     /// Without a provider or model, Auto prefers Astra, then Neon, then Opus.
     /// `Some("off")` disables LLM consolidation.
@@ -1388,6 +1398,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("model", &self.model)
             .field("summary_model", &self.summary_model)
             .field("summary_effort", &self.summary_effort)
+            .field("auto_summarize_inbox", &self.auto_summarize_inbox)
             .field(
                 "review_consolidation_model",
                 &self.review_consolidation_model,
@@ -1672,6 +1683,7 @@ impl Default for AgentConfig {
             model: default_model(),
             summary_model: None,
             summary_effort: None,
+            auto_summarize_inbox: false,
             review_consolidation_model: None,
             review_consolidation_effort: None,
             effort: default_effort(),

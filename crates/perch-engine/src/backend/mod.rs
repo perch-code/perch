@@ -5614,6 +5614,10 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                         task.abort();
                         let _ = task.await;
                     }
+                    base.rewrites
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .shutdown();
                     base.runs.shutdown().await;
                     // Deferred archive waiters are detached tasks. Complete
                     // their local work synchronously before this runtime can
@@ -8359,7 +8363,7 @@ impl Ctx {
             // The same account can now own a different set of inbox rows or credentials.
             state.invalidate_validator();
         }
-        let interrupted_rewrites = self
+        let rewrite_reload = self
             .rewrites
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -8371,7 +8375,7 @@ impl Ctx {
         let validator = state.validator_pending.clone();
         drop(current);
         drop(state);
-        description_rewrite::restart(self, interrupted_rewrites);
+        description_rewrite::apply_reload(self, rewrite_reload);
         if changed_forges {
             self.reconcile_notification_routes(&previous, &next);
             self.clear_poll_validator(&validator);
@@ -8393,14 +8397,14 @@ impl Ctx {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut config = (**guard).clone();
         config.agent = agent;
-        let interrupted = self
+        let rewrite_reload = self
             .rewrites
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .reload(&guard, &config, false);
         *guard = Arc::new(config);
         drop(guard);
-        description_rewrite::restart(self, interrupted);
+        description_rewrite::apply_reload(self, rewrite_reload);
     }
 
     fn review_capabilities(&self) -> Arc<Vec<perch_agent::ReviewCapability>> {
@@ -10740,6 +10744,8 @@ impl Ctx {
             tracing::info!(threads = ?unseen, "not marked done: newer unread activity than the row showed");
             self.notice(new_activity_notice(unseen.len()));
         }
+        drop(_publishing);
+        description_rewrite::prune_inbox_flights(self);
         (held, unseen.len())
     }
 
@@ -10810,12 +10816,17 @@ impl Ctx {
             }
             None => None,
         };
+        let restored_any = restored.is_some();
         if let Some(mut thread) = restored {
             thread.restored_at = Some(Timestamp::now());
             routes.populate_verdict(&mut thread);
             self.edit_notifications(|threads| insert_by_activity(threads, thread));
         }
         self.send_marked_notifications();
+        drop(_publishing);
+        if restored_any {
+            description_rewrite::schedule_inbox_summaries(self);
+        }
     }
 
     /// Hide the thread until `until`, as Done would until newer unread
@@ -10853,6 +10864,8 @@ impl Ctx {
             threads.retain(|thread| thread.id != thread_id);
         });
         self.send_marked_notifications();
+        drop(_publishing);
+        description_rewrite::prune_inbox_flights(self);
     }
 
     /// Put the threads whose snooze has lapsed by `now` back in the
@@ -10886,6 +10899,8 @@ impl Ctx {
             }
         });
         self.send_marked_notifications();
+        drop(_publishing);
+        description_rewrite::schedule_inbox_summaries(self);
     }
 
     /// View › Done and View › Snoozed, as the marks now stand.
@@ -20207,6 +20222,7 @@ async fn refresh_open_issue(
             body_reactions,
             fetched_at: Some(Timestamp::now()),
         });
+        description_rewrite::maybe_start(ctx, item_id);
     }
     Some(true)
 }
@@ -45116,7 +45132,7 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
 
     /// Exercise the configured forge's Git URL using a local upload-pack. The
     /// fixture accepts only this host and repository and never opens a socket.
-    fn serve_fixture_git(ctx: &Ctx, repo: &RepoKey, bare: &Path, remote: &Path) {
+    pub(super) fn serve_fixture_git(ctx: &Ctx, repo: &RepoKey, bare: &Path, remote: &Path) {
         let mut cfg = (*ctx.config()).clone();
         if let Some(route) = cfg.forge_for_repo(repo) {
             if route.connection.git_protocol != perch_core::GitProtocol::Ssh {

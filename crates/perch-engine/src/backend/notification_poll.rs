@@ -406,6 +406,7 @@ pub(super) async fn poll(ctx: &Ctx, mode: NotificationPollMode, manual: bool) ->
             look_at_subjects(&background).await;
             done_closed_notifications(&background, Timestamp::now()).await;
             look_for_runs(&background).await;
+            description_rewrite::schedule_inbox_summaries(&background);
         });
         spawn_sweep(ctx);
     }

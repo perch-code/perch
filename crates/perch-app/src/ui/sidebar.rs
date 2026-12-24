@@ -2158,6 +2158,35 @@ mod tests {
         repaint(&mut harness);
         assert!(find(pr, "working sparkles").is_none());
         assert!(find(local, "working sparkles").is_some());
+
+        // An unopened inbox notification without an Item row still sparkles via
+        // its canonical subject summary key while background auto-summarizing.
+        let unopened_key = perch_core::SubjectKey::new(
+            perch_core::RepoKey::github("org/one").unwrap(),
+            perch_core::ItemKind::Issue,
+            1,
+        )
+        .summary_id();
+        state.apply(Event::DescriptionRewrite {
+            item_id: unopened_key.clone(),
+            state: DescriptionRewrite::Running {
+                model: "model".into(),
+                effort: String::new(),
+            },
+        });
+        repaint(&mut harness);
+        assert!(find(issue, "working sparkles").is_some());
+        state.apply(Event::DescriptionRewrite {
+            item_id: unopened_key,
+            state: DescriptionRewrite::Ready {
+                model: "model".into(),
+                effort: String::new(),
+                body: "Summary".into(),
+                fresh: true,
+            },
+        });
+        repaint(&mut harness);
+        assert!(find(issue, "working sparkles").is_none());
     }
 
     fn ran(item_id: &str, at: &str) -> perch_core::ItemActivity {

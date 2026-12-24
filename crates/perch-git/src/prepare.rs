@@ -804,6 +804,55 @@ impl Preparer {
         })
     }
 
+    /// Ensure the bare clone has the commits and blobs needed to inspect a
+    /// pull/merge request without creating or modifying any worktree.
+    ///
+    /// Returns `(bare_path, head_sha, merge_base)`.
+    pub async fn prepare_change_bare(
+        &self,
+        id: &RepoKey,
+        number: u64,
+        ref_spec: &perch_core::ChangeRefSpec,
+        base_ref: &str,
+    ) -> Result<(PathBuf, String, String), Error> {
+        validate_change_source(id, ref_spec)?;
+        validate_branch(base_ref)?;
+        let requested_head = ref_spec.fallback_sha();
+        let bare = self.ensure_bare(id, |_| {}).await?;
+        let pull_ref = format!("refs/perch/pull/{number}/head");
+        let existing_pull = self.resolve_pull(&bare, number, base_ref).await;
+        let fetched_head = match existing_pull {
+            Some((head, base, base_of))
+                if head.eq_ignore_ascii_case(requested_head) && base == base_of =>
+            {
+                head
+            }
+            _ => {
+                self.fetch_change(id, &bare, "origin", number, ref_spec, base_ref)
+                    .await?;
+                self.resolve(&bare, &pull_ref)
+                    .await
+                    .ok_or_else(|| Error::Parse(format!("no fetched head for change {number}")))?
+            }
+        };
+        let base_local = format!("refs/perch/base/{number}");
+        // Prefer the API-reported head when it is already present in the bare
+        // clone so the diff matches the snapshot's metadata; otherwise use the
+        // fetched head (e.g. when a named PR ref advanced after the API read).
+        let head_sha = if !requested_head.is_empty()
+            && !requested_head.eq_ignore_ascii_case(&fetched_head)
+            && self.has_commit(&bare, requested_head).await
+        {
+            requested_head.to_owned()
+        } else {
+            fetched_head
+        };
+        let merge_base = self.merge_base(&bare, &base_local, &head_sha).await?;
+        self.fill_blobs_many(&bare, &[&head_sha, &merge_base], &mut |_| {})
+            .await?;
+        Ok((bare, head_sha, merge_base))
+    }
+
     async fn merge_base(&self, repo: &Path, base: &str, head: &str) -> Result<String, Error> {
         let sha = match self
             .git
@@ -2948,5 +2997,75 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NoMergeBase), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn prepare_change_bare_fetches_updates_without_creating_a_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (remote, clone) = clone_with_feature(dir.path());
+        let base = git(&clone, &["rev-parse", "main"]);
+        let h1 = git(&clone, &["rev-parse", "feature"]);
+        git(
+            &clone,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "feature:refs/pull/9/head",
+            ],
+        );
+
+        let repo_id = RepoKey::github("org/repo").unwrap();
+        let prep = preparer(dir.path());
+        let bare = prep.store.bare_path(&repo_id);
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                remote.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let spec1 = perch_core::ChangeRefSpec::github(9, h1.clone()).unwrap();
+        let (got_bare, got_head, got_base) = prep
+            .prepare_change_bare(&repo_id, 9, &spec1, "main")
+            .await
+            .unwrap();
+        assert_eq!(got_bare, bare);
+        assert_eq!(got_head, h1);
+        assert_eq!(got_base, base);
+        assert!(
+            prep.worktree_dirs().is_empty(),
+            "bare preparation must not create a worktree"
+        );
+
+        // Push a second commit to the PR and re-prepare bare.
+        git(&clone, &["checkout", "-q", "feature"]);
+        std::fs::write(clone.join("c.txt"), "second commit\n").unwrap();
+        git(&clone, &["add", "c.txt"]);
+        git(&clone, &["commit", "-q", "-m", "second"]);
+        let h2 = git(&clone, &["rev-parse", "HEAD"]);
+        git(
+            &clone,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/9/head",
+            ],
+        );
+
+        let spec2 = perch_core::ChangeRefSpec::github(9, h2.clone()).unwrap();
+        let (_, got_head2, got_base2) = prep
+            .prepare_change_bare(&repo_id, 9, &spec2, "main")
+            .await
+            .unwrap();
+        assert_eq!(got_head2, h2);
+        assert_eq!(got_base2, base);
+        assert!(prep.worktree_dirs().is_empty());
     }
 }

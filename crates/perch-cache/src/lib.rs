@@ -6106,6 +6106,15 @@ impl Cache {
         Ok(())
     }
 
+    /// Delete a cached model-rewritten description for an item or subject key.
+    pub fn delete_description_rewrite(&self, item_id: &str) -> Result<(), CacheError> {
+        self.conn.execute(
+            "DELETE FROM description_rewrites WHERE item_id = ?1",
+            params![item_id],
+        )?;
+        Ok(())
+    }
+
     /// Keep the checks for the head they were read at, replacing whatever
     /// was kept before.
     pub fn store_checks(

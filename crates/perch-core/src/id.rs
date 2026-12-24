@@ -913,6 +913,31 @@ impl SubjectKey {
         };
         format!("history:{}:{kind}:{}", self.repo.canonical(), self.number)
     }
+
+    /// Stable cache and event key for a subject's description summary before an
+    /// `Item` row exists (for example, an unopened inbox notification).
+    pub fn summary_id(&self) -> String {
+        let kind = match self.kind {
+            SubjectKind::PullRequest => "pr",
+            SubjectKind::Issue => "issue",
+        };
+        format!("summary:{}:{kind}:{}", self.repo.canonical(), self.number)
+    }
+
+    /// Parse a key produced by [`Self::summary_id`].
+    pub fn parse_summary_id(raw: &str) -> Option<Self> {
+        let rest = raw.strip_prefix("summary:")?;
+        let (rest, number) = rest.rsplit_once(':')?;
+        let number = number.parse::<u64>().ok()?;
+        let (repo, kind) = rest.rsplit_once(':')?;
+        let kind = match kind {
+            "pr" => SubjectKind::PullRequest,
+            "issue" => SubjectKind::Issue,
+            _ => return None,
+        };
+        let repo = RepoKey::parse_canonical(repo).ok()?;
+        Some(Self::new(repo, kind, number))
+    }
 }
 
 /// Opaque forge-native identifier for a remote comment, discussion, review,
@@ -1649,5 +1674,41 @@ mod tests {
             .filter(|k| k.is_selectable())
             .collect();
         assert_eq!(selectable, ForgeKind::SELECTABLE);
+    }
+
+    #[test]
+    fn subject_summary_id_round_trips_for_all_hosts_and_kinds() {
+        for (repo, kind, number) in [
+            (
+                RepoKey::github("Owner/Repo").unwrap(),
+                SubjectKind::PullRequest,
+                42,
+            ),
+            (
+                RepoKey::new("gitlab.example.com:8443", "group/sub/project").unwrap(),
+                SubjectKind::Issue,
+                7,
+            ),
+            (
+                RepoKey::new("[::1]:8080", "team/service").unwrap(),
+                SubjectKind::PullRequest,
+                1,
+            ),
+        ] {
+            let key = SubjectKey::new(repo, kind, number);
+            let encoded = key.summary_id();
+            assert_eq!(SubjectKey::parse_summary_id(&encoded), Some(key));
+        }
+
+        for bad in [
+            "",
+            "item-uuid",
+            "history:github.com/a/b:pr:1",
+            "summary:github.com/a/b:other:1",
+            "summary:github.com/a/b:pr:notanumber",
+            "summary:notahost:pr:1",
+        ] {
+            assert_eq!(SubjectKey::parse_summary_id(bad), None, "{bad:?}");
+        }
     }
 }

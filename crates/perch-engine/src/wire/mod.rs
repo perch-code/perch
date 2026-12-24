@@ -99,7 +99,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// 39: change a running Work agent's approvals and report the confirmed level.
 /// 40: list repository label choices and change labels on issues and pull requests.
 /// 41: `Command::Ask` can replace a saved review draft with a private question and settle via `Event::QuestionSent`.
-pub const PROTOCOL: u32 = 41;
+/// 42: `[agent] auto_summarize_inbox` setting (`Setting::AgentAutoSummarizeInbox`).
+pub const PROTOCOL: u32 = 42;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

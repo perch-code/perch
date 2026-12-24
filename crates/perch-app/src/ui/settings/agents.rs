@@ -29,6 +29,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
     let defaults = vec![
         model(page),
         aux_model(page, AuxKind::Summary),
+        auto_summarize_inbox(page),
         aux_model(page, AuxKind::ReviewConsolidation),
     ];
     let mut groups = vec![Group::new("Defaults", defaults)];
@@ -490,6 +491,63 @@ fn aux_model(page: &Page, kind: AuxKind) -> Row {
             row.keywords(&["dedup", "dedupe", "duplicate", "rank", "merge"])
         }
     }
+}
+
+/// `[agent] auto_summarize_inbox`: off unless the file says `true`. Turned back
+/// off, the key comes out of the file.
+fn auto_summarize_inbox(page: &Page) -> Row {
+    let desc_page = page.clone();
+    let control = {
+        let page = page.clone();
+        move || {
+            let (on_page, enabled, write) = (page.clone(), page.clone(), page.clone());
+            toggle(
+                move || on_page.with_config(|c| c.agent.auto_summarize_inbox),
+                move || enabled.writable(),
+                move |on| write.write(Setting::AgentAutoSummarizeInbox(on.then_some(true))),
+                "settings-agent-auto-summarize-inbox",
+            )
+            .into_any()
+        }
+    };
+    Row::new(
+        "agent-auto-summarize-inbox",
+        "Auto-summarize inbox",
+        move || {
+            let off = desc_page
+                .with_config(|c| c.agent.summary_model.as_deref().is_some_and(is_summary_off));
+            if off {
+                "Automatically summarize open unread inbox items, and re-summarize read open PRs \
+                 when the forge reports a diff size change (at most once every 5 minutes per \
+                 item). Uses your summary model in the background and creates bare clones for PR \
+                 repositories you haven't opened yet. No effect while Summary model is Off."
+                    .to_string()
+            } else {
+                "Automatically summarize open unread inbox items, and re-summarize read open PRs \
+                 when the forge reports a diff size change (at most once every 5 minutes per \
+                 item). Uses your summary model in the background and creates bare clones for PR \
+                 repositories you haven't opened yet."
+                    .to_string()
+            }
+        },
+        control,
+    )
+    .keywords(&[
+        "auto",
+        "summarize",
+        "resummarize",
+        "re-summarize",
+        "summary",
+        "inbox",
+        "background",
+        "poll",
+        "refresh",
+        "agent.auto_summarize_inbox",
+    ])
+    .reset(
+        "agent.auto_summarize_inbox",
+        Setting::AgentAutoSummarizeInbox(None),
+    )
 }
 
 fn aux_model_label(page: &Page, kind: AuxKind) -> (String, String) {
@@ -1648,6 +1706,49 @@ mod tests {
                 Setting::AgentReviewConsolidationEffort(None),
             ]
         );
+    }
+
+    #[test]
+    fn auto_summarize_inbox_defaults_off_toggles_and_resets() {
+        use super::super::tests::file;
+        let (mut ui, state, mut commands) = window(1300., 1400., "");
+        state.agent.set(discovered());
+        open_on(&mut ui, state, Section::Agents);
+        assert!(shown(&ui, "settings-row:agent-auto-summarize-inbox"));
+        assert!(!shown(&ui, "settings-reset:agent-auto-summarize-inbox"));
+
+        click(&mut ui, "settings-agent-auto-summarize-inbox");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::AgentAutoSummarizeInbox(Some(true))]
+        );
+
+        state
+            .settings_file
+            .set(Some(file("[agent]\nauto_summarize_inbox = true\n")));
+        settle(&mut ui);
+        assert!(shown(&ui, "settings-reset:agent-auto-summarize-inbox"));
+
+        click(&mut ui, "settings-agent-auto-summarize-inbox");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::AgentAutoSummarizeInbox(None)]
+        );
+
+        click(&mut ui, "settings-reset:agent-auto-summarize-inbox");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::AgentAutoSummarizeInbox(None)]
+        );
+
+        let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
+        let matched: Vec<_> =
+            super::super::found(&page, &super::super::words("agent.auto_summarize_inbox"))
+                .into_iter()
+                .flat_map(|(_, groups)| groups.into_iter().flat_map(|g| g.rows))
+                .map(|row| row.name)
+                .collect();
+        assert_eq!(matched, ["agent-auto-summarize-inbox"]);
     }
 
     #[test]

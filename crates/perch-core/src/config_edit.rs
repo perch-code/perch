@@ -167,6 +167,9 @@ pub enum Setting {
     AgentModel(Option<String>),
     AgentSummaryModel(Option<String>),
     AgentSummaryProvider(Option<String>),
+    /// `[agent] auto_summarize_inbox`: `Some(true)` enables background inbox
+    /// summaries; `None` takes the key out, back to off.
+    AgentAutoSummarizeInbox(Option<bool>),
     AgentReviewConsolidationModel(Option<String>),
     AgentReviewConsolidationProvider(Option<String>),
     AgentReviewConsolidationEffort(Option<String>),
@@ -776,6 +779,10 @@ fn place_of(change: &Setting) -> Result<(Place, Option<Value>), String> {
         Setting::AgentSummaryEffort(effort) => {
             (top(&["agent"], "summary_effort".into()), string(effort))
         }
+        Setting::AgentAutoSummarizeInbox(on) => (
+            top(&["agent"], "auto_summarize_inbox".into()),
+            on.map(Value::from),
+        ),
         Setting::AgentReviewConsolidationProvider(id) => (
             top(&["agent"], "review_consolidation_provider".into()),
             string(id),
@@ -2681,5 +2688,31 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".writing"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn auto_summarize_inbox_defaults_off_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "[agent]\n# Comment preserved\n");
+        assert!(!Config::read(&path).unwrap().agent.auto_summarize_inbox);
+
+        let written =
+            write_settings(&path, &[Setting::AgentAutoSummarizeInbox(Some(true))], &[]).unwrap();
+        assert!(written.config.agent.auto_summarize_inbox);
+        let text = read(&path);
+        assert!(text.contains("# Comment preserved"));
+        assert!(present_keys(&text, &[]).contains("agent.auto_summarize_inbox"));
+        assert!(
+            Config::read(&path)
+                .unwrap()
+                .to_client_config()
+                .agent
+                .auto_summarize_inbox
+        );
+
+        let written =
+            write_settings(&path, &[Setting::AgentAutoSummarizeInbox(None)], &[]).unwrap();
+        assert!(!written.config.agent.auto_summarize_inbox);
+        assert!(!present_keys(&read(&path), &[]).contains("agent.auto_summarize_inbox"));
     }
 }

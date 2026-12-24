@@ -443,6 +443,7 @@ Input shortcut, set `dictation` in `[keybindings]`. Its default is
 | `[agent.env]`, `[agent.env_commands]` | `{}` | Static env vars and bounded-timeout command outputs injected into agent runs (also supported on `codex`, `gemini`, `opencode`) |
 | `[agent] summary_model` | automatic | Model for automatic summaries. Set to `"off"` to disable them. |
 | `[agent] summary_effort` | `"medium"` | Effort for automatic summaries |
+| `[agent] auto_summarize_inbox` | `false` | Automatically summarize open unread inbox PRs, merge requests, and issues, and re-summarize read open PRs when the forge reports a diff size change (throttled to at most once every 5 minutes per item; GitHub provides diff sizes on inbox threads). Runs the configured summary model in the background and creates bare clones for PR repositories you have not opened yet. |
 | `[agent] review_consolidation_provider` | none | CLI for post-review finding deduplication and ranking. Use `claude-code`, `codex`, `gemini`, or `opencode`. |
 | `[agent] review_consolidation_model` | automatic | Model for deduplicating and ranking findings across reviewers. Set to `"off"` to keep heuristic matching only. |
 | `[agent] review_consolidation_effort` | `"medium"` | Effort for review consolidation |
@@ -677,7 +678,13 @@ respect_user_config = true
 
 If you previously set `summary_provider` to a custom HTTP provider, select
 the CLI that can reach your gateway and configure the gateway in that CLI.
-Use `summary_model = "off"` to turn off automatic summaries.
+Use `summary_model = "off"` to turn off automatic summaries. Set
+`auto_summarize_inbox = true` (or toggle **Settings → Agents → Auto-summarize
+inbox**) to automatically summarize open unread inbox items in the background
+and re-summarize read open PRs when the forge reports a diff size change
+(throttled to at most once every 5 minutes per item). This uses your configured
+summary model in the background and creates bare clones for PR repositories you
+have not opened yet.
 
 **Settings → Agents → Review consolidation model** has its own model and
 effort picker with the same **Auto** order. Its settings are
