@@ -514,39 +514,6 @@ fn worktree_summary_editor(
     })
 }
 
-/// Non-default item states (`Draft`, `Merged`, `Closed`, `Not planned`) stay
-/// legible right in Conversation's byline; open items stay quiet.
-fn non_open_state(state: ReviewState) -> impl IntoView {
-    let badge = Memo::new(move |_| {
-        subject_state(state)
-            .filter(|s| !matches!(s, SubjectState::PrOpen | SubjectState::IssueOpen))
-    });
-    dyn_container(
-        move || badge.get(),
-        move |subject| match subject {
-            Some(subject) => Stack::horizontal((
-                crate::ui::widgets::state_glyph(subject, move || icons::state_color(subject))
-                    .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32)),
-                Label::derived(move || state_word(subject, state.presentation()).to_string())
-                    .style(move |s| {
-                        s.font_size(theme::TEXT_META)
-                            .font_weight(theme::weight_emphasis())
-                            .color(icons::state_color(subject))
-                            .selectable(false)
-                    }),
-            ))
-            .debug_name("byline state")
-            .style(|s| s.items_center().gap(4.0).flex_shrink(0.0_f32))
-            .into_any(),
-            None => Empty::new().into_any(),
-        },
-    )
-    .style(move |s| {
-        s.flex_shrink(0.0_f32)
-            .apply_if(badge.with(Option::is_none), |s| s.hide())
-    })
-}
-
 /// The title and metadata above the description tabs.
 pub fn card_head(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let author = Memo::new(move |_| github_data(state).author);
@@ -566,7 +533,7 @@ pub fn card_head(app: AppState, state: ReviewState, backend: Rc<Backend>) -> imp
                 s.min_width(0.0)
                     .apply_if(author.with(Option::is_none), |s| s.hide())
             }),
-            non_open_state(state),
+            state_pill(app, state, backend.clone(), true),
             status_group(state, backend),
             churn(state).debug_name("byline churn"),
         ))
@@ -1108,7 +1075,7 @@ fn head(
     let page = move || crate::review::header::page(app, state);
     let has_page = Memo::new(move |_| url_of(app, state).is_some());
     Stack::horizontal((
-        state_pill(app, state, backend.clone()),
+        state_pill(app, state, backend.clone(), false),
         Empty::new().style(|s| s.flex_grow(1.0_f32)),
         as_of_view(
             app,
@@ -2083,12 +2050,14 @@ fn state_menu(
     menu
 }
 
-/// Open, Draft, Merged, Closed, as a Mac pop-up button: the state's icon
-/// in the state's colour, its word, and the pop-up's chevrons when the
-/// reader may change it, on the bar's faint fill. A branch has no state,
-/// and no button. Its menu is what the state can become: see
-/// `state_menu`.
-fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+/// The byline and Details share the same state menu. The byline colours
+/// the word as well as the icon and omits Open unless it offers an action.
+fn state_pill(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    byline: bool,
+) -> impl IntoView {
     // The overview, and the write access it says the reader has, is read
     // again on each refresh. What it said is kept meanwhile, so the menu
     // does not go for the moment of each one.
@@ -2098,7 +2067,9 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
             .pull_request
             .with(|p| p.as_ref().map(|p| (p.repo.clone(), p.number)));
         let reading = state.pull_request_overview_loading.get()
-            && state.pull_request_overview.with(Option::is_none);
+            && state.pull_request_overview.with(Option::is_none)
+            && !state.offline.get()
+            && state.historical_review.with(Option::is_none);
         let kept = |pick: fn(&(bool, bool)) -> bool| {
             pull.as_ref().is_some_and(|(repo, _)| {
                 app.repo_supports(
@@ -2113,62 +2084,72 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
         (pull, (may_draft, may_state))
     });
     let key = Memo::new(move |_| {
-        let subject = subject_state(state);
+        let subject = subject_state(state)?;
         let (may_draft, may_state) = changeable.with(|(_, may)| *may);
         let may_draft =
-            may_draft && matches!(subject, Some(SubjectState::PrOpen | SubjectState::PrDraft));
+            may_draft && matches!(subject, SubjectState::PrOpen | SubjectState::PrDraft);
         let may_state = may_state
             && match subject {
-                Some(SubjectState::PrClosed) => {
+                SubjectState::PrClosed => {
                     state.supports(perch_forge::ForgeCapabilities::CHANGE_REOPEN)
                 }
-                Some(SubjectState::PrOpen | SubjectState::PrDraft) => {
+                SubjectState::PrOpen | SubjectState::PrDraft => {
                     state.supports(perch_forge::ForgeCapabilities::CHANGE_CLOSE)
                 }
-                Some(SubjectState::PrMerged) | None => false,
-                Some(_) => true,
+                SubjectState::PrMerged => false,
+                _ => true,
             };
-        (subject, (may_draft, may_state))
+        let open = matches!(subject, SubjectState::PrOpen | SubjectState::IssueOpen);
+        (!byline || !open || may_draft || may_state).then_some((subject, (may_draft, may_state)))
     });
+    let (glyph, text, chevron) = if byline {
+        (13.0, theme::TEXT_META, 10.0)
+    } else {
+        (14.0, theme::TEXT_BADGE, 12.0)
+    };
     dyn_container(
         move || key.get(),
-        move |(s, may)| match s {
-            Some(subject) => {
+        move |key| match key {
+            Some((subject, may)) => {
                 let changes = may.0 || may.1;
                 let color = move || icons::state_color(subject);
                 let pill = Stack::horizontal((
-                    crate::ui::widgets::state_glyph(subject, color).style(|s| {
-                        s.size(14.0, 14.0)
+                    state_glyph(subject, color).style(move |s| {
+                        s.size(glyph, glyph)
                             .flex_shrink(0.0_f32)
-                            .margin_right(theme::PROPERTY_GLYPH_GAP)
+                            .margin_right(if byline {
+                                4.0
+                            } else {
+                                theme::PROPERTY_GLYPH_GAP
+                            })
                             .pointer_events_none()
                     }),
                     Label::derived(move || state_word(subject, state.presentation()).to_string())
                         .style(move |s| {
-                            s.font_size(theme::TEXT_BADGE)
+                            s.font_size(text)
                                 .font_weight(theme::weight_emphasis())
-                                .color(theme::fg_muted())
+                                .color(if byline { color() } else { theme::fg_muted() })
                                 .selectable(false)
                                 .pointer_events_none()
                         }),
                     sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle).style(move |s| {
-                        s.size(12.0, 12.0)
+                        s.size(chevron, chevron)
                             .margin_left(4.0)
                             .flex_shrink(0.0_f32)
                             .pointer_events_none()
                             .apply_if(!changes, |s| s.hide())
                     }),
                 ))
-                .debug_name("state pill")
+                .debug_name(if byline { "byline state" } else { "state pill" })
                 .style(move |s| {
                     s.items_center()
                         .height(theme::PROPERTY_HEIGHT)
-                        .padding_left(8.0)
-                        .padding_right(6.0)
+                        .apply_if(!byline, |s| s.padding_left(8.0).padding_right(6.0))
+                        .apply_if(byline && changes, |s| s.padding_horiz(4.0))
                         .border_radius(theme::RADIUS)
                         .flex_shrink(0.0_f32)
                         .apply_if(changes, |s| {
-                            s.hover(|s| {
+                            reached_by_tab(s).hover(|s| {
                                 s.background(theme::canvas_hover())
                                     .cursor(CursorStyle::Pointer)
                             })
@@ -2186,11 +2167,9 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
             None => Empty::new().into_any(),
         },
     )
-    // Hidden rather than empty without a state, so the number is not a
-    // gap in from the column.
     .style(move |s| {
         s.flex_shrink(0.0_f32)
-            .apply_if(subject_state(state).is_none(), |s| s.hide())
+            .apply_if(key.with(Option::is_none), |s| s.hide())
     })
 }
 
@@ -7912,6 +7891,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_byline_reopens_a_pull_request_and_keeps_its_state_editable() {
+        use crate::backend::Command;
+        use crate::ui::agents::test_support::settle;
+
+        let mut pull = pull_request(812);
+        pull.state = "closed".into();
+        let (backend, mut commands) = Backend::recording();
+        let (mut harness, state) = pull_request_window(AppState::new(), pull.clone(), backend);
+
+        // Closed stays visible while waiting for permission to reopen.
+        press(&mut harness, "byline state");
+        assert!(!crate::ui::menu::is_open());
+        state
+            .pull_request_overview
+            .set(Some(Arc::new(overview(checks_of(&[], 0)))));
+        settle(&mut harness);
+        press(&mut harness, "byline state");
+        assert!(named(harness.root_id(), "menu-row:Convert to issue…").is_some());
+        press(&mut harness, "menu-row:Reopen pull request");
+        assert!(!state.details_open.get());
+        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|cmd| matches!(
+            cmd, Command::ChangeState { item_id, change: StateChange::Reopen } if item_id == "pr"
+        )));
+
+        pull.state = "open".into();
+        state.pull_request.set(Some(Arc::new(pull)));
+        state.state_pending.set(None);
+        settle(&mut harness);
+        press(&mut harness, "byline state");
+        assert!(named(harness.root_id(), "menu-row:Close pull request").is_some());
+        press(&mut harness, "menu-row:Convert to draft");
+        assert_eq!(state.draft_pending.get(), Some(true));
+    }
+
+    #[test]
+    fn the_issue_byline_only_offers_state_changes_with_permission() {
+        use crate::ui::agents::test_support::settle;
+
+        let (mut harness, _, state) = issue_harness();
+        assert!(named(harness.root_id(), "byline state").is_none());
+        state.issue_closable.set(Some(true));
+        settle(&mut harness);
+        let anchor = rect(&harness, "byline state");
+        press(&mut harness, "byline state");
+        press(&mut harness, "menu-row:Close as duplicate…");
+        assert_eq!(state.close_menu.get().unwrap().anchor, anchor);
+    }
+
+    #[test]
     fn details_state_actions_close_details_and_reveal_the_target_surface() {
         use crate::ui::agents::test_support::settle;
 
@@ -8047,7 +8075,10 @@ pub(crate) mod tests {
 
         let mut draft = pull_request(812);
         draft.draft = true;
-        let (mut harness, app, _state) = pull_request_harness_with(draft);
+        let (mut harness, app, state) = pull_request_harness_with(draft);
+        state
+            .pull_request_overview
+            .set(Some(Arc::new(overview(checks_of(&[], 1)))));
         let narrow = theme::SIDEBAR_WIDTH + theme::MAIN_MIN_WIDTH;
         harness.set_size(narrow, 800.0);
         app.window_width.set(narrow);
