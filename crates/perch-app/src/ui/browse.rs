@@ -84,8 +84,13 @@ fn open_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         }),
     )
     .debug_name("browse open row")
-    .on_event_stop(el::Click, move |_, _| {
-        crate::ui::open_box::open_from_search(state, &backend, &state.item_query.get_untracked())
+    .on_event_stop(el::Click, move |cx, _| {
+        crate::ui::open_box::open_from_search(
+            state,
+            &backend,
+            &state.item_query.get_untracked(),
+            super::OpenIn::for_click(cx),
+        )
     })
     .style(|s| nav_row::row_style(s, false));
     Container::new(row).style(move |s| {
@@ -365,8 +370,15 @@ fn search_row(
             repo.display_name(),
             kind.reference(state.forge_kind_for_repo(&repo), number)
         ))
-        .on_event_stop(el::Click, move |_, _| {
-            open_hit(state, &backend, &open_repo, kind, number)
+        .on_event_stop(el::Click, move |cx, _| {
+            open_hit(
+                state,
+                &backend,
+                &open_repo,
+                kind,
+                number,
+                super::OpenIn::for_click(cx),
+            );
         })
         .right_click_menu(move || {
             search_menu(state, menu_backend.clone(), &repo, kind, number, &url)
@@ -386,12 +398,16 @@ pub(crate) fn open_hit(
     repo: &perch_core::RepoKey,
     kind: ItemKind,
     number: u64,
+    open_in: super::OpenIn,
 ) {
     if !opens_inside(state, repo, kind) {
         if let Some(url) = state.subject_web_url(repo, kind, number) {
             open_in_browser(&url);
         }
         return;
+    }
+    if open_in == super::OpenIn::NewWindow {
+        return crate::windows::open_subject(state, repo, kind, number);
     }
     let navigation_id = backend.open_subject(repo, kind, number);
     state.begin_open(

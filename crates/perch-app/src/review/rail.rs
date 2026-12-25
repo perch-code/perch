@@ -16,6 +16,7 @@ use perch_git::{ChangeStatus, ChangedFile, TreeEntry};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
+use crate::review::code_refs::CodeLink;
 use crate::review::model::{ItemTab, ReviewState};
 use crate::review::tree::{self, Row};
 use crate::review::OpenFile;
@@ -24,6 +25,7 @@ use crate::state::{AppState, Checked};
 use crate::theme;
 use crate::ui::drawer;
 use crate::ui::widgets::{checkbox, icon_button, sidebar_glyph};
+use crate::ui::OpenIn;
 
 /// The changed files by path, for the tree, which lists every file and
 /// knows the changed ones only by path.
@@ -504,13 +506,20 @@ fn tree_row(
         )
         .style(|s| s.flex_shrink(0.0_f32)),
     ))
-    .on_event_stop(el::Click, move |_, _| {
+    .on_event_stop(el::Click, move |cx, _| {
         // A directory that is itself a change, a submodule, opens like a
         // file: the diff is what the reader came for. The chevron shuts it.
         if is_dir && !changed.with(|c| c.contains_key(click_row.path.as_ref())) {
             state
                 .expanded
                 .update(|expanded| tree::toggle_row(expanded, &click_row));
+        } else if OpenIn::for_click(cx) == OpenIn::NewWindow {
+            CodeLink::File {
+                path: click_row.path.to_string(),
+                at: None,
+                base: false,
+            }
+            .open(state, OpenIn::NewWindow);
         } else {
             on_open(&click_row.path);
         }

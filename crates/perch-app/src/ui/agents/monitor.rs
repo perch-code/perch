@@ -18,7 +18,7 @@ use crate::theme;
 use crate::ui::widgets::{on_press, sidebar_glyph};
 
 use super::model::{elapsed_label, AgentRunPurpose, AgentRunStatus, AgentRunSummary};
-use super::{detail, list, reviews, status_color, text_action};
+use super::{detail, link_text_action, list, reviews, status_color, text_action};
 
 /// Keep the selected page and its local state mounted across tab switches.
 pub(crate) fn content(
@@ -315,7 +315,7 @@ fn panel(app: AppState, review: ReviewState, backend: Rc<Backend>, run: Run) -> 
         })
     };
     let thread_backend = backend.clone();
-    let thread = text_action(
+    let thread = link_text_action(
         move || {
             if review.approvals.with(|pending| {
                 run.with(|r| {
@@ -329,9 +329,9 @@ fn panel(app: AppState, review: ReviewState, backend: Rc<Backend>, run: Run) -> 
             }
         },
         false,
-        move || {
+        move |open_in| {
             if let Some(r) = run.get_untracked() {
-                list::go_to_run(app, review, &thread_backend, &r);
+                list::go_to_run(app, review, &thread_backend, &r, open_in);
             }
         },
     )

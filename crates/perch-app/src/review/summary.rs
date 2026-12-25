@@ -40,9 +40,10 @@ use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::notifications::{self, InboxStanding};
 use crate::ui::widgets::{
     action_button, action_button_with_icon, avatar, badge_box, badge_text, clickable,
-    copy_to_clipboard, icon_button, name_label, on_press, open_in_browser, sidebar_glyph,
+    copy_to_clipboard, icon_button, name_label, on_link_press, open_in_browser, sidebar_glyph,
     state_glyph, worktree_menu, Name,
 };
+use crate::ui::OpenIn;
 
 /// Whether the description's head says what the item is, rather than the
 /// summary's line: pull requests and issues use their GitHub description card.
@@ -947,7 +948,10 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                             n,
                         )),
                     );
-                    let open = move || {
+                    let open = move |open_in| {
+                        if open_in == OpenIn::NewWindow {
+                            return crate::windows::open_subject(app, &repo, ItemKind::Issue, n);
+                        }
                         close_details(state, false);
                         // By number rather than by row: the issue may
                         // have no item yet, and the backend makes one.
@@ -1241,9 +1245,11 @@ fn linked_item(
         }),
     ))
     .debug_name(format!("linked item:{}", item.id));
-    on_press(row, move || {
-        close_details(state, false);
-        crate::ui::open_item(app, state, &backend, &item, crate::ui::ItemOpen::Row);
+    on_link_press(row, move |open_in| {
+        open_in.item(app, &item, |item| {
+            close_details(state, false);
+            crate::ui::open_item(app, state, &backend, item, crate::ui::ItemOpen::Row);
+        });
     })
     .style(|s| {
         // Let the hover fill extend past the icon without shifting it out
@@ -4326,15 +4332,15 @@ fn chip(
     text: String,
     tint: impl theme::Ink,
     ink: impl theme::Ink,
-    on_click: Option<Rc<dyn Fn()>>,
+    on_click: Option<Rc<dyn Fn(OpenIn)>>,
 ) -> impl IntoView {
     let clicks = on_click.is_some();
     Container::new(
         Label::new(text).style(move |s| badge_text(s, ink()).text_ellipsis().max_width(200.0)),
     )
-    .on_event_stop(el::Click, move |_, _| {
+    .on_event_stop(el::Click, move |cx, _| {
         if let Some(on_click) = &on_click {
-            on_click();
+            on_click(OpenIn::for_click(cx));
         }
     })
     .style(move |s| {

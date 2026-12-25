@@ -1288,7 +1288,15 @@ fn similar_row(
                 .selectable(false)
         }),
     ))
-    .on_event_stop(el::Click, move |_, _| {
+    .on_event_stop(el::Click, move |cx, _| {
+        if super::OpenIn::for_click(cx) == super::OpenIn::NewWindow {
+            return crate::windows::open_subject(
+                app,
+                &feedback_repo(),
+                perch_core::ItemKind::Issue,
+                number,
+            );
+        }
         // The draft stays; the feedback icon brings it back.
         close(review, false);
         let navigation_id =

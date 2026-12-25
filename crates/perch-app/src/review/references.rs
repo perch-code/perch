@@ -17,10 +17,12 @@ use floem::views::{
 };
 
 use crate::backend::Backend;
+use crate::review::code_refs::CodeLink;
 use crate::review::model::{Located, Locations, References, ReviewState, Symbol};
 use crate::review::OpenFile;
 use crate::theme;
 use crate::ui::widgets::clickable;
+use crate::ui::OpenIn;
 
 // ---------------------------------------------------------------------
 // Asking
@@ -453,7 +455,18 @@ fn file_row(
                 .selectable(false)
         }),
     ))
-    .on_event_stop(el::Click, move |_, _| open_file(&path))
+    .on_event_stop(el::Click, move |cx, _| {
+        if OpenIn::for_click(cx) == OpenIn::NewWindow {
+            CodeLink::File {
+                path: path.clone(),
+                at: None,
+                base: false,
+            }
+            .open(state, OpenIn::NewWindow);
+        } else {
+            open_file(&path);
+        }
+    })
     .style(move |s| {
         clickable(s)
             .height(theme::REFERENCES_GROUP_HEIGHT)
@@ -495,12 +508,13 @@ fn location_row(
         }),
         line_text(text, symbol, false),
     ))
-    .on_event_stop(el::Click, move |_, _| {
-        if base {
-            state.navigate_to_base(&path, line.saturating_sub(1), character);
-        } else {
-            state.navigate_to(&path, line.saturating_sub(1), character);
-        }
+    .on_event_stop(el::Click, move |cx, _| {
+        let target = CodeLink::File {
+            path: path.clone(),
+            at: Some((line.saturating_sub(1), character)),
+            base,
+        };
+        target.open(state, OpenIn::for_click(cx));
     })
     .style(|s| {
         clickable(s)

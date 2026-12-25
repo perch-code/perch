@@ -95,7 +95,9 @@ pub fn item_row(
 
     let row = body
         .debug_name(row_debug_name)
-        .on_event_stop(el::Click, move |_, _| on_open(&open_target))
+        .on_event_stop(el::Click, move |cx, _| {
+            super::OpenIn::for_click(cx).item(state, &open_target, on_open.as_ref())
+        })
         .on_event_cont(el::PointerEnter, move |_, _| {
             state.hovered_item.set(Some(hover_id.clone()))
         })

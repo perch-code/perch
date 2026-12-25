@@ -22,7 +22,7 @@ pub use perch_engine::review::model::{
     ReviewGroupSummary, ReviewLaunchChoice, ReviewLaunchRequest, ReviewPreferenceChoice, Symbol,
 };
 
-use crate::review::code_refs::{Found, NameAsk, Named};
+use crate::review::code_refs::{CodeLink, Found, NameAsk, Named};
 use crate::review::doc::{self, Card, CardId, Doc, Reveals};
 use crate::review::timeline::count_of;
 
@@ -1466,6 +1466,10 @@ pub struct ReviewState {
     /// Navigation whose checkout the engine has finished installing. A kept
     /// page can show its old files while the new navigation is still opening.
     pub(crate) checkout_navigation: RwSignal<Option<u64>>,
+    /// Whether this checkout's threads have arrived from the engine.
+    pub(crate) threads_ready: RwSignal<bool>,
+    /// A code link opened in a new window, waiting for this navigation's files.
+    pub(crate) initial_code: RwSignal<Option<(u64, crate::windows::CheckoutLink)>>,
     /// The commits over the base, newest first, for the scope menu.
     pub commits: RwSignal<Arc<Vec<Commit>>>,
     /// Whether the checkout has unstaged or staged work, for greying the
@@ -2172,6 +2176,8 @@ impl ReviewState {
             scope: RwSignal::new(Scope::Branch),
             scope_gen: RwSignal::new(None),
             checkout_navigation: RwSignal::new(None),
+            threads_ready: RwSignal::new(false),
+            initial_code: RwSignal::new(None),
             commits: RwSignal::new(Arc::new(Vec::new())),
             dirty: RwSignal::new(Dirt::default()),
             since_head: RwSignal::new(None),
@@ -2564,6 +2570,8 @@ impl ReviewState {
             self.scope.set(Scope::Branch);
             self.scope_gen.set(None);
             self.checkout_navigation.set(None);
+            self.threads_ready.set(false);
+            self.initial_code.set(None);
             self.commits.set(Arc::new(Vec::new()));
             self.dirty.set(Dirt::default());
             self.since_head.set(None);
@@ -2727,6 +2735,7 @@ impl ReviewState {
         self.historical_review.set(Some(summary));
         self.historical_review_request.set(Some(request_id));
         self.historical_findings.set(None);
+        self.threads_ready.set(false);
     }
 
     /// Capture the stable view before a history target whose summary has not
@@ -2743,6 +2752,54 @@ impl ReviewState {
                     request_id: self.historical_review_request.get_untracked(),
                     findings: self.historical_findings.get_untracked(),
                 }));
+        }
+    }
+
+    /// A PR can show its conversation before it has files. Only follow a
+    /// code link once, after the checkout is installed and the pane restored.
+    /// Thread links also wait for the item's threads so filters, fold state,
+    /// and inline cards are present before jumping.
+    pub(crate) fn checkout_ready(&self, navigation_id: u64) {
+        self.checkout_navigation.set(Some(navigation_id));
+        let wait_for_threads = self.initial_code.with_untracked(|pending| {
+            matches!(
+                pending,
+                Some((
+                    id,
+                    crate::windows::CheckoutLink::Code(CodeLink::Thread { .. })
+                )) if *id == navigation_id
+            ) && !self.threads_ready.get_untracked()
+        });
+        if wait_for_threads {
+            return;
+        }
+        if let Some((id, link)) = self.initial_code.try_update(Option::take).flatten() {
+            if id == navigation_id {
+                self.quietly(|| link.show(*self));
+            }
+        }
+    }
+
+    /// Mark this checkout's threads loaded and follow a deferred thread link
+    /// once both the checkout and its threads are ready.
+    pub(crate) fn threads_arrived(&self) {
+        self.threads_ready.set(true);
+        let Some(navigation_id) = self.checkout_navigation.get_untracked() else {
+            return;
+        };
+        let ready = self.initial_code.with_untracked(|pending| {
+            matches!(
+                pending,
+                Some((
+                    id,
+                    crate::windows::CheckoutLink::Code(CodeLink::Thread { .. })
+                )) if *id == navigation_id
+            )
+        });
+        if ready {
+            if let Some((_, link)) = self.initial_code.try_update(Option::take).flatten() {
+                self.quietly(|| link.show(*self));
+            }
         }
     }
 
@@ -4224,7 +4281,7 @@ impl ReviewState {
     /// Show a commit's changes by themselves on Files, by its SHA, in
     /// full or cut short, when the checkout has it: whether it does. A
     /// checkout that has not fetched a push yet lacks its commits.
-    pub fn show_commit(&self, sha: &str) -> bool {
+    pub fn show_commit(&self, sha: &str, open_in: crate::ui::OpenIn) -> bool {
         let full = self.commits.with_untracked(|c| {
             c.iter()
                 .find(|c| c.sha.starts_with(sha))
@@ -4233,8 +4290,7 @@ impl ReviewState {
         let Some(sha) = full else {
             return false;
         };
-        self.pending_scope.set(Some(Scope::Commit { sha }));
-        self.show_tab(ItemTab::Code);
+        CodeLink::Commit(sha).open(*self, open_in);
         true
     }
 

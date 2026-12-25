@@ -21,12 +21,14 @@ use perch_git::search::{SearchHit, SearchOptions, SearchResults};
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
 use crate::review::cards::tip_on_overflow;
+use crate::review::code_refs::CodeLink;
 use crate::review::find;
 use crate::review::model::{ItemTab, Phase, Preparing, ReviewState};
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::drawer::{self, DrawerView};
 use crate::ui::widgets::{clickable, dynamic_sidebar_glyph};
+use crate::ui::OpenIn;
 
 #[derive(Clone, Copy)]
 pub struct Search {
@@ -425,7 +427,7 @@ pub fn drawer_view(app: AppState, review: ReviewState, backend: Rc<Backend>) -> 
                 Code::Enter => {
                     let at = search.selected.get_untracked();
                     if let Some(row) = visible.with_untracked(|rows| rows.get(at.row).cloned()) {
-                        activate(review, at, &row);
+                        activate(review, at, &row, OpenIn::Here);
                     }
                 }
                 _ => return EventPropagation::Continue,
@@ -442,7 +444,19 @@ pub fn drawer_view(app: AppState, review: ReviewState, backend: Rc<Backend>) -> 
     })
 }
 
-fn activate(review: ReviewState, at: Selection, row: &Row) {
+fn activate(review: ReviewState, at: Selection, row: &Row, open_in: OpenIn) {
+    if open_in == OpenIn::NewWindow {
+        if let Row::Line(path, hits) = row {
+            let hit = &hits[at.hit];
+            CodeLink::File {
+                path: path.to_string(),
+                at: Some((hit.line, hit.column)),
+                base: false,
+            }
+            .open(review, OpenIn::NewWindow);
+            return;
+        }
+    }
     review.search.selected.set(at);
     match row {
         Row::File(path, _) => review.search.collapsed.update(|closed| {
@@ -632,12 +646,14 @@ fn result_row(
 ) -> impl IntoView {
     let search = review.search;
     let expected = row.clone();
-    let pick = move |hit| {
+    let pick = move |hit, open_in| {
         // The previous rows may still be awaiting a redraw after typing.
         if visible.with_untracked(|rows| rows.get(index) == Some(&expected)) {
-            activate(review, Selection { row: index, hit }, &expected);
-            if let Some(id) = search.text_box.get_untracked() {
-                id.request_focus();
+            activate(review, Selection { row: index, hit }, &expected, open_in);
+            if open_in == OpenIn::Here {
+                if let Some(id) = search.text_box.get_untracked() {
+                    id.request_focus();
+                }
             }
         }
     };
@@ -662,9 +678,12 @@ fn result_row(
         }
     });
     Container::new(contents)
-        .on_event_stop(el::Click, move |_, _| {
+        .on_event_stop(el::Click, move |cx, _| {
             let at = search.selected.get_untracked();
-            pick(if at.row == index { at.hit } else { 0 });
+            pick(
+                if at.row == index { at.hit } else { 0 },
+                OpenIn::for_click(cx),
+            );
         })
         .style(move |s| {
             clickable(s)
@@ -804,7 +823,7 @@ fn snippet(
     hits: &[SearchHit],
     anchor: usize,
     active: Memo<Option<usize>>,
-    pick: impl Fn(usize) + Clone + 'static,
+    pick: impl Fn(usize, OpenIn) + Clone + 'static,
 ) -> impl IntoView {
     let (text, ranges) = excerpt(hits, anchor);
     let layout = code_layout(&text, theme::TEXT_BADGE);
@@ -817,7 +836,7 @@ fn snippet(
             let pick = pick.clone();
             marks.push(
                 Empty::new()
-                    .on_event_stop(el::Click, move |_, _| pick(i))
+                    .on_event_stop(el::Click, move |cx, _| pick(i, OpenIn::for_click(cx)))
                     .debug_name(format!("search-files-match:{i}"))
                     .style(move |s| {
                         let color = if active.get() == Some(i) {
@@ -869,7 +888,7 @@ fn match_row(
     hits: Rc<[SearchHit]>,
     gutter: Memo<f64>,
     active: Memo<Option<usize>>,
-    pick: impl Fn(usize) + Clone + 'static,
+    pick: impl Fn(usize, OpenIn) + Clone + 'static,
 ) -> impl IntoView {
     let anchor = Memo::new(move |_| active.get().unwrap_or(0));
     let count = hits.len();
@@ -884,7 +903,7 @@ fn match_row(
         .style(|s| s.selectable(false).font_size(NUMBER_SIZE));
         super::cards::tip(label, "Next match on this line".into())
             .on_event_stop(el::Click, move |_, _| {
-                jump((anchor.get_untracked() + 1) % count)
+                jump((anchor.get_untracked() + 1) % count, OpenIn::Here)
             })
             .debug_name("search-files-next")
             .style(move |s| {

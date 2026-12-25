@@ -23,9 +23,12 @@ use floem::views::Stack;
 use floem::window::WindowConfig;
 
 use crate::backend::{Backend, Event, WindowId};
-use crate::review::model::ReviewState;
+use crate::review::code_refs::CodeLink;
+use crate::review::model::{ReviewGroupSummary, ReviewState};
 use crate::state::AppState;
+use crate::ui::open_box::ItemLink;
 use crate::ui::sidebar::Row;
+use crate::ui::OpenIn;
 
 #[derive(Default)]
 struct App {
@@ -34,6 +37,9 @@ struct App {
     hosts: Option<Hosts>,
     environments: RefCell<std::collections::HashMap<Option<String>, Rc<Environment>>>,
     windows: RefCell<Vec<Window>>,
+    /// Headless tests build requested windows themselves, in place of the event loop.
+    #[cfg(test)]
+    requested: RefCell<Vec<WindowStart>>,
     /// The window that last had the keyboard, for New Window to take its
     /// layout.
     focused: Cell<Option<floem::ViewId>>,
@@ -75,8 +81,58 @@ struct Environment {
 /// What to open once the window has its own backend handle and its engine
 /// is connected. A notification or Browse result may have no item ID yet.
 pub(crate) enum InitialOpen {
-    Restore(String),
+    Item {
+        id: String,
+        code: Option<CheckoutLink>,
+    },
     Row(Row),
+    Link(ItemLink),
+    Agent(AgentOpen),
+}
+
+/// An agent run or review opened in a new window.
+pub(crate) enum AgentOpen {
+    Owner {
+        item_id: String,
+        target: crate::state::AgentTarget,
+    },
+    ReviewAttempt {
+        item_id: String,
+        attempt_id: String,
+    },
+}
+
+/// A file in a retained review needs its snapshot installed before the jump.
+/// A link to the review number itself stops at the snapshot.
+pub(crate) enum CheckoutLink {
+    Code(CodeLink),
+    Snapshot(Box<ReviewGroupSummary>, Option<CodeLink>),
+}
+
+impl CheckoutLink {
+    pub(crate) fn show(self, review: ReviewState) {
+        match self {
+            Self::Code(code) => code.show(review),
+            Self::Snapshot(summary, code) => {
+                let Some(window) = review_window(review) else {
+                    return;
+                };
+                let group = &summary.group;
+                let request = window
+                    .backend
+                    .open_review_snapshot(&group.item_id, &group.id);
+                window
+                    .state
+                    .begin_historical_review(review, *summary, request);
+                // Select Code while the initial navigation still suppresses
+                // history. The live checkout isn't a page the reader visited.
+                review.show_tab(crate::review::model::ItemTab::Code);
+                if let Some(code) = code {
+                    review.initial_code.set(Some((request, Self::Code(code))));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -88,14 +144,14 @@ struct WindowStart {
 }
 
 impl WindowStart {
-    fn new(from: AppState, row: Option<Row>) -> Self {
+    fn new(from: AppState, target: Option<InitialOpen>) -> Self {
         Self {
             from: Some(from),
             // Capture the environment now. The source window may close before
             // Floem builds the new one.
             host: from.place.get_untracked().host(),
             frame: None,
-            target: row.map(InitialOpen::Row),
+            target,
         }
     }
 }
@@ -106,7 +162,7 @@ impl From<SavedWindow> for WindowStart {
             from: None,
             host: saved.host,
             frame: saved.frame,
-            target: saved.item.map(InitialOpen::Restore),
+            target: saved.item.map(|id| InitialOpen::Item { id, code: None }),
         }
     }
 }
@@ -134,8 +190,11 @@ impl Window {
             .or_else(|| self.review.item.with(|i| i.as_ref().map(|i| i.id.clone())))
             .or_else(|| {
                 self.state.initial_open.with(|target| match target {
-                    Some(InitialOpen::Restore(id)) => Some(id.clone()),
+                    Some(InitialOpen::Item { id, .. }) => Some(id.clone()),
                     Some(InitialOpen::Row(Row::Item(item))) => Some(item.id.clone()),
+                    Some(InitialOpen::Agent(
+                        AgentOpen::Owner { item_id, .. } | AgentOpen::ReviewAttempt { item_id, .. },
+                    )) => Some(item_id.clone()),
                     _ => None,
                 })
             })
@@ -765,11 +824,14 @@ fn open_initial(window: &Window) -> bool {
         return false;
     };
     match target {
-        InitialOpen::Restore(item) => {
-            let navigation = window.backend.open_item(&item);
+        InitialOpen::Item { id, code } => {
+            let navigation = window.backend.open_item(&id);
             window
                 .state
-                .begin_item_review(window.review, "Reopening item", &item, navigation);
+                .begin_item_review(window.review, "Reopening item", &id, navigation);
+            if let Some(code) = code {
+                window.review.initial_code.set(Some((navigation, code)));
+            }
         }
         InitialOpen::Row(row) => row.open(
             window.state,
@@ -777,6 +839,32 @@ fn open_initial(window: &Window) -> bool {
             &window.backend,
             crate::ui::ItemOpen::NewWindow,
         ),
+        InitialOpen::Link(link) => link.open(window.state, &window.backend),
+        InitialOpen::Agent(agent) => match agent {
+            AgentOpen::Owner { item_id, target } => {
+                let navigation_id = window.backend.view_agent_owner(&item_id);
+                window
+                    .state
+                    .begin_agent_run_navigation(item_id, target, navigation_id);
+                window
+                    .state
+                    .begin_review(window.review, "Reading the discussion");
+            }
+            AgentOpen::ReviewAttempt {
+                item_id,
+                attempt_id,
+            } => {
+                let navigation_id = window
+                    .backend
+                    .view_review_attempt_owner(&item_id, &attempt_id);
+                window.state.begin_agent_review_navigation(
+                    window.review,
+                    item_id,
+                    attempt_id,
+                    navigation_id,
+                );
+            }
+        },
     }
     true
 }
@@ -1039,6 +1127,28 @@ pub fn close_window(id: floem::window::WindowId) {
     floem::close_window(id);
 }
 
+/// Close `state`'s window when another window stays open. Used when a
+/// newly opened link window hands its URL off to the browser instead.
+pub(crate) fn close_if_not_last(state: AppState) -> bool {
+    let Some(app) = app() else {
+        return false;
+    };
+    let windows = app.windows.borrow();
+    if windows.len() <= 1 {
+        return false;
+    }
+    let id = windows
+        .iter()
+        .find(|w| w.state.open_item == state.open_item)
+        .and_then(|w| w.raise.window_id());
+    drop(windows);
+    let Some(id) = id else {
+        return false;
+    };
+    close_window(id);
+    true
+}
+
 fn detach(raise: floem::ViewId) {
     let Some(app) = app() else { return };
     let mut windows = app.windows.borrow_mut();
@@ -1182,7 +1292,66 @@ pub fn open(from: Option<AppState>) {
 }
 
 pub(crate) fn open_row(from: AppState, row: Row) {
-    open_window(WindowStart::new(from, Some(row)));
+    open_window(WindowStart::new(from, Some(InitialOpen::Row(row))));
+}
+
+pub(crate) fn open_reference(from: AppState, link: ItemLink) {
+    open_window(WindowStart::new(from, Some(InitialOpen::Link(link))));
+}
+
+pub(crate) fn open_item(from: AppState, item: &perch_core::Item) {
+    open_row(from, Row::Item(Box::new(item.clone())));
+}
+
+pub(crate) fn open_subject(
+    from: AppState,
+    repo: &perch_core::RepoKey,
+    kind: perch_core::ItemKind,
+    number: u64,
+) {
+    open_row(
+        from,
+        Row::Hit(perch_core::SubjectKey::new(repo.clone(), kind, number)),
+    );
+}
+
+/// Open the same worktree, then follow the link once its checkout is ready.
+pub(crate) fn open_code(review: ReviewState, code: CodeLink) {
+    if let (Some(window), Some(item)) = (review_window(review), review.item.get_untracked()) {
+        // Commits come from the live checkout's history, not a retained snapshot.
+        let link = match review.historical_review.get_untracked() {
+            Some(snapshot) if !matches!(code, CodeLink::Commit(_)) => {
+                CheckoutLink::Snapshot(Box::new(snapshot), Some(code))
+            }
+            _ => CheckoutLink::Code(code),
+        };
+        let target = InitialOpen::Item {
+            id: item.id.clone(),
+            code: Some(link),
+        };
+        open_window(WindowStart::new(window.state, Some(target)));
+    }
+}
+
+pub(crate) fn open_snapshot(from: AppState, summary: ReviewGroupSummary) {
+    let target = InitialOpen::Item {
+        id: summary.group.item_id.clone(),
+        code: Some(CheckoutLink::Snapshot(Box::new(summary), None)),
+    };
+    open_window(WindowStart::new(from, Some(target)));
+}
+
+pub(crate) fn open_agent(from: AppState, open: AgentOpen) {
+    open_window(WindowStart::new(from, Some(InitialOpen::Agent(open))));
+}
+
+fn review_window(review: ReviewState) -> Option<Window> {
+    app()?
+        .windows
+        .borrow()
+        .iter()
+        .find(|w| w.review.item == review.item)
+        .cloned()
 }
 
 fn last_window() -> WindowStart {
@@ -1193,6 +1362,11 @@ fn last_window() -> WindowStart {
 }
 
 fn open_window(start: WindowStart) {
+    #[cfg(test)]
+    if let Some(app) = app() {
+        app.requested.borrow_mut().push(start);
+        return;
+    }
     let (config, frame) = config(start.frame.as_deref());
     floem::new_window(move |_| view(start, frame, false), Some(config));
 }
@@ -1380,29 +1554,45 @@ pub fn show_settings_at(section: Option<crate::ui::settings::Section>) {
     }
 }
 
-/// Open a pull request's or an issue's link in the window that last had
-/// the keyboard, which is the one it was clicked in. Whether it was one:
-/// anything else, or a link with no window to open it, is the browser's.
-pub fn open_link(url: &str) -> bool {
-    link_window()
-        .is_some_and(|window| crate::ui::open_box::open_link(window.state, &window.backend, url))
+/// Decide in the source window whether Perch handles the link. Only the
+/// destination window should navigate, even for a comment already on screen.
+pub fn open_link(url: &str, open_in: OpenIn, source: Option<floem::window::WindowId>) -> bool {
+    let Some(window) = link_window(source) else {
+        return false;
+    };
+    match open_in {
+        OpenIn::Here => crate::ui::open_box::open_link(window.state, &window.backend, url),
+        OpenIn::NewWindow => {
+            let Some(link) = ItemLink::from_url(window.state, url) else {
+                return false;
+            };
+            open_reference(window.state, link);
+            true
+        }
+    }
+}
+
+/// Whether [`open_link`] would open `url` in `source` rather than leave it
+/// for the browser.
+pub(crate) fn opens_link_in(url: &str, source: Option<floem::window::WindowId>) -> bool {
+    link_window(source).is_some_and(|window| crate::ui::open_box::opens_here(window.state, url))
 }
 
 /// Whether [`open_link`] would open `url` here rather than leave it for
 /// the browser.
 pub fn opens_link(url: &str) -> bool {
-    link_window().is_some_and(|window| crate::ui::open_box::opens_here(window.state, url))
+    opens_link_in(url, None)
 }
 
-/// The window that last had the keyboard, or the first, which opens a
-/// link to a pull request or an issue.
-fn link_window() -> Option<Window> {
+/// A modified click can come from a background window. Menu commands
+/// have no pointer event, so they use the last window with the keyboard.
+fn link_window(source: Option<floem::window::WindowId>) -> Option<Window> {
     let app = app()?;
     let focused = app.focused.get();
     let windows = app.windows.borrow();
-    windows
-        .iter()
-        .find(|w| Some(w.raise) == focused)
+    source
+        .and_then(|id| windows.iter().find(|w| w.raise.window_id() == Some(id)))
+        .or_else(|| windows.iter().find(|w| Some(w.raise) == focused))
         .or(windows.first())
         .cloned()
 }
@@ -1470,17 +1660,10 @@ pub fn want_code_preview(
     end_line: Option<usize>,
     base: bool,
 ) {
-    let Some(app) = app() else {
-        return;
-    };
-    let backend = app
-        .windows
-        .borrow()
-        .iter()
-        .find(|w| w.review.item == review.item)
-        .map(|w| w.backend.clone());
-    if let Some(backend) = backend {
-        backend.want_code_preview(key, item_id, path, outside, line, end_line, base);
+    if let Some(window) = review_window(review) {
+        window
+            .backend
+            .want_code_preview(key, item_id, path, outside, line, end_line, base);
     }
 }
 
@@ -2667,20 +2850,32 @@ mod tests {
         APP.set(None);
     }
 
+    fn requested_window(app: &App) -> WindowStart {
+        let mut requested = app.requested.borrow_mut();
+        assert_eq!(requested.len(), 1, "expected one new window");
+        requested.pop().unwrap()
+    }
+
     #[test]
-    fn new_window_opens_even_an_item_the_source_is_showing() {
+    fn cmd_click_on_a_worktree_opens_even_an_item_the_source_is_showing() {
         let home = tempfile::tempdir().unwrap();
-        let (_app, remote) = session_with_host(home.path());
+        let (app, remote) = session_with_host(home.path());
         connected(&remote);
-        let (_a, source) = saved_view(Some("devbox"), "branch");
+        let (mut view, source) = saved_view(Some("devbox"), "branch");
         let mut item = perch_core::Item::new(&"org/repo".parse().unwrap(), jiff::Timestamp::now());
         item.id = "branch".into();
         source.review.item.set(Some(Arc::new(item.clone())));
         source.state.sidebar_width.set(397.0);
-        let (_b, opened) = test_view(WindowStart::new(
-            source.state,
-            Some(Row::Item(Box::new(item))),
-        ));
+        source.state.items.set(vec![item]);
+        source.state.item_filters.update(|filters| {
+            filters.tab = crate::items::SidebarTab::Worktrees;
+            filters.worktrees.view = crate::items::WorktreeView::Recent;
+        });
+        view.rebuild();
+        view.paint();
+        let point = crate::review::header::tests::rect(&view, "item row:branch").center();
+        crate::review::navigation::tests::cmd_click_at(&mut view, point.x, point.y);
+        let (_b, opened) = test_view(requested_window(&app));
         assert!(Rc::ptr_eq(&opened.environment, &remote));
         assert_ne!(opened.id, source.id);
         assert_eq!(opened.state.sidebar_width.get_untracked(), 397.0);
@@ -2694,7 +2889,719 @@ mod tests {
     }
 
     #[test]
-    fn a_new_window_follows_the_selected_notification_when_its_host_connects() {
+    fn cmd_click_follows_item_links_in_a_new_window_and_leaves_web_links_to_the_browser() {
+        use crate::backend::Command;
+        use crate::review::{linked_text, navigation::tests::cmd_click_at};
+        use crate::ui::widgets::opened;
+        use floem::headless::TestRoot;
+        use perch_core::ItemKind;
+
+        let _root = TestRoot::new();
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let (backend, mut commands) = Backend::recording();
+        let (_, events) = std::sync::mpsc::channel();
+        let remote = register_environment(&app, Some("devbox".into()), backend, events);
+        connected(&remote);
+        let (mut view, source) = saved_view(Some("devbox"), "wt");
+        let original = source.state.expected_navigation_id.get_untracked();
+        let issue = perch_engine::test_support::issue(
+            "See #42, [comment](https://github.com/a/b/pull/7#discussion_r123) or [web](https://example.org/a/b/pull/7).",
+        );
+        let mut item = perch_core::Item::new(&issue.repo, issue.updated_at);
+        item.id = "wt".into();
+        item.subject = Some(perch_core::ItemSubject::Issue(issue.clone()));
+        source.state.apply_with_review(
+            Event::IssueReady {
+                navigation_id: original.unwrap(),
+                scope_gen: 1,
+                item: Arc::new(item),
+                issue: Arc::new(issue),
+                comments: Arc::new(Vec::new()),
+                events: Arc::new(Vec::new()),
+                offline: false,
+                fetched_at: None,
+            },
+            source.review,
+        );
+        view.set_size(1400.0, 900.0);
+        view.rebuild();
+        view.paint();
+        let run = linked_text::shown_under(view.root_id())
+            .into_iter()
+            .find(|id| {
+                linked_text::with_text(*id, |text| text.starts_with("See #42")).unwrap_or(false)
+            })
+            .unwrap();
+        // A Cmd-click can reach a window without giving it keyboard focus.
+        let (_, local_events) = std::sync::mpsc::channel();
+        register_environment(&app, None, Backend::detached(), local_events);
+        let (_other, other) = saved_view(None, "elsewhere");
+        app.focused.set(Some(other.raise));
+        let points = linked_text::links_on_first_line(&mut view, run);
+        assert_eq!(points.len(), 3);
+        let mut requests = || {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|command| match command {
+                    Command::OpenReference {
+                        repo,
+                        number,
+                        kind,
+                        navigation_id,
+                    } => Some((repo.display_name().to_string(), number, kind, navigation_id)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        opened();
+        cmd_click_at(&mut view, points[2].x, points[2].y);
+        assert_eq!(opened(), ["https://example.org/a/b/pull/7"]);
+        assert!(app.requested.borrow().is_empty());
+
+        let mut check_window = |repo: &str, number, kind, has_comment| {
+            assert!(requests().is_empty(), "the source sent no request");
+            let start = requested_window(&app);
+            let (_b, child) = test_view(start);
+            assert!(Rc::ptr_eq(&child.environment, &remote));
+            assert_ne!(child.id, source.id);
+            let [(got_repo, got_number, got_kind, nav)]: [_; 1] = requests().try_into().unwrap();
+            assert_eq!(
+                (got_repo.as_str(), got_number, got_kind),
+                (repo, number, kind)
+            );
+            assert!(
+                child.state.accepts_navigation(nav),
+                "the new window shows progress"
+            );
+            crate::ui::open_box::resolved(child.state, nav, ItemKind::PullRequest, None);
+            assert!(child.state.accepts_navigation(nav));
+            assert_eq!(child.review.notified.get_untracked().is_some(), has_comment);
+            assert_eq!(
+                source.state.expected_navigation_id.get_untracked(),
+                original
+            );
+            assert!(source.review.is_item("wt"));
+            assert!(source.review.notified.get_untracked().is_none());
+            assert!(opened().is_empty());
+        };
+        cmd_click_at(&mut view, points[0].x, points[0].y);
+        check_window("slatedb/slatedb", 42, None, false);
+        cmd_click_at(&mut view, points[1].x, points[1].y);
+        check_window("a/b", 7, Some(ItemKind::PullRequest), true);
+
+        // The new window has no item from which to infer a bare number's repo.
+        source
+            .state
+            .item_filters
+            .update(|f| f.tab = crate::items::SidebarTab::Browse);
+        source.state.item_query.set("#57".into());
+        view.rebuild();
+        view.paint();
+        let point = crate::review::header::tests::rect(&view, "browse open row").center();
+        cmd_click_at(&mut view, point.x, point.y);
+        check_window("slatedb/slatedb", 57, None, false);
+
+        crate::ui::open_box::show(source.state, None);
+        source.state.open_box.text.set("#58".into());
+        view.rebuild();
+        view.paint();
+        let point = crate::review::header::tests::rect(&view, "open-box-row:").center();
+        cmd_click_at(&mut view, point.x, point.y);
+        check_window("slatedb/slatedb", 58, None, false);
+        assert!(!source.state.open_box.open.get_untracked());
+
+        view.click(points[1].x, points[1].y);
+        assert!(app.requested.borrow().is_empty());
+        let visits = requests();
+        assert_eq!(visits.len(), 1);
+        assert!(source.state.accepts_navigation(visits[0].3));
+        APP.set(None);
+    }
+
+    #[test]
+    fn cmd_click_on_a_code_link_waits_for_the_new_windows_checkout() {
+        use crate::review::{
+            code_refs, linked_text, markdown, model::ItemTab, navigation::tests::cmd_click_at,
+        };
+        use floem::headless::{HeadlessHarness, TestRoot};
+
+        let home = tempfile::tempdir().unwrap();
+        let (app, _) = session_with_host(home.path());
+        let (_a, source) = saved_view(None, "wt");
+        let files = code_refs::review_of(&["src/lib.rs"]);
+        let item = files.item.get_untracked().unwrap();
+        source.review.item.set(Some(item.clone()));
+        source.review.tree.set(files.tree.get_untracked());
+        let root = TestRoot::new();
+        let mut h = HeadlessHarness::new(
+            root,
+            markdown::render_linked("See `src/lib.rs:17:5`.", source.review),
+        );
+        h.rebuild();
+        h.paint();
+        let run = linked_text::shown_under(h.root_id())[0];
+        let point = linked_text::links_on_first_line(&mut h, run)[0];
+        for historical in [false, true] {
+            if historical {
+                let mut snapshot = crate::ui::agents::test_support::review(3, &[]);
+                snapshot.group.item_id = item.id.clone();
+                source.review.historical_review.set(Some(snapshot));
+            }
+            cmd_click_at(&mut h, point.x, point.y);
+            assert_eq!(source.review.tab.get_untracked(), ItemTab::Conversation);
+            assert!(source.review.pending_jump.get_untracked().is_none());
+            let start = requested_window(&app);
+            let (mut child_view, child) = test_view(start);
+            assert_eq!(child.state.open_item.get_untracked().as_deref(), Some("wt"));
+            let navigation_id = child.state.expected_navigation_id.get_untracked().unwrap();
+            child.state.apply_with_review(
+                Event::ReviewReady {
+                    navigation_id,
+                    scope_gen: 1,
+                    item: item.clone(),
+                    pull_request: None,
+                    scope: perch_git::Scope::Branch,
+                    files: Arc::new(Vec::new()),
+                    tree: files.tree.get_untracked(),
+                    stale_head: None,
+                    offline: true,
+                    shown_early: false,
+                },
+                child.review,
+            );
+            if historical {
+                assert!(child.review.active.get_untracked().is_none());
+                let request_id = child
+                    .review
+                    .historical_review_request
+                    .get_untracked()
+                    .unwrap();
+                child.state.apply_with_review(
+                    Event::HistoricalReviewReady {
+                        item_id: item.id.clone(),
+                        group_id: "group-3".into(),
+                        request_id,
+                        scope_gen: 2,
+                        files: Arc::new(Vec::new()),
+                        tree: files.tree.get_untracked(),
+                        findings: Arc::new(Vec::new()),
+                    },
+                    child.review,
+                );
+                assert_eq!(child.review.confirmed_checkout(), Some(request_id));
+            }
+            child_view.rebuild();
+            assert_eq!(child.review.tab.get_untracked(), ItemTab::Code);
+            assert_eq!(
+                child.review.active.get_untracked().as_deref(),
+                Some("src/lib.rs")
+            );
+            assert_eq!(child.review.jump_caret.get_untracked(), Some((16, 4)));
+            assert!(!child.review.history.with_untracked(|h| h.can_go_back()));
+            assert_eq!(source.review.tab.get_untracked(), ItemTab::Conversation);
+        }
+        APP.set(None);
+    }
+
+    #[test]
+    fn cmd_click_on_a_thread_link_waits_for_comment_threads_before_unfolding_and_jumping() {
+        use crate::review::{
+            code_refs::{self, CodeLink},
+            doc::CardId,
+            model::{CommentFilter, ItemTab},
+        };
+        use std::collections::BTreeSet;
+
+        let home = tempfile::tempdir().unwrap();
+        let (app, _) = session_with_host(home.path());
+        let (_a, source) = saved_view(None, "wt");
+        let files = code_refs::review_of(&["src/lib.rs"]);
+        let item = files.item.get_untracked().unwrap();
+        source.review.item.set(Some(item.clone()));
+        source.review.tree.set(files.tree.get_untracked());
+
+        let mut settled_thread = crate::ui::agents::test_support::thread("t-folded", "Old note", 4);
+        settled_thread.worktree_id = item.id.clone();
+        settled_thread.resolved = true;
+        settled_thread.anchor = Some(perch_core::Anchor {
+            path: "src/lib.rs".into(),
+            start_line: 4,
+            line: 4,
+            side: perch_core::Side::Right,
+            commit_sha: "head".into(),
+        });
+
+        let mut anchored_thread =
+            crate::ui::agents::test_support::thread("t-anchored", "Inline note", 9);
+        anchored_thread.worktree_id = item.id.clone();
+        anchored_thread.resolved = true;
+        anchored_thread.anchor = Some(perch_core::Anchor {
+            path: "src/lib.rs".into(),
+            start_line: 9,
+            line: 9,
+            side: perch_core::Side::Right,
+            commit_sha: "head".into(),
+        });
+
+        // 1) Conversation thread link (outdated/folded finding) waits for
+        // Event::CommentThreads so comment filters and resolved fold state see it.
+        open_code(
+            source.review,
+            CodeLink::Thread {
+                id: "t-folded".into(),
+                anchor: None,
+            },
+        );
+        let (mut child_view, child) = test_view(requested_window(&app));
+        child.review.comment_filter.set(CommentFilter::NonTest);
+        child.review.tab.set(ItemTab::Code);
+        let nav = child.state.expected_navigation_id.get_untracked().unwrap();
+        child.state.apply_with_review(
+            Event::ReviewReady {
+                navigation_id: nav,
+                scope_gen: 1,
+                item: item.clone(),
+                pull_request: None,
+                scope: perch_git::Scope::Branch,
+                files: Arc::new(Vec::new()),
+                tree: files.tree.get_untracked(),
+                stale_head: None,
+                offline: true,
+                shown_early: false,
+            },
+            child.review,
+        );
+        assert!(
+            child.review.pending_focus_card.get_untracked().is_none(),
+            "thread link must wait for Event::CommentThreads"
+        );
+        child.state.apply_with_review(
+            Event::CommentThreads {
+                item_id: item.id.clone(),
+                threads: vec![settled_thread.clone()],
+                review_group_id: None,
+                review_request_id: None,
+                test_threads: BTreeSet::from(["t-folded".into()]),
+            },
+            child.review,
+        );
+        assert_eq!(
+            child.review.pending_focus_card.get_untracked(),
+            Some(CardId::Thread("t-folded".into()))
+        );
+        child_view.rebuild();
+        assert_eq!(child.review.tab.get_untracked(), ItemTab::Conversation);
+        assert_eq!(
+            child.review.comment_filter.get_untracked(),
+            CommentFilter::All
+        );
+        assert!(
+            !child.review.is_folded("t-folded"),
+            "resolved thread must be unfolded once threads arrive"
+        );
+        assert_eq!(
+            child.review.focus_card.get_untracked(),
+            Some(CardId::Thread("t-folded".into()))
+        );
+        assert!(!child.review.history.with_untracked(|h| h.can_go_back()));
+
+        // 2) Anchored thread link waits for CommentThreads too, reveals filtered
+        // test-code threads, expands resolved cards, and jumps cleanly to Code.
+        open_code(
+            source.review,
+            CodeLink::Thread {
+                id: "t-anchored".into(),
+                anchor: anchored_thread.anchor.clone(),
+            },
+        );
+        let (mut child_view2, child2) = test_view(requested_window(&app));
+        child2.review.comment_filter.set(CommentFilter::NonTest);
+        let nav2 = child2.state.expected_navigation_id.get_untracked().unwrap();
+        child2.state.apply_with_review(
+            Event::ReviewReady {
+                navigation_id: nav2,
+                scope_gen: 1,
+                item: item.clone(),
+                pull_request: None,
+                scope: perch_git::Scope::Branch,
+                files: Arc::new(Vec::new()),
+                tree: files.tree.get_untracked(),
+                stale_head: None,
+                offline: true,
+                shown_early: false,
+            },
+            child2.review,
+        );
+        assert!(child2.review.pending_jump.get_untracked().is_none());
+        assert!(child2.review.active.get_untracked().is_none());
+        child2.state.apply_with_review(
+            Event::CommentThreads {
+                item_id: item.id.clone(),
+                threads: vec![anchored_thread],
+                review_group_id: None,
+                review_request_id: None,
+                test_threads: BTreeSet::from(["t-anchored".into()]),
+            },
+            child2.review,
+        );
+        child_view2.rebuild();
+        assert_eq!(child2.review.tab.get_untracked(), ItemTab::Code);
+        assert_eq!(
+            child2.review.comment_filter.get_untracked(),
+            CommentFilter::All
+        );
+        assert!(!child2
+            .review
+            .is_collapsed(&CardId::Thread("t-anchored".into())));
+        assert_eq!(
+            child2.review.active.get_untracked().as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(child2.review.jump_caret.get_untracked(), Some((8, 0)));
+        assert_eq!(
+            child2.review.jump_card.get_untracked(),
+            Some(CardId::Thread("t-anchored".into()))
+        );
+        assert!(!child2.review.history.with_untracked(|h| h.can_go_back()));
+        APP.set(None);
+    }
+
+    #[test]
+    fn cmd_click_on_a_commit_from_a_historical_snapshot_opens_live_checkout_scope() {
+        use crate::backend::Command;
+        use crate::review::{code_refs, model::ItemTab};
+
+        let _root = floem::headless::TestRoot::new();
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let (backend, mut commands) = Backend::recording();
+        let (_, events) = std::sync::mpsc::channel();
+        let env = register_environment(&app, None, backend, events);
+        connected(&env);
+        let (_a, source) = saved_view(None, "wt");
+        let files = code_refs::review_of(&["src/lib.rs"]);
+        let item = files.item.get_untracked().unwrap();
+        source.review.item.set(Some(item.clone()));
+        source.review.commits.set(Arc::new(vec![perch_git::Commit {
+            sha: "abcdef1234567890".into(),
+            subject: "Fix race".into(),
+            body: String::new(),
+            author: "Chris".into(),
+            authored_at: "2026-10-05T09:00:00Z".parse().unwrap(),
+        }]));
+        let mut snapshot = crate::ui::agents::test_support::review(3, &[]);
+        snapshot.group.item_id = item.id.clone();
+        source.review.historical_review.set(Some(snapshot));
+
+        assert!(source.review.show_commit("abcdef1", OpenIn::NewWindow));
+        let (mut child_view, child) = test_view(requested_window(&app));
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+        let nav = child.state.expected_navigation_id.get_untracked().unwrap();
+        child.state.apply_with_review(
+            Event::ReviewReady {
+                navigation_id: nav,
+                scope_gen: 1,
+                item: item.clone(),
+                pull_request: None,
+                scope: perch_git::Scope::Branch,
+                files: Arc::new(Vec::new()),
+                tree: files.tree.get_untracked(),
+                stale_head: None,
+                offline: true,
+                shown_early: false,
+            },
+            child.review,
+        );
+        child_view.rebuild();
+        assert!(
+            child.review.historical_review.get_untracked().is_none(),
+            "commit links open against the live checkout, not the historical snapshot"
+        );
+        assert_eq!(child.review.tab.get_untracked(), ItemTab::Code);
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter().any(|c| matches!(
+                c,
+                Command::SetScope {
+                    item_id,
+                    scope: perch_git::Scope::Commit { sha },
+                    ..
+                } if item_id == &item.id && sha == "abcdef1234567890"
+            )),
+            "expected SetScope for commit, got {sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|c| matches!(c, Command::OpenReviewSnapshot { .. })),
+            "must not open historical review snapshot for a commit link"
+        );
+        APP.set(None);
+    }
+
+    #[test]
+    fn fallback_link_failure_closes_new_window_after_opening_in_browser() {
+        use crate::backend::Command;
+        use crate::review::model::Phase;
+        use crate::ui::widgets::opened;
+
+        let _root = floem::headless::TestRoot::new();
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let (backend, mut commands) = Backend::recording();
+        let (_, events) = std::sync::mpsc::channel();
+        let env = register_environment(&app, None, backend, events);
+        connected(&env);
+        let (_source_view, source) = saved_view(None, "wt");
+        let url = "https://github.com/slatedb/slatedb/issues/42";
+        assert!(open_link(url, OpenIn::NewWindow, source.raise.window_id()));
+        let (child_view, child) = test_view(requested_window(&app));
+        let nav = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|c| match c {
+                Command::OpenReference { navigation_id, .. } => Some(navigation_id),
+                _ => None,
+            })
+            .expect("OpenReference sent");
+
+        opened();
+        let _ = floem::take_close_window_event_count(child_view.window_id());
+        crate::ui::open_box::failed(child.state, nav, "Not found".into());
+        assert_eq!(opened(), [url]);
+        assert_eq!(
+            floem::take_close_window_event_count(child_view.window_id()),
+            1,
+            "new window closes once the fallback URL opens in the browser"
+        );
+
+        // If the source window is already gone (last window), leave the pane
+        // clean instead of closing the app or stranding a failed progress card.
+        app.windows.borrow_mut().retain(|w| w.id == child.id);
+        let link = crate::ui::open_box::ItemLink::from_url(child.state, url).unwrap();
+        link.open(child.state, &child.backend);
+        let nav2 = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|c| match c {
+                Command::OpenReference { navigation_id, .. } => Some(navigation_id),
+                _ => None,
+            })
+            .expect("second OpenReference sent");
+        opened();
+        crate::ui::open_box::failed(child.state, nav2, "Not found".into());
+        assert_eq!(opened(), [url]);
+        assert_eq!(
+            floem::take_close_window_event_count(child_view.window_id()),
+            0
+        );
+        assert!(child.state.open_item.get_untracked().is_none());
+        assert_ne!(child.review.phase.get_untracked(), Phase::Failed);
+        APP.set(None);
+    }
+
+    #[test]
+    fn right_click_menu_on_internal_link_offers_open_in_new_window_for_its_source_window() {
+        use crate::backend::Command;
+        use crate::review::linked_text::Target;
+
+        let _root = floem::headless::TestRoot::new();
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let (remote_backend, mut remote_commands) = Backend::recording();
+        let (_, remote_events) = std::sync::mpsc::channel();
+        let remote =
+            register_environment(&app, Some("devbox".into()), remote_backend, remote_events);
+        connected(&remote);
+        let (_remote_view, remote_window) = saved_view(Some("devbox"), "wt");
+        let (_, local_events) = std::sync::mpsc::channel();
+        register_environment(&app, None, Backend::detached(), local_events);
+        let (_local_view, local_window) = saved_view(None, "elsewhere");
+        app.focused.set(Some(local_window.raise));
+
+        let internal = Target::Url("https://github.com/slatedb/slatedb/pull/42".into());
+        let menu = internal
+            .menu_in(remote_window.raise.window_id())
+            .expect("menu for internal link");
+        assert_eq!(
+            menu.outline(),
+            vec!["Open Link", "Open in New Window", "Copy Link"]
+        );
+        menu.choose("Open in New Window");
+        let start = requested_window(&app);
+        let (_child_view, child) = test_view(start);
+        assert!(Rc::ptr_eq(&child.environment, &remote));
+        assert!(
+            std::iter::from_fn(|| remote_commands.try_recv().ok()).any(|c| matches!(
+                c,
+                Command::OpenReference {
+                    number: 42,
+                    kind: Some(perch_core::ItemKind::PullRequest),
+                    ..
+                }
+            ))
+        );
+
+        let external = Target::Url("https://example.org/docs".into());
+        let ext_menu = external
+            .menu_in(remote_window.raise.window_id())
+            .expect("menu for external link");
+        assert_eq!(ext_menu.outline(), vec!["Open Link", "Copy Link"]);
+        APP.set(None);
+    }
+
+    #[test]
+    fn cmd_click_on_agent_and_code_panels_opens_new_windows() {
+        use crate::backend::Command;
+        use crate::review::{
+            code_refs,
+            model::{ItemTab, Located, Locations, References},
+            navigation::tests::cmd_click_at,
+        };
+        use crate::state::AgentTarget;
+        use floem::headless::{HeadlessHarness, TestRoot};
+
+        let _root = TestRoot::new();
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let (backend, mut commands) = Backend::recording();
+        let (_, events) = std::sync::mpsc::channel();
+        let env = register_environment(&app, None, backend, events);
+        connected(&env);
+        let (_source_view, source) = saved_view(None, "wt");
+        let files = code_refs::review_of(&["src/lib.rs"]);
+        let item = files.item.get_untracked().unwrap();
+        source.review.item.set(Some(item.clone()));
+        source.review.tree.set(files.tree.get_untracked());
+        source.state.items.set(vec![(*item).clone()]);
+
+        // 1) References panel location row.
+        source.review.references.set(Some(Arc::new(References {
+            kind: Locations::Definitions,
+            symbol: "alpha".into(),
+            locations: vec![Located {
+                path: "src/lib.rs".into(),
+                line: 12,
+                character: 4,
+                text: "fn alpha() {}".into(),
+                outside: None,
+                base: false,
+            }],
+            pending: false,
+            token: 1,
+            failed: None,
+            asked: None,
+        })));
+        let open_file = crate::review::open_file(source.review, source.backend.clone());
+        let mut refs_h = HeadlessHarness::new_with_size(
+            TestRoot::new(),
+            crate::review::references::panel(source.review, open_file),
+            600.0,
+            300.0,
+        );
+        refs_h.rebuild();
+        refs_h.paint();
+        let loc_pt = crate::review::header::tests::rect(&refs_h, "\"12\"").center();
+        cmd_click_at(&mut refs_h, loc_pt.x, loc_pt.y);
+        let start = requested_window(&app);
+        assert!(matches!(
+            start.target,
+            Some(InitialOpen::Item {
+                ref id,
+                code: Some(CheckoutLink::Code(code_refs::CodeLink::File {
+                    ref path,
+                    at: Some((11, 4)),
+                    base: false,
+                })),
+            }) if id == &item.id && path == "src/lib.rs"
+        ));
+
+        // 2) Files rail row.
+        source.review.changed_only.set(false);
+        source.review.expanded.update(|expanded| {
+            expanded.insert("src".into());
+        });
+        let mut rail_h = HeadlessHarness::new_with_size(
+            TestRoot::new(),
+            crate::review::rail::drawer_view(source.state, source.review, source.backend.clone()),
+            320.0,
+            400.0,
+        );
+        rail_h.rebuild();
+        rail_h.paint();
+        let tree_pt = crate::review::header::tests::rect(&rail_h, "tree-row:src/lib.rs").center();
+        cmd_click_at(&mut rail_h, tree_pt.x, tree_pt.y);
+        let start = requested_window(&app);
+        assert!(matches!(
+            start.target,
+            Some(InitialOpen::Item {
+                ref id,
+                code: Some(CheckoutLink::Code(code_refs::CodeLink::File {
+                    ref path,
+                    at: None,
+                    base: false,
+                })),
+            }) if id == &item.id && path == "src/lib.rs"
+        ));
+
+        // 3) Agent completion toast opens the run's owner item in a new window.
+        let record = crate::ui::agents::test_support::record(
+            "run-9",
+            &item.id,
+            perch_core::RunStatus::Completed,
+            5,
+        );
+        let run = crate::ui::agents::model::AgentRunSummary::from_summary(
+            &perch_core::RunSummary::from(&record),
+        );
+        let (_body, open_toast) = crate::ui::agents::completion_toast(
+            source.state,
+            source.review,
+            source.backend.clone(),
+            1,
+            run,
+        );
+        open_toast(OpenIn::NewWindow);
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+        let (_child_view, child) = test_view(requested_window(&app));
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+                c,
+                Command::ViewAgentOwner { id, .. } if id == item.id
+            ))
+        );
+        assert_eq!(
+            child
+                .state
+                .pending_agent_navigation
+                .get_untracked()
+                .and_then(|p| p.reveal),
+            Some(AgentTarget::Run("run-9".into()))
+        );
+        assert_eq!(source.review.tab.get_untracked(), ItemTab::Conversation);
+        APP.set(None);
+    }
+
+    #[test]
+    fn cmd_click_on_the_pr_number_opens_a_copy_without_toggling_details() {
+        use crate::review::{
+            header::tests::{pull_request_harness, rect},
+            navigation::tests::cmd_click_at,
+        };
+
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let (mut h, state, review) = pull_request_harness();
+        let point = rect(&h, "item reference").center();
+        cmd_click_at(&mut h, point.x, point.y);
+        assert!(!review.details_open.get_untracked());
+        let start = requested_window(&app);
+        assert_eq!(start.from.unwrap().open_item, state.open_item);
+        assert!(matches!(start.target, Some(InitialOpen::Row(Row::Item(item))) if item.id == "pr"));
+        h.click(point.x, point.y);
+        assert!(review.details_open.get_untracked());
+        assert!(app.requested.borrow().is_empty());
+        APP.set(None);
+    }
+
+    #[test]
+    fn cmd_click_on_a_notification_follows_it_when_the_new_window_connects() {
         use crate::backend::{Command, EngineLink, NO_WINDOW};
         use crate::review::model::Preparing;
 
@@ -2704,7 +3611,7 @@ mod tests {
         let (backend, mut commands) = Backend::recording();
         let (_, events) = std::sync::mpsc::channel();
         let remote = register_environment(&app, Some("devbox".into()), backend, events);
-        let (_a, source) = saved_view(Some("devbox"), "original");
+        let (mut view, source) = saved_view(Some("devbox"), "original");
         deliver(
             &remote,
             NO_WINDOW,
@@ -2723,8 +3630,17 @@ mod tests {
             "repository": { "key": "org/repo" },
             "subject": { "title": "Issue", "type": "Issue", "url": "https://api.github.com/repos/org/repo/issues/7" }
         })).unwrap();
-        let row = Row::Thread(Box::new(thread.clone()));
-        let (_b, opened) = test_view(WindowStart::new(source.state, Some(row)));
+        source.state.notifications.set(vec![thread.clone()]);
+        source
+            .state
+            .item_filters
+            .update(|f| f.tab = crate::items::SidebarTab::Inbox);
+        view.rebuild();
+        view.paint();
+        let point = crate::review::header::tests::rect(&view, "notification row:123").center();
+        crate::review::navigation::tests::cmd_click_at(&mut view, point.x, point.y);
+        let start = requested_window(&app);
+        let (_b, opened) = test_view(start);
         while let Ok(command) = commands.try_recv() {
             assert!(!matches!(command, Command::OpenNotification { .. }));
         }

@@ -23,6 +23,7 @@ use crate::state::{AppState, Tone};
 use crate::theme;
 use crate::ui::palette::{self, highlighted};
 use crate::ui::widgets::{sidebar_glyph, state_glyph};
+use crate::ui::OpenIn;
 
 mod search;
 
@@ -53,7 +54,7 @@ pub struct OpenBox {
     pending_search: RwSignal<Option<(u64, search::RemoteQueryKey)>>,
     /// Remote answers kept for this open session, cleared on close.
     remote_cache: RwSignal<HashMap<search::RemoteQueryKey, Arc<Vec<ScopedReference>>>>,
-    /// The part of a reference the engine doesn't need to open the item.
+    /// A reference awaiting the engine's answer in this window.
     destination: RwSignal<Option<Destination>>,
     text_box: RwSignal<Option<floem::ViewId>>,
 }
@@ -64,7 +65,16 @@ struct Destination {
     /// While a shared issue/PR number is unresolved the old page stays
     /// up. A different navigation from there supersedes this one.
     previous: Option<u64>,
-    repo: perch_core::RepoKey,
+    link: ItemLink,
+}
+
+/// Resolve the repository and comment where the link was clicked. A new
+/// window has no current item to give a bare number its repository.
+#[derive(Clone)]
+pub(crate) struct ItemLink {
+    repo: RepoKey,
+    kind: Option<ItemKind>,
+    forge: Option<ForgeKind>,
     number: u64,
     comment: Option<(ForgeKind, CommentTarget)>,
     /// A clicked /issues/N link GitHub can't place goes to the browser.
@@ -131,61 +141,86 @@ fn is_open_subject(
     })
 }
 
-/// If `text` names a comment already loaded on the currently open item,
-/// jump straight to it without tearing down or reloading the page.
-fn try_jump_current(
-    state: AppState,
-    repo: &perch_core::RepoKey,
-    number: u64,
-    kind: Option<ItemKind>,
-    text: &str,
-) -> bool {
-    let Some((forge, target)) = comment_in_text(state, text) else {
-        return false;
-    };
-    let Some(review) = state.review.get_untracked() else {
-        return false;
-    };
-    if !is_open_subject(review, forge, repo, number, kind) {
-        return false;
+impl ItemLink {
+    fn from_text(state: AppState, text: &str) -> Result<Self, String> {
+        let (repo, reference) = target(state, text)?;
+        Ok(Self {
+            forge: state.forge_kind_for_repo(&repo),
+            repo,
+            number: reference.number,
+            kind: reference.kind,
+            comment: comment_in_text(state, text),
+            fallback: None,
+        })
     }
-    if !crate::review::notified::jump_to_comment(review, forge, target) {
-        return false;
+
+    pub(crate) fn from_url(state: AppState, url: &str) -> Option<Self> {
+        let (forge, subject) = item_link(state, url)?;
+        // A #N in text may be a pull request on a forge with shared
+        // numbers. Let the engine find out which kind it is.
+        let shared = forge.descriptor().shared_issue_pr_numbers && subject.kind == ItemKind::Issue;
+        Some(Self {
+            repo: subject.repo,
+            number: subject.number,
+            kind: (!shared).then_some(subject.kind),
+            forge: Some(forge),
+            comment: comment_in_text(state, url),
+            fallback: shared.then(|| url.to_owned()),
+        })
     }
-    state.open_box.destination.set(None);
-    state.new_work.open.set(false);
-    true
+
+    fn try_jump_current(&self, state: AppState) -> bool {
+        let Some((forge, target)) = self.comment else {
+            return false;
+        };
+        let Some(review) = state.review.get_untracked() else {
+            return false;
+        };
+        if !is_open_subject(review, forge, &self.repo, self.number, self.kind)
+            || !crate::review::notified::jump_to_comment(review, forge, target)
+        {
+            return false;
+        }
+        state.open_box.destination.set(None);
+        state.new_work.open.set(false);
+        true
+    }
+
+    /// A comment on this item may already be loaded. Otherwise keep its
+    /// location until the engine resolves the reference in this window.
+    fn begin(self, state: AppState, backend: &Backend) -> Option<u64> {
+        if self.try_jump_current(state) {
+            return None;
+        }
+        let navigation_id = backend.open_reference(&self.repo, self.number, self.kind);
+        state.open_box.destination.set(Some(Destination {
+            navigation_id,
+            previous: state.expected_navigation_id.get_untracked(),
+            link: self,
+        }));
+        Some(navigation_id)
+    }
+
+    /// Show progress right away in a new window or when opening from Browse.
+    pub(crate) fn open(self, state: AppState, backend: &Backend) {
+        let message = match self.kind {
+            Some(kind) => reading(kind, self.forge).to_owned(),
+            None => format!("Reading {}#{}", self.repo.display_name(), self.number),
+        };
+        if let Some(navigation_id) = self.begin(state, backend) {
+            state.begin_open(&message, navigation_id);
+        }
+    }
 }
 
-// Keep the location in the window until the engine resolves the reference.
-// Beginning the open resets the previous item's pending scroll requests.
-fn remember_destination(
-    state: AppState,
-    navigation_id: u64,
-    repo: perch_core::RepoKey,
-    number: u64,
-    text: &str,
-    fallback: bool,
-) {
-    let comment = comment_in_text(state, text);
-    state.open_box.destination.set(Some(Destination {
-        navigation_id,
-        previous: state.expected_navigation_id.get_untracked(),
-        repo,
-        number,
-        comment,
-        fallback: fallback.then(|| text.to_owned()),
-    }));
-}
-
-fn take_destination(state: AppState, navigation_id: u64) -> Option<Destination> {
+fn take_destination(state: AppState, navigation_id: u64) -> Option<ItemLink> {
     let destination = state
         .open_box
         .destination
         .try_update(|pending| pending.take_if(|d| d.navigation_id == navigation_id))
         .flatten()?;
     let current = state.expected_navigation_id.get_untracked();
-    (current == Some(navigation_id) || current == destination.previous).then_some(destination)
+    (current == Some(navigation_id) || current == destination.previous).then_some(destination.link)
 }
 
 fn is_open_subject_exact(
@@ -361,45 +396,17 @@ pub fn target(state: AppState, text: &str) -> Result<(perch_core::RepoKey, Refer
     Ok((repo, reference))
 }
 
-/// Open what `text` names. Returns `Ok(None)` when a comment link jumped
-/// straight to a location already loaded on the open item, or
-/// `Ok(Some(navigation_id))` while GitHub says what the number is; see
-/// `resolved` and `failed`.
-pub fn open_text(state: AppState, backend: &Backend, text: &str) -> Result<Option<u64>, String> {
-    let (repo, reference) = target(state, text)?;
-    if try_jump_current(state, &repo, reference.number, reference.kind, text) {
-        return Ok(None);
-    }
-    let navigation_id = backend.open_reference(&repo, reference.number, reference.kind);
-    remember_destination(state, navigation_id, repo, reference.number, text, false);
-    Ok(Some(navigation_id))
-}
-
-/// The Browse search box's Open row, and Enter in the box: the progress
-/// card goes up at once, as it does for a row, and says why if GitHub has
-/// no such item. With no repository to ask about, a toast says so.
-pub fn open_from_search(state: AppState, backend: &Backend, text: &str) {
-    let (repo, reference) = match target(state, text) {
-        Ok(target) => target,
+/// The Browse search box's Open row, and Enter in the box. With no
+/// repository to ask about, a toast says so in the originating window.
+pub fn open_from_search(state: AppState, backend: &Backend, text: &str, open_in: OpenIn) {
+    let link = match ItemLink::from_text(state, text) {
+        Ok(link) => link,
         Err(message) => return state.notify(message, Tone::Warning),
     };
-    if try_jump_current(state, &repo, reference.number, reference.kind, text) {
-        return;
+    match open_in {
+        OpenIn::Here => link.open(state, backend),
+        OpenIn::NewWindow => crate::windows::open_reference(state, link),
     }
-    let navigation_id = backend.open_reference(&repo, reference.number, reference.kind);
-    remember_destination(
-        state,
-        navigation_id,
-        repo.clone(),
-        reference.number,
-        text,
-        false,
-    );
-    let message = match reference.kind {
-        Some(kind) => reading(kind, state.forge_kind_for_repo(&repo)).to_string(),
-        None => format!("Reading {}#{}", repo.display_name(), reference.number),
-    };
-    state.begin_open(&message, navigation_id);
 }
 
 /// What the progress card says while an item of `kind` is read.
@@ -414,19 +421,24 @@ pub(crate) fn reading(kind: ItemKind, forge: Option<perch_core::ForgeKind>) -> &
 
 /// Open a direct URL or reference string, keeping the box up while the
 /// engine checks whether the number exists.
-fn open_direct(state: AppState, backend: &Backend, text: &str) {
-    match open_text(state, backend, text) {
-        Ok(Some(navigation_id)) => {
-            state.open_box.error.set(None);
-            state.open_box.waiting.set(Some(navigation_id));
-        }
-        Ok(None) => close(state, false),
-        Err(message) => state.open_box.error.set(Some(message)),
+fn open_direct(state: AppState, backend: &Backend, text: &str, open_in: OpenIn) {
+    let link = match ItemLink::from_text(state, text) {
+        Ok(link) => link,
+        Err(message) => return state.open_box.error.set(Some(message)),
+    };
+    if open_in == OpenIn::NewWindow {
+        close(state, true);
+        crate::windows::open_reference(state, link);
+    } else if let Some(navigation_id) = link.begin(state, backend) {
+        state.open_box.error.set(None);
+        state.open_box.waiting.set(Some(navigation_id));
+    } else {
+        close(state, false);
     }
 }
 
 /// Accept row `index` (from Enter or a click).
-pub fn accept(state: AppState, backend: &Backend, index: usize) {
+fn accept(state: AppState, backend: &Backend, index: usize, open_in: OpenIn) {
     if state.open_box.waiting.get_untracked().is_some() {
         return;
     }
@@ -438,12 +450,12 @@ pub fn accept(state: AppState, backend: &Backend, index: usize) {
     };
     let Some(pick) = results.picks.get(index).cloned() else {
         if !text.trim().is_empty() {
-            open_direct(state, backend, &text);
+            open_direct(state, backend, &text, open_in);
         }
         return;
     };
     match pick {
-        Pick::Direct { text, .. } => open_direct(state, backend, &text),
+        Pick::Direct { text, .. } => open_direct(state, backend, &text, open_in),
         Pick::Subject {
             item_id,
             repo,
@@ -453,37 +465,45 @@ pub fn accept(state: AppState, backend: &Backend, index: usize) {
             ..
         } => {
             if let Some(url) = comment_url {
-                open_direct(state, backend, &url);
+                open_direct(state, backend, &url, open_in);
                 return;
             }
             if let Some(review) = state.review.get_untracked() {
-                if !state.new_work.open.get_untracked()
+                if open_in == OpenIn::Here
+                    && !state.new_work.open.get_untracked()
                     && is_open_subject_exact(review, &repo, kind, number)
                 {
                     close(state, true);
                     return;
                 }
                 if let Some(item) = item_id.as_deref().and_then(|id| state.item(id)) {
-                    close(state, false);
-                    crate::ui::open_item(state, review, backend, &item, crate::ui::ItemOpen::Row);
+                    close(state, open_in == OpenIn::NewWindow);
+                    open_in.item(state, &item, |item| {
+                        crate::ui::open_item(state, review, backend, item, crate::ui::ItemOpen::Row)
+                    });
                     return;
                 }
             }
-            close(state, false);
-            crate::ui::browse::open_hit(state, backend, &repo, kind, number);
+            close(state, open_in == OpenIn::NewWindow);
+            crate::ui::browse::open_hit(state, backend, &repo, kind, number, open_in);
         }
         Pick::Worktree { item_id, .. } => {
             let Some(review) = state.review.get_untracked() else {
                 close(state, false);
                 return;
             };
-            if !state.new_work.open.get_untracked() && is_open_item_ready(review, &item_id) {
+            if open_in == OpenIn::Here
+                && !state.new_work.open.get_untracked()
+                && is_open_item_ready(review, &item_id)
+            {
                 close(state, true);
                 return;
             }
             if let Some(item) = state.item(&item_id) {
-                close(state, false);
-                crate::ui::open_item(state, review, backend, &item, crate::ui::ItemOpen::Row);
+                close(state, open_in == OpenIn::NewWindow);
+                open_in.item(state, &item, |item| {
+                    crate::ui::open_item(state, review, backend, item, crate::ui::ItemOpen::Row)
+                });
             }
         }
     }
@@ -491,7 +511,12 @@ pub fn accept(state: AppState, backend: &Backend, index: usize) {
 
 /// Enter.
 fn submit(state: AppState, backend: &Backend) {
-    accept(state, backend, state.open_box.selected.get_untracked());
+    accept(
+        state,
+        backend,
+        state.open_box.selected.get_untracked(),
+        OpenIn::Here,
+    );
 }
 
 /// Whether `url` is a link to a pull request or an issue that
@@ -521,40 +546,16 @@ fn item_link(
     Some((kind, subject))
 }
 
-/// Follow a link to a pull request or an issue on GitHub by opening it
-/// here, as Open… would. Whether `url` is one: anything else is left for
-/// the browser.
-///
-/// A link to `/issues/N` may be a pull request, since GitHub sends one
-/// there on to `/pull/N` and a `#N` in text is written as the former, so
-/// GitHub is asked which it is.
+/// Follow a PR or issue link here. Other URLs belong to the browser.
 pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
-    let Some((forge, subject)) = item_link(state, url) else {
+    let Some(link) = ItemLink::from_url(state, url) else {
         return false;
     };
-    if try_jump_current(
-        state,
-        &subject.repo,
-        subject.number,
-        Some(subject.kind),
-        url,
-    ) {
-        return true;
-    }
-    let shared_numbers =
-        forge.descriptor().shared_issue_pr_numbers && subject.kind == ItemKind::Issue;
-    let kind = (!shared_numbers).then_some(subject.kind);
-    let navigation_id = backend.open_reference(&subject.repo, subject.number, kind);
-    remember_destination(
-        state,
-        navigation_id,
-        subject.repo,
-        subject.number,
-        url,
-        shared_numbers,
-    );
-    if let Some(kind) = kind {
-        state.begin_open(reading(kind, Some(forge)), navigation_id);
+    // Keep the current page until the engine can place a shared number.
+    if link.fallback.is_some() {
+        link.begin(state, backend);
+    } else {
+        link.open(state, backend);
     }
     true
 }
@@ -601,11 +602,13 @@ pub fn failed(state: AppState, navigation_id: u64, message: String) {
         }
         return;
     };
-    if let Some(url) = destination.fallback {
+    let fell_back = if let Some(url) = destination.fallback {
         tracing::info!(url, message, "opening a link in the browser instead");
         crate::ui::widgets::open_in_browser(&url);
-        return;
-    }
+        true
+    } else {
+        false
+    };
     if waiting {
         state.open_box.waiting.set(None);
         state.open_box.error.set(Some(message));
@@ -613,6 +616,16 @@ pub fn failed(state: AppState, navigation_id: u64, message: String) {
     }
     if !state.accepts_navigation(navigation_id) {
         return;
+    }
+    if fell_back {
+        if let Some(review) = state.review.get_untracked() {
+            if review.item.with_untracked(Option::is_none) {
+                if !crate::windows::close_if_not_last(state) {
+                    state.leave_review(review);
+                }
+                return;
+            }
+        }
     }
     if let Some(review) = state.review.get_untracked() {
         review.preparing.set(Preparing::Failed { message });
@@ -899,8 +912,8 @@ pub fn overlay(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                 move |index, pick| {
                     let (name, content) = row_view(&pick);
                     let backend = backend.clone();
-                    palette::row(content, picker.selected, index, move || {
-                        accept(state, &backend, index)
+                    palette::row(content, picker.selected, index, move |open_in| {
+                        accept(state, &backend, index, open_in)
                     })
                     .debug_name(format!("open-box-row:{name}"))
                     .into_any()
@@ -1152,14 +1165,19 @@ mod tests {
         state.review.set(Some(review));
         let (backend, mut commands) = Backend::recording();
 
-        open_from_search(state, &backend, "#5");
+        open_from_search(state, &backend, "#5", OpenIn::Here);
         assert!(commands.try_recv().is_err(), "nothing asked");
         assert_eq!(
             state.notice().as_deref(),
             Some("Which repository? Type owner/repo#57")
         );
 
-        open_from_search(state, &backend, " https://github.com/a/b/pull/7 ");
+        open_from_search(
+            state,
+            &backend,
+            " https://github.com/a/b/pull/7 ",
+            OpenIn::Here,
+        );
         let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
             panic!("no OpenReference");
         };
@@ -1183,7 +1201,7 @@ mod tests {
             }
         );
 
-        open_from_search(state, &backend, "a/b#8");
+        open_from_search(state, &backend, "a/b#8", OpenIn::Here);
         let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
             panic!("no OpenReference");
         };
@@ -1206,7 +1224,7 @@ mod tests {
         assert!(state.accepts_navigation(navigation_id));
 
         // The reader went on to another item before GitHub answered.
-        open_from_search(state, &backend, "a/b#9");
+        open_from_search(state, &backend, "a/b#9", OpenIn::Here);
         let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
             panic!("no OpenReference");
         };
@@ -1248,7 +1266,7 @@ mod tests {
                 commands.try_recv(),
                 Ok(Command::OpenReference { repo, number: 7, kind: Some(ItemKind::Issue), .. }) if repo == key
             ));
-            open_from_search(state, &backend, url);
+            open_from_search(state, &backend, url, OpenIn::Here);
             assert!(matches!(
                 commands.try_recv(),
                 Ok(Command::OpenReference { repo, number: 7, kind: Some(ItemKind::Issue), .. }) if repo == key
@@ -1409,7 +1427,7 @@ mod tests {
         resolved(state, navigation_id, ItemKind::PullRequest, None);
         assert!(review.notified.get().is_some());
 
-        open_from_search(state, &backend, url);
+        open_from_search(state, &backend, url, OpenIn::Here);
         let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
             panic!("no OpenReference");
         };
@@ -1417,7 +1435,7 @@ mod tests {
         resolved(state, navigation_id, ItemKind::PullRequest, None);
         assert!(review.notified.get().is_some());
 
-        open_from_search(state, &backend, "a/b#7");
+        open_from_search(state, &backend, "a/b#7", OpenIn::Here);
         let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
             panic!("no OpenReference");
         };

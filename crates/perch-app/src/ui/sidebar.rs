@@ -649,9 +649,14 @@ impl Row {
         match self {
             Row::Thread(thread) => super::notifications::open_thread(state, backend, thread),
             Row::Item(item) => super::open_item(state, review, backend, item, source),
-            Row::Hit(hit) => {
-                super::browse::open_hit(state, backend, &hit.repo, hit.kind, hit.number)
-            }
+            Row::Hit(hit) => super::browse::open_hit(
+                state,
+                backend,
+                &hit.repo,
+                hit.kind,
+                hit.number,
+                super::OpenIn::Here,
+            ),
         }
     }
 
@@ -770,7 +775,7 @@ fn search_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             let text = state.item_query.get_untracked();
             let hosts = state.configured_forge_hosts();
             if enter && browsing && crate::reference::parse(&text, &hosts).is_some() {
-                crate::ui::open_box::open_from_search(state, &backend, &text);
+                crate::ui::open_box::open_from_search(state, &backend, &text, super::OpenIn::Here);
                 return EventPropagation::Stop;
             }
             EventPropagation::Continue

@@ -81,6 +81,10 @@ The tables use the same groups and action IDs as Settings.
 
 ### General
 
+`Cmd-click` an internal link to open it in a new Perch window. On a symbol
+in the editor, the same gesture goes to its definition. Use `Ctrl-click`
+on Linux.
+
 | Action | Default | What it does |
 |---|---|---|
 | `new_work` | `super+n` | Opens the new worktree form |

@@ -2628,7 +2628,7 @@ pub(crate) fn lines_heading_with_jump(
     app: AppState,
     state: ReviewState,
     thread: &CommentThread,
-    jump: Option<Rc<dyn Fn()>>,
+    jump: Option<Rc<dyn Fn(crate::ui::OpenIn)>>,
     beside_line: Option<Memo<bool>>,
 ) -> floem::AnyView {
     let Some(anchor) = thread.anchor.clone() else {
@@ -2683,7 +2683,9 @@ pub(crate) fn lines_heading_with_jump(
     .style(|s| s.items_center());
     let numbers = match jump {
         Some(jump) => numbers
-            .on_event_stop(el::Click, move |_, _| jump())
+            .on_event_stop(el::Click, move |cx, _| {
+                jump(crate::ui::OpenIn::for_click(cx))
+            })
             .debug_name("lines-jump")
             .into_any(),
         None => numbers.into_any(),

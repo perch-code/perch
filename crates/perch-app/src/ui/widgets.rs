@@ -149,8 +149,8 @@ pub const FILE_MANAGER: &str = if cfg!(target_os = "macos") {
 /// Follow a link out of GitHub's or an agent's text: a pull request or
 /// an issue opens in Perch, and anything else in the browser. Open on
 /// GitHub buttons use `open_in_browser`, since going there is their point.
-pub fn follow_link(url: &str) {
-    if !crate::windows::open_link(url) {
+pub fn follow_link(url: &str, open_in: super::OpenIn, source: Option<floem::window::WindowId>) {
+    if !crate::windows::open_link(url, open_in, source) {
         open_in_browser(url);
     }
 }
@@ -830,11 +830,19 @@ pub(crate) fn on_press(
     view: impl IntoView + 'static,
     action: impl Fn() + 'static,
 ) -> impl IntoView {
+    on_link_press(view, move |_| action())
+}
+
+/// As `on_press`, with the destination window for a link.
+pub(crate) fn on_link_press(
+    view: impl IntoView + 'static,
+    action: impl Fn(super::OpenIn) + 'static,
+) -> impl IntoView {
     let action = std::rc::Rc::new(action);
     let click = action.clone();
     view.on_event_stop(el::Click, move |cx, _| {
         if !cx.triggered_by.is_some_and(|e| e.is_keyboard_trigger()) {
-            click();
+            click(super::OpenIn::for_click(cx));
         }
     })
     .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
@@ -842,7 +850,7 @@ pub(crate) fn on_press(
             && key.modifiers.is_empty()
             && !key.repeat
         {
-            action();
+            action(super::OpenIn::Here);
             EventPropagation::Stop
         } else {
             EventPropagation::Continue

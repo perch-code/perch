@@ -10,11 +10,13 @@ use perch_core::stored_severity_label as finding_severity_label;
 
 use crate::backend::Backend;
 use crate::review::cards::{severity_inks, tip_on_overflow};
+use crate::review::code_refs::CodeLink;
 use crate::review::model::{ReviewFindingSummary, ReviewGroupSummary, ReviewState};
 use crate::review::{comment_filter, review_launch};
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::{badge, on_press};
+use crate::ui::widgets::{badge, on_link_press, on_press};
+use crate::ui::OpenIn;
 
 use super::model::{
     duration_label, elapsed_label, seconds_between, AgentReviewRunGroup, AgentRunStatus,
@@ -429,7 +431,7 @@ fn body(
             shown.as_ref().map(|h| h.group.id.as_str()) == Some(summary.group.id.as_str())
         })
     });
-    let open: Option<Rc<dyn Fn()>> = if active_on_current || already_viewing {
+    let open: Option<Rc<dyn Fn(OpenIn)>> = if active_on_current || already_viewing {
         None
     } else {
         match group.summary.clone() {
@@ -437,9 +439,12 @@ fn body(
                 let openable = (summary.snapshot.manifest_path.is_some()
                     && summary.snapshot.diff_path.is_some())
                     || summary.group.status == perch_core::ReviewGroupStatus::Empty;
-                openable.then(|| -> Rc<dyn Fn()> {
+                openable.then(|| -> Rc<dyn Fn(OpenIn)> {
                     let backend = backend.clone();
-                    Rc::new(move || {
+                    Rc::new(move |open_in| {
+                        if open_in == OpenIn::NewWindow {
+                            return crate::windows::open_snapshot(app, summary.clone());
+                        }
                         let request_id =
                             backend.open_review_snapshot(&summary.group.item_id, &summary.group.id);
                         app.begin_historical_review(review, summary.clone(), request_id);
@@ -450,9 +455,18 @@ fn body(
                 .runs
                 .first()
                 .and_then(|run| Some((run.item_id.clone()?, run.review_attempt_id.clone()?)))
-                .map(|(item_id, attempt_id)| -> Rc<dyn Fn()> {
+                .map(|(item_id, attempt_id)| -> Rc<dyn Fn(OpenIn)> {
                     let backend = backend.clone();
-                    Rc::new(move || {
+                    Rc::new(move |open_in| {
+                        if open_in == OpenIn::NewWindow {
+                            return crate::windows::open_agent(
+                                app,
+                                crate::windows::AgentOpen::ReviewAttempt {
+                                    item_id: item_id.clone(),
+                                    attempt_id: attempt_id.clone(),
+                                },
+                            );
+                        }
                         let navigation_id =
                             backend.view_review_attempt_owner(&item_id, &attempt_id);
                         app.begin_agent_review_navigation(
@@ -481,13 +495,15 @@ fn body(
         })
 }
 
-fn open_snapshot_action(review: ReviewState, open: Rc<dyn Fn()>) -> impl IntoView {
-    super::text_action(
+fn open_snapshot_action(review: ReviewState, open: Rc<dyn Fn(OpenIn)>) -> impl IntoView {
+    super::link_text_action(
         || "Open snapshot".to_string(),
         false,
-        move || {
-            super::close(review, false);
-            open();
+        move |open_in| {
+            if open_in == OpenIn::Here {
+                super::close(review, false);
+            }
+            open(open_in);
         },
     )
     .debug_name("agent-review open snapshot")
@@ -613,7 +629,7 @@ fn finding_row(review: ReviewState, row: FindingRow, first: bool) -> impl IntoVi
     } = row;
     let faded = settled.is_some();
     let linked = at.is_some() || shown;
-    let go = move || {
+    let go = move |open_in| {
         let folded_away = shown
             && review.comment_threads.with_untracked(|threads| {
                 threads
@@ -621,16 +637,14 @@ fn finding_row(review: ReviewState, row: FindingRow, first: bool) -> impl IntoVi
                     .find(|t| t.id == thread_id)
                     .is_some_and(|t| !review.thread_visible(t))
             });
-        if folded_away {
+        if open_in == OpenIn::Here {
             super::close(review, false);
-            super::show_thread(review, &thread_id);
-        } else if let Some(anchor) = &at {
-            super::close(review, false);
-            review.go_to_finding(&thread_id, anchor);
-        } else if shown {
-            super::close(review, false);
-            super::show_thread(review, &thread_id);
         }
+        CodeLink::Thread {
+            id: thread_id.clone(),
+            anchor: if folded_away { None } else { at.clone() },
+        }
+        .open(review, open_in);
     };
     // Where it is, and whether it is settled, under its line, which has
     // the row's width to itself.
@@ -697,7 +711,7 @@ fn finding_row(review: ReviewState, row: FindingRow, first: bool) -> impl IntoVi
             })
     });
     if linked {
-        on_press(row, go)
+        on_link_press(row, go)
             .style(|s| s.hover(|s| s.background(theme::canvas_hover())))
             .into_any()
     } else {

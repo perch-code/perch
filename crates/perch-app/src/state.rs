@@ -2544,7 +2544,7 @@ impl AppState {
                     // Last, after every field the editor reads as it is
                     // built in place of the progress.
                     review.files_pending.set(None);
-                    review.checkout_navigation.set(Some(navigation_id));
+                    review.checkout_ready(navigation_id);
                     return;
                 }
                 // The item's pane comes back unless it is the one open
@@ -2564,6 +2564,8 @@ impl AppState {
                 // A normal item open restores the live checkout after a
                 // retained review snapshot was being inspected.
                 review.clear_historical_review();
+                let findings = self.review_findings_for(&item.id);
+                review.settle_findings(&findings);
                 review.scope.set(scope);
                 review.set_changed_files(files);
                 review.tree.set(tree);
@@ -2583,6 +2585,7 @@ impl AppState {
                 // is the last item's, unless this one was showing.
                 if fresh {
                     review.comment_threads.set(Arc::new(Vec::new()));
+                    review.threads_ready.set(false);
                 }
                 if fresh {
                     let paths = review.restore_pane();
@@ -2597,7 +2600,7 @@ impl AppState {
                 }
                 review.ready.set(true);
                 review.set_phase(Phase::Ready);
-                review.checkout_navigation.set(Some(navigation_id));
+                review.checkout_ready(navigation_id);
                 // Start work's branch opens with the issue in its composer,
                 // for the reader to send or edit.
                 let draft = self.start_work_draft.with_untracked(|d| {
@@ -2647,6 +2650,8 @@ impl AppState {
                     percent: None,
                 }));
                 review.clear_historical_review();
+                let findings = self.review_findings_for(&item.id);
+                review.settle_findings(&findings);
                 review.set_changed_files(Arc::new(Vec::new()));
                 review.tree.set(Arc::new(Vec::new()));
                 self.open_item.set(Some(item.id.clone()));
@@ -2664,6 +2669,7 @@ impl AppState {
                 review.issue_events.set(Arc::new(Vec::new()));
                 if fresh {
                     review.comment_threads.set(Arc::new(Vec::new()));
+                    review.threads_ready.set(false);
                 }
                 // The tabs open last time come back now, and load once
                 // there is a checkout to load them from. Those of the item
@@ -2723,6 +2729,7 @@ impl AppState {
                 review.issue_events.set(events);
                 if fresh {
                     review.comment_threads.set(Arc::new(Vec::new()));
+                    review.threads_ready.set(false);
                 }
                 // The tabs open last time come back now, and load once the
                 // default branch they read is here.
@@ -2753,7 +2760,7 @@ impl AppState {
                 review.tree.set(tree);
                 review.home_refreshing.set(false);
                 review.home.set(Some(home));
-                review.checkout_navigation.set(Some(navigation_id));
+                review.checkout_ready(navigation_id);
                 let paths = match moved {
                     None => review
                         .files_reload
@@ -2827,6 +2834,7 @@ impl AppState {
                         review.set_comment_threads(Arc::new(threads));
                         review.set_test_threads(Arc::new(test_threads));
                     });
+                    review.threads_arrived();
                     if let Some(pending) = self.pending_agent_navigation.get().filter(|pending| {
                         pending.token == self.agent_navigation_token.get_untracked()
                             && self.expected_navigation_id.get_untracked()
@@ -3077,7 +3085,7 @@ impl AppState {
                     }
                     review.tree.set(tree);
                     review.show_tab(ItemTab::Code);
-                    review.checkout_navigation.set(Some(request_id));
+                    review.checkout_ready(request_id);
                 }
             }
             Event::HistoricalReviewFailed {

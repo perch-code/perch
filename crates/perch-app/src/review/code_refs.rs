@@ -36,8 +36,9 @@ use perch_git::{ChangedFile, TreeEntry};
 pub use perch_engine::review::code_refs::{Found, NameAsk};
 
 use crate::review::linked_text::Target;
-use crate::review::model::{Located, ReviewState};
+use crate::review::model::{ItemTab, Located, ReviewState};
 use crate::ui::link_preview::Preview;
+use crate::ui::OpenIn;
 
 // ---------------------------------------------------------------------
 // What is written
@@ -703,6 +704,64 @@ pub struct FileLink {
     pub column: Option<usize>,
 }
 
+/// A resolved code destination can travel to a new window without taking
+/// any of the source window's signals with it.
+#[derive(Clone)]
+pub(crate) enum CodeLink {
+    File {
+        path: String,
+        at: Option<(usize, usize)>,
+        base: bool,
+    },
+    Definitions(String, Arc<Vec<Located>>),
+    Commit(String),
+    /// Outdated and unanchored threads live on Conversation.
+    Thread {
+        id: String,
+        anchor: Option<perch_core::Anchor>,
+    },
+}
+
+impl CodeLink {
+    pub(crate) fn open(&self, state: ReviewState, open_in: OpenIn) {
+        match open_in {
+            OpenIn::Here => self.show(state),
+            OpenIn::NewWindow => crate::windows::open_code(state, self.clone()),
+        }
+    }
+
+    pub(crate) fn show(&self, state: ReviewState) {
+        match self {
+            Self::File {
+                path,
+                at: Some((line, column)),
+                base: true,
+            } => {
+                state.navigate_to_base(path, *line, *column);
+                state.show_tab(ItemTab::Code);
+            }
+            Self::File { path, at, .. } => state.go_to_file(path, *at),
+            Self::Definitions(name, locations) => state.go_to_definitions(name, locations),
+            Self::Commit(sha) => {
+                state
+                    .pending_scope
+                    .set(Some(perch_git::Scope::Commit { sha: sha.clone() }));
+                state.show_tab(ItemTab::Code);
+            }
+            Self::Thread { id, anchor } => match anchor {
+                Some(anchor) => {
+                    state.reveal_thread(id);
+                    state.go_to_finding(id, anchor);
+                }
+                None => crate::review::notified::go_to(
+                    state,
+                    crate::review::doc::CardId::Thread(id.clone()),
+                ),
+            },
+        }
+    }
+}
+
 impl Refs {
     pub fn of(state: ReviewState) -> Option<Refs> {
         let has_files = floem::reactive::Effect::untrack(|| state.files_root().is_some());
@@ -755,10 +814,17 @@ impl Refs {
             end_line: link.end_line,
             base: false,
         });
-        let refs = self.clone();
+        let state = self.state.clone();
+        let destination = CodeLink::File {
+            path: link.path,
+            at: link
+                .line
+                .map(|line| (line - 1, link.column.map_or(0, |c| c - 1))),
+            base: false,
+        };
         Target::Local {
             tip,
-            open: Rc::new(move || refs.go(&link)),
+            open: Rc::new(move |open_in| destination.open(*state, open_in)),
             link: None,
             preview,
         }
@@ -784,22 +850,14 @@ impl Refs {
         let state = self.state.clone();
         Some(Target::Local {
             tip,
-            open: Rc::new(move || {
-                if !state.show_commit(&sha) {
+            open: Rc::new(move |open_in| {
+                if !state.show_commit(&sha, open_in) {
                     crate::ui::widgets::open_in_browser(&url);
                 }
             }),
             link,
             preview,
         })
-    }
-
-    /// Open a file a link names, at its line when it has one, on Files.
-    pub fn go(&self, link: &FileLink) {
-        let at = link
-            .line
-            .map(|line| (line - 1, link.column.map_or(0, |c| c - 1)));
-        self.state.go_to_file(&link.path, at);
     }
 
     /// Track the listing and the changed files, which what a written
@@ -834,9 +892,10 @@ impl Refs {
             ),
         };
         let state = self.state.clone();
+        let destination = CodeLink::Definitions(name, locations);
         Target::Local {
             tip,
-            open: Rc::new(move || state.go_to_definitions(&name, &locations)),
+            open: Rc::new(move |open_in| destination.open(*state, open_in)),
             link: None,
             preview,
         }

@@ -38,14 +38,15 @@ use perch_forge::preview::{Preview as GitHubPreview, Target as GitHubLink};
 use crate::backend::{CodePreview, CodePreviewAnswer, LinkPreviewAnswer};
 use crate::icons::{self, SidebarIcon};
 use crate::review::cards::within_window;
-use crate::review::linked_text::{follow_target, target_tip, Target};
+use crate::review::code_refs::CodeLink;
+use crate::review::linked_text::{target_tip, Target};
 use crate::review::model::{LoadedFile, Located, ReviewState};
 use crate::review::summary::label_chip;
 use crate::state::AppState;
 use crate::theme;
 use crate::timefmt;
-use crate::ui::nav_row;
 use crate::ui::widgets::{clickable, sidebar_glyph, state_glyph};
+use crate::ui::{nav_row, OpenIn};
 
 /// How long the pointer rests on a link before its preview card opens.
 pub const REST: Duration = Duration::from_millis(400);
@@ -1507,9 +1508,9 @@ fn subject_card_view(
                     .selectable(false)
             }),
     ))
-    .on_event_stop(el::Click, move |_, _| {
+    .on_event_stop(el::Click, move |cx, _| {
         close();
-        follow_target(&target);
+        target.click(cx);
     })
     .style(|s| {
         clickable(s)
@@ -1751,9 +1752,9 @@ fn commit_card_view(
 
     let title_view = Label::derived(move || subject.clone())
         .debug_name("link-preview-title")
-        .on_event_stop(el::Click, move |_, _| {
+        .on_event_stop(el::Click, move |cx, _| {
             close();
-            follow_target(&target);
+            target.click(cx);
         })
         .style(|s| {
             clickable(s)
@@ -1948,9 +1949,9 @@ fn discussion_card_view(
 
     let title_view = Label::derived(move || title.clone())
         .debug_name("link-preview-title")
-        .on_event_stop(el::Click, move |_, _| {
+        .on_event_stop(el::Click, move |cx, _| {
             close();
-            follow_target(&target);
+            target.click(cx);
         })
         .style(|s| {
             clickable(s)
@@ -2087,9 +2088,9 @@ fn release_card_view(
 
     let title_view = Label::derived(move || name.clone())
         .debug_name("link-preview-title")
-        .on_event_stop(el::Click, move |_, _| {
+        .on_event_stop(el::Click, move |cx, _| {
             close();
-            follow_target(&target);
+            target.click(cx);
         })
         .style(|s| {
             clickable(s)
@@ -2159,9 +2160,9 @@ fn repository_card_view(
                 .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32)),
             Label::derived(move || repo_title.clone())
                 .debug_name("link-preview-title")
-                .on_event_stop(el::Click, move |_, _| {
+                .on_event_stop(el::Click, move |cx, _| {
                     close();
-                    follow_target(&target);
+                    target.click(cx);
                 })
                 .style(|s| {
                     clickable(s)
@@ -2342,9 +2343,9 @@ fn code_preview_view(
                 }),
             trailing,
         ))
-        .on_event_stop(el::Click, move |_, _| {
+        .on_event_stop(el::Click, move |cx, _| {
             close_header();
-            follow_target(&open_header);
+            open_header.click(cx);
         })
         .style(|s| {
             clickable(s)
@@ -2389,9 +2390,9 @@ fn code_preview_view(
             })
             .collect();
         Stack::vertical_from_iter(rows)
-            .on_event_stop(el::Click, move |_, _| {
+            .on_event_stop(el::Click, move |cx, _| {
                 close();
-                follow_target(&target);
+                target.click(cx);
             })
             .style(|s| clickable(s).flex_col().width_full().padding_vert(5.0))
             .into_any()
@@ -2468,8 +2469,7 @@ fn definitions_view(
     let total = locations.len();
     let count_label = format!("{total} definitions");
     let header_name = name.clone();
-    let header_open_name = name.clone();
-    let header_locations = locations.clone();
+    let header_target = CodeLink::Definitions(name.clone(), locations.clone());
     let header_close = close.clone();
     let header = header_strip(
         Stack::horizontal((
@@ -2493,9 +2493,9 @@ fn definitions_view(
                     .selectable(false)
             }),
         ))
-        .on_event_stop(el::Click, move |_, _| {
+        .on_event_stop(el::Click, move |cx, _| {
             header_close();
-            state.go_to_definitions(&header_open_name, &header_locations);
+            header_target.open(state, OpenIn::for_click(cx));
         })
         .style(|s| {
             clickable(s)
@@ -2516,6 +2516,7 @@ fn definitions_view(
             let outside = loc.outside.clone();
             let spans = highlight_single_line(&loc.path, &loc.text);
             let snippet = highlighted_code_text(loc.text.clone(), spans);
+            let target = CodeLink::Definitions(name.clone(), Arc::new(vec![loc]));
             let row_close = close.clone();
             Stack::vertical((
                 Stack::horizontal((
@@ -2548,12 +2549,9 @@ fn definitions_view(
                 snippet,
             ))
             .debug_name("link-preview-def-row")
-            .on_event_stop(el::Click, move |_, _| {
+            .on_event_stop(el::Click, move |cx, _| {
                 row_close();
-                if state.tab.get_untracked() != crate::review::model::ItemTab::Code {
-                    state.show_tab(crate::review::model::ItemTab::Code);
-                }
-                state.open_located(&loc);
+                target.open(state, OpenIn::for_click(cx));
             })
             .style(|s| {
                 clickable(s)
@@ -2570,13 +2568,12 @@ fn definitions_view(
 
     if total > MAX_INLINE_DEFS {
         let more = total - MAX_INLINE_DEFS;
-        let more_name = name;
-        let more_locations = locations;
+        let target = CodeLink::Definitions(name, locations);
         rows.push(
             Label::new(format!("+{more} more definitions\u{2026}"))
-                .on_event_stop(el::Click, move |_, _| {
+                .on_event_stop(el::Click, move |cx, _| {
                     close();
-                    state.go_to_definitions(&more_name, &more_locations);
+                    target.open(state, OpenIn::for_click(cx));
                 })
                 .style(|s| {
                     clickable(s)
@@ -3037,7 +3034,7 @@ mod tests {
         ]);
         let target = Target::Local {
             tip: "2 definitions".into(),
-            open: Rc::new(|| {}),
+            open: Rc::new(|_| {}),
             link: None,
             preview: Some(Preview::Definitions {
                 state: Rc::new(review),
@@ -3092,7 +3089,7 @@ mod tests {
         });
         let target = Target::Local {
             tip: "src/mem_table.rs:10-12".into(),
-            open: Rc::new(|| {}),
+            open: Rc::new(|_| {}),
             link: None,
             preview: Some(Preview::File {
                 state: Rc::new(review),
@@ -3182,7 +3179,7 @@ mod tests {
         }]));
         let target = Target::Local {
             tip: "Expose next_sync on MemTable".into(),
-            open: Rc::new(|| {}),
+            open: Rc::new(|_| {}),
             link: Some("https://github.com/slatedb/slatedb/commit/abcdef1".into()),
             preview: Some(Preview::Commit {
                 state: Rc::new(review),

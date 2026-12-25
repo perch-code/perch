@@ -19,10 +19,12 @@ use floem::views::{dyn_stack, Container, Decorators, Empty, Label, ScrollExt, St
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
+use crate::review::code_refs::CodeLink;
 use crate::review::model::{Direction, Hierarchy, HierarchyAsk, Located, ReviewState, Symbol};
 use crate::review::references::{self, line_text};
 use crate::theme;
 use crate::ui::widgets::{clickable, sidebar_glyph};
+use crate::ui::OpenIn;
 
 // ---------------------------------------------------------------------
 // Asking
@@ -340,7 +342,7 @@ fn item_row(
                 .into_any()
         },
     ))
-    .on_event_stop(el::Click, move |_, _| {
+    .on_event_stop(el::Click, move |cx, _| {
         let place = state.hierarchy.with_untracked(|h| {
             h.as_ref().and_then(|h| {
                 h.rows
@@ -349,7 +351,16 @@ fn item_row(
             })
         });
         if let Some(place) = place {
-            state.open_located(&place);
+            if OpenIn::for_click(cx) == OpenIn::NewWindow {
+                CodeLink::File {
+                    path: place.path,
+                    at: Some((place.line.saturating_sub(1), place.character)),
+                    base: place.base,
+                }
+                .open(state, OpenIn::NewWindow);
+            } else {
+                state.open_located(&place);
+            }
         }
     })
     .style(move |s| {

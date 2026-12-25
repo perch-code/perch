@@ -76,15 +76,15 @@ use crate::review::code_refs::{self, linked_run, Plan, Refs};
 use crate::review::emoji::emojify;
 use crate::review::images;
 use crate::review::linked_text::{
-    citation_box_id, follow_target, linked_line, linked_text, linked_text_citing, passage,
-    Citation, Inline, Strike, Target,
+    citation_box_id, linked_line, linked_text, linked_text_citing, passage, Citation, Inline,
+    Strike, Target,
 };
 use crate::review::math::{self, Formula};
 use crate::review::model::ReviewState;
 use crate::review::suggestion::{Original, OriginalAt, SuggestionRange};
 use crate::theme;
 use crate::ui::settings::Page;
-use crate::ui::widgets::{action_button, clickable, follow_link, on_press, sidebar_glyph};
+use crate::ui::widgets::{action_button, clickable, on_press, sidebar_glyph};
 
 /// The extensions GitHub renders. Not `Options::all()`: smart punctuation,
 /// wikilinks, definition lists, heading attributes and metadata blocks
@@ -3371,9 +3371,9 @@ fn loaded_image_view(image: Image, ctx: Ctx) -> AnyView {
         move |decoded| match decoded {
             Some(decoded) => {
                 let (width, ratio) = shown_size(&image, decoded.natural);
-                let target = image.target().to_owned();
+                let target = Target::Url(image.target().to_owned());
                 images::Shown::new(decoded)
-                    .on_event_stop(el::Click, move |_, _| follow_link(&target))
+                    .on_event_stop(el::Click, move |cx, _| target.click(cx))
                     .style(move |s| {
                         let width = width.min(column.get()).max(0.0);
                         clickable(s)
@@ -4128,7 +4128,7 @@ fn references_view(references: Vec<Reference>, ctx: Ctx) -> AnyView {
             }
 
             let row = Stack::horizontal_from_iter(parts)
-                .on_event_stop(el::Click, move |_, _| follow_target(&target))
+                .on_event_stop(el::Click, move |cx, _| target.click(cx))
                 .debug_name(match number {
                     Some(n) => format!("reference:row:{n}"),
                     None => "reference:row".to_string(),
@@ -6601,7 +6601,7 @@ mod tests {
     fn local(tip: &str) -> Target {
         Target::Local {
             tip: tip.into(),
-            open: std::rc::Rc::new(|| {}),
+            open: std::rc::Rc::new(|_| {}),
             link: None,
             preview: None,
         }

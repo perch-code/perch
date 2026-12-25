@@ -37,6 +37,7 @@ use perch_git::{LineStatus, Row};
 
 use crate::backend::{Backend, DescriptionRewrite};
 use crate::icons::SidebarIcon;
+use crate::review::code_refs::CodeLink;
 use crate::review::conversation::FileThreads;
 use crate::review::model::{
     AlternateReview, AlternateReviewKind, Destination, ItemTab, LoadedFile, ReviewFindingSummary,
@@ -56,6 +57,7 @@ use crate::ui::widgets::{
     action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard, on_press,
     open_in_browser, sidebar_glyph, underlined_link, Name,
 };
+use crate::ui::OpenIn;
 
 /// What a card's row in the column is keyed by. A row with the same key is
 /// kept as it is, so the key changes with anything the card shows that
@@ -2445,15 +2447,9 @@ pub fn review_card(
 /// thread's first line.
 fn path_link(state: ReviewState, open_file: OpenFile, anchor: Anchor) -> impl IntoView {
     let path = anchor.path.clone();
-    let line = anchor.start_line.min(anchor.line) as usize;
-    Label::derived(move || anchor.path.clone())
-        .on_event_stop(el::Click, move |_, _| {
-            state.one_move(|| {
-                state.show_tab(ItemTab::Code);
-                open_file(&path);
-            });
-            state.jump_to_line.set(Some(line.saturating_sub(1)));
-        })
+    let jump = jump_to_anchor(state, open_file, anchor);
+    Label::new(path)
+        .on_event_stop(el::Click, move |cx, _| jump(OpenIn::for_click(cx)))
         .debug_name("thread-path")
         .style(|s| {
             clickable(s)
@@ -3387,7 +3383,7 @@ fn event_target(
         Goes::Browser(url) => Target::Local {
             tip: url.clone(),
             link: Some(url.clone()),
-            open: Rc::new(move || open_in_browser(&url)),
+            open: Rc::new(move |_| open_in_browser(&url)),
             preview: None,
         },
         Goes::Url(url) => Target::Url(url),
@@ -3410,7 +3406,7 @@ fn event_target(
             });
             Target::Local {
                 tip,
-                open: Rc::new(move || open_commit(state, &sha)),
+                open: Rc::new(move |open_in| open_commit(state, &sha, open_in)),
                 link,
                 preview,
             }
@@ -3465,7 +3461,7 @@ const SHA_DRAG_SLOP: f64 = 2.0;
 /// to copy: a press that moves past the slop selects, and its release
 /// opens nothing. Its style has to say `selectable(true)` after
 /// `underlined_link`, which turns selection off.
-fn sha_link(label: Label, open: impl Fn() + 'static) -> Label {
+fn sha_link(label: Label, open: impl Fn(OpenIn) + 'static) -> Label {
     let pressed_at = Rc::new(Cell::new(None));
     let dragged = Rc::new(Cell::new(false));
     let (down_at, moved_from, up_at) = (pressed_at.clone(), pressed_at.clone(), pressed_at);
@@ -3484,9 +3480,9 @@ fn sha_link(label: Label, open: impl Fn() + 'static) -> Label {
             }
         })
         .on_event_cont(el::PointerUp, move |_, _| up_at.set(None))
-        .on_event_stop(el::Click, move |_, _| {
+        .on_event_stop(el::Click, move |cx, _| {
             if !dragged.replace(false) {
-                open();
+                open(OpenIn::for_click(cx));
             }
         })
 }
@@ -3533,8 +3529,8 @@ fn commit_url(state: ReviewState, sha: &str) -> Option<String> {
 
 /// Open a head commit: on Files, as the one commit's changes, when the
 /// checkout has it, and else under the pull request on GitHub.
-fn open_commit(state: ReviewState, sha: &str) {
-    if state.show_commit(sha) {
+fn open_commit(state: ReviewState, sha: &str, open_in: OpenIn) {
+    if state.show_commit(sha, open_in) {
         return;
     }
     if let Some(url) = floem::reactive::Effect::untrack(|| commit_url(state, sha)) {
@@ -4440,6 +4436,7 @@ fn file_divider_row(
             (label.unwrap_or("\u{22ef}").to_string(), next_line)
         }
     };
+    let jump = jump_to_line(state, open_file, path, next_line, base);
     tip(
         Stack::horizontal((
             Container::new(
@@ -4462,14 +4459,7 @@ fn file_divider_row(
                     .min_width(0.0)
             }),
         ))
-        .on_event_stop(el::Click, move |_, _| {
-            state.one_move(|| {
-                state.show_tab(ItemTab::Code);
-                open_file(&path);
-            });
-            state.jump_base.set(base);
-            state.jump_to_line.set(Some(next_line.saturating_sub(1)));
-        })
+        .on_event_stop(el::Click, move |cx, _| jump(OpenIn::for_click(cx)))
         .debug_name("file-threads-divider")
         .style(|s| {
             clickable(s)
@@ -4554,17 +4544,35 @@ fn nested_thread_view(
 }
 
 /// Click action that opens `anchor`'s file on Code at its starting line.
-fn jump_to_anchor(state: ReviewState, open_file: OpenFile, anchor: Anchor) -> Rc<dyn Fn()> {
-    let path = anchor.path;
+fn jump_to_anchor(state: ReviewState, open_file: OpenFile, anchor: Anchor) -> Rc<dyn Fn(OpenIn)> {
     let line = anchor.start_line.min(anchor.line) as usize;
     let base = anchor.side == perch_core::Side::Left;
-    Rc::new(move || {
+    jump_to_line(state, open_file, anchor.path, line, base)
+}
+
+fn jump_to_line(
+    state: ReviewState,
+    open_file: OpenFile,
+    path: String,
+    line: usize,
+    base: bool,
+) -> Rc<dyn Fn(OpenIn)> {
+    let line = line.saturating_sub(1);
+    Rc::new(move |open_in| {
+        if open_in == OpenIn::NewWindow {
+            let target = CodeLink::File {
+                path: path.clone(),
+                at: Some((line, 0)),
+                base,
+            };
+            return crate::windows::open_code(state, target);
+        }
         state.one_move(|| {
             state.show_tab(ItemTab::Code);
             open_file(&path);
         });
         state.jump_base.set(base);
-        state.jump_to_line.set(Some(line.saturating_sub(1)));
+        state.jump_to_line.set(Some(line));
     })
 }
 
@@ -5053,7 +5061,10 @@ fn finding_review(
         Some(group) => tip(
             label
                 .debug_name("view-original")
-                .action(move || {
+                .on_event_stop(el::Click, move |cx, _| {
+                    if OpenIn::for_click(cx) == OpenIn::NewWindow {
+                        return crate::windows::open_snapshot(app, group.clone());
+                    }
                     let request_id =
                         backend.open_review_snapshot(&group.group.item_id, &group.group.id);
                     app.begin_historical_review(state, group.clone(), request_id);
@@ -5474,7 +5485,7 @@ fn finding_row(
                         let link = tip(
                             sha_link(
                                 Label::new(short).debug_name("finding-checked-sha"),
-                                move || open_commit(state, &open),
+                                move |open_in| open_commit(state, &open, open_in),
                             )
                             .style(|s| {
                                 finding_link(s)

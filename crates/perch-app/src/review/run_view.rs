@@ -26,7 +26,7 @@ use perch_core::{RunRecord, RunStatus, RunStep};
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
 use crate::review::cards;
-use crate::review::code_refs::{written_place, Refs};
+use crate::review::code_refs::{written_place, CodeLink, Refs};
 use crate::review::markdown::{self, BodyKind};
 use crate::review::model::ReviewState;
 use crate::review::picture::Drawing;
@@ -1282,11 +1282,19 @@ fn step_path(state: ReviewState, path: String) -> floem::AnyView {
             .apply_if(linked, crate::ui::widgets::underlined_link)
     });
     let row = match link {
-        Some(link) => row
-            .action(move || state.go_to_file(&link.path, None))
+        Some(link) => {
+            let target = CodeLink::File {
+                path: link.path,
+                at: None,
+                base: false,
+            };
+            row.on_event_stop(el::Click, move |cx, _| {
+                target.open(state, crate::ui::OpenIn::for_click(cx));
+            })
             .debug_name("step-file")
             .style(timeline_action)
-            .into_any(),
+            .into_any()
+        }
         None => row.into_any(),
     };
     cards::tip(row, path).style(|s| s.min_width(0.0)).into_any()

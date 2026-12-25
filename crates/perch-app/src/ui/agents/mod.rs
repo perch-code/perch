@@ -372,7 +372,15 @@ pub(crate) fn text_action(
     prominent: bool,
     action: impl Fn() + 'static,
 ) -> impl IntoView {
-    crate::ui::widgets::on_press(
+    link_text_action(text, prominent, move |_| action())
+}
+
+pub(crate) fn link_text_action(
+    text: impl Fn() -> String + 'static,
+    prominent: bool,
+    action: impl Fn(crate::ui::OpenIn) + 'static,
+) -> impl IntoView {
+    crate::ui::widgets::on_link_press(
         Container::new(Label::derived(text).style(move |s| {
             s.font_size(theme::TEXT_BADGE)
                 .font_weight(theme::weight_emphasis())
@@ -565,7 +573,7 @@ pub(crate) fn completion_toast(
     backend: Rc<Backend>,
     token: u64,
     run: AgentRunSummary,
-) -> (impl IntoView, Rc<dyn Fn()>) {
+) -> (impl IntoView, Rc<dyn Fn(crate::ui::OpenIn)>) {
     let color = status_color(run.status);
     let title = format!(
         "{} {}",
@@ -580,9 +588,9 @@ pub(crate) fn completion_toast(
             format!("{} · {group}", run.purpose.label())
         }
     };
-    let open: Rc<dyn Fn()> = Rc::new(move || {
+    let open: Rc<dyn Fn(crate::ui::OpenIn)> = Rc::new(move |open_in| {
         state.dismiss_toast(token);
-        list::go_to_run(state, review, &backend, &run);
+        list::go_to_run(state, review, &backend, &run, open_in);
     });
     let dismiss = icon_action(
         SidebarIcon::Close,

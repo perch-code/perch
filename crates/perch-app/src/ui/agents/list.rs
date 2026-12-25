@@ -17,6 +17,7 @@ use crate::review::model::ReviewState;
 use crate::review::{header, run_view, threads};
 use crate::state::{AgentTarget, AppState};
 use crate::ui::widgets::{clickable, on_press, sidebar_glyph};
+use crate::ui::OpenIn;
 use crate::{theme, timefmt};
 
 use super::model::{
@@ -38,8 +39,11 @@ pub(super) fn go_to_run(
     review: ReviewState,
     backend: &Backend,
     run: &AgentRunSummary,
+    open_in: OpenIn,
 ) {
-    close(review, false);
+    if open_in == OpenIn::Here {
+        close(review, false);
+    }
     let Some(item_id) = run
         .item_id
         .clone()
@@ -48,6 +52,15 @@ pub(super) fn go_to_run(
         app.complain("The source for this run is no longer available");
         return;
     };
+    if open_in == OpenIn::NewWindow {
+        return crate::windows::open_agent(
+            app,
+            crate::windows::AgentOpen::Owner {
+                item_id,
+                target: AgentTarget::Run(run.id.clone()),
+            },
+        );
+    }
     let same_item = app
         .open_item
         .with_untracked(|open| open.as_deref() == Some(item_id.as_str()))
@@ -727,7 +740,7 @@ fn frame(
     row: Row,
     detail: impl Fn() -> String + 'static,
     actions: impl FnOnce(RwSignal<bool>) -> floem::AnyView,
-    go: Rc<dyn Fn()>,
+    go: Rc<dyn Fn(OpenIn)>,
 ) -> impl IntoView {
     let Row {
         name,
@@ -791,14 +804,14 @@ fn frame(
         }),
         Container::new(actions(hovered)).style(|s| s.flex_shrink(0.0_f32).items_center()),
     ))
-    .on_event_stop(el::Click, move |_, _| {
+    .on_event_stop(el::Click, move |cx, _| {
         if available {
-            click()
+            click(OpenIn::for_click(cx))
         }
     })
     .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
         if available && key.code == Code::Enter {
-            go();
+            go(OpenIn::Here);
             EventPropagation::Stop
         } else {
             EventPropagation::Continue
@@ -926,9 +939,11 @@ fn row(
         row,
         detail,
         move |hovered| run_actions(hovered, actions_backend, &run).into_any(),
-        Rc::new(move || {
-            if waiting.get_untracked() && go_run.thread_id.is_some() {
-                go_to_run(app, review, &backend, &go_run);
+        Rc::new(move |open_in| {
+            if open_in == OpenIn::NewWindow {
+                go_to_run(app, review, &backend, &go_run, OpenIn::NewWindow);
+            } else if waiting.get_untracked() && go_run.thread_id.is_some() {
+                go_to_run(app, review, &backend, &go_run, OpenIn::Here);
             } else {
                 super::expand(
                     app,
@@ -1019,8 +1034,18 @@ fn review_row(
         }
     };
     let key = group.key.clone();
-    let go: Rc<dyn Fn()> = Rc::new(move || {
-        if current {
+    let go: Rc<dyn Fn(OpenIn)> = Rc::new(move |open_in| {
+        if open_in == OpenIn::NewWindow {
+            if let Some(id) = &item_id {
+                crate::windows::open_agent(
+                    app,
+                    crate::windows::AgentOpen::Owner {
+                        item_id: id.clone(),
+                        target: AgentTarget::Review(key.clone()),
+                    },
+                );
+            }
+        } else if current {
             super::open_review(review, key.clone());
         } else if let Some(id) = &item_id {
             close(review, false);

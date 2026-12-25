@@ -41,12 +41,14 @@ use perch_git::{ChangeStatus, ChangedFile, TreeEntry};
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
 use crate::keymap::{self, Action};
+use crate::review::code_refs::CodeLink;
 use crate::review::model::{ItemTab, Origin, Phase, ReviewState};
 use crate::review::OpenFile;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::palette::{self, highlighted};
 use crate::ui::widgets::sidebar_glyph;
+use crate::ui::OpenIn;
 
 mod symbols;
 
@@ -1113,7 +1115,7 @@ fn page(state: ReviewState, down: bool) {
 /// when it has one. The file on screen stays, and gets the keyboard back
 /// when it had it; another file is another editor, and the keyboard is
 /// nobody's until the reader clicks.
-pub fn accept(state: ReviewState, open_file: &OpenFile, index: usize) {
+fn accept(state: ReviewState, open_file: &OpenFile, index: usize, open_in: OpenIn) {
     let Some((pick, at)) = state
         .go_to
         .results
@@ -1146,6 +1148,17 @@ pub fn accept(state: ReviewState, open_file: &OpenFile, index: usize) {
             ..
         } => (hit.path, Some((line, column)), base),
     };
+    if open_in == OpenIn::NewWindow {
+        close(state, true);
+        return crate::windows::open_code(
+            state,
+            CodeLink::File {
+                path,
+                at: jump,
+                base,
+            },
+        );
+    }
     let on_files = state.tab.get_untracked() == ItemTab::Code;
     let on_screen = state
         .active
@@ -1182,7 +1195,12 @@ pub fn key(state: ReviewState, open_file: &OpenFile, key: &KeyboardEvent) -> Eve
     let ctrl = key.modifiers == Modifiers::CONTROL;
     match (key.code, shortcut(key, true)) {
         (Code::Escape, _) if plain => close(state, true),
-        (Code::Enter, _) if plain => accept(state, open_file, state.go_to.selected.get_untracked()),
+        (Code::Enter, _) if plain => accept(
+            state,
+            open_file,
+            state.go_to.selected.get_untracked(),
+            OpenIn::Here,
+        ),
         (Code::ArrowDown, _) if plain => step(state, 1),
         (Code::ArrowUp, _) if plain => step(state, -1),
         // The palette's box has the keyboard, so a key that types is its.
@@ -1303,8 +1321,8 @@ pub fn palette(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
                 move |index, pick| {
                     let (name, content) = row_view(&pick);
                     let open_file = open_file.clone();
-                    palette::row(content, go.selected, index, move || {
-                        accept(state, &open_file, index)
+                    palette::row(content, go.selected, index, move |open_in| {
+                        accept(state, &open_file, index, open_in)
                     })
                     .debug_name(format!("go-to-row:{name}"))
                     .into_any()

@@ -364,10 +364,10 @@ pub(crate) fn row(
     content: impl IntoView,
     selected: RwSignal<usize>,
     index: usize,
-    accept: impl Fn() + 'static,
+    accept: impl Fn(super::OpenIn) + 'static,
 ) -> impl IntoView {
     Container::new(content)
-        .on_event_stop(el::Click, move |_, _| accept())
+        .on_event_stop(el::Click, move |cx, _| accept(super::OpenIn::for_click(cx)))
         .style(move |s| {
             let s = clickable(s)
                 .width_full()

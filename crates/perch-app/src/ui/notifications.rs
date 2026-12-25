@@ -400,7 +400,9 @@ fn local_row(
     let row_key = format!("item:{}", item.id);
     let row = body
         .debug_name(format!("notification row:item:{}", item.id))
-        .on_event_stop(el::Click, move |_, _| on_open(&open_item))
+        .on_event_stop(el::Click, move |cx, _| {
+            super::OpenIn::for_click(cx).item(state, &open_item, on_open.as_ref())
+        })
         .on_event_cont(el::PointerEnter, {
             let row_key = row_key.clone();
             move |_, _| hover(state, hovered, &row_key, true)
@@ -528,9 +530,13 @@ fn notification_row(
     let row_key = format!("thread:{}", thread.id);
     let row = body
         .debug_name(format!("notification row:{}", thread.id))
-        .on_event_stop(el::Click, move |_, _| {
+        .on_event_stop(el::Click, move |cx, _| {
             if opens_inside(state, &opened) {
-                open_thread(state, &open_backend, &opened);
+                if super::OpenIn::for_click(cx) == super::OpenIn::NewWindow {
+                    crate::windows::open_row(state, Row::Thread(Box::new(opened.clone())));
+                } else {
+                    open_thread(state, &open_backend, &opened);
+                }
             } else {
                 if state.repo_supports(&opened.repository.key, ForgeCapabilities::NOTIFICATIONS) {
                     open_backend.visit_notification(&opened, None);

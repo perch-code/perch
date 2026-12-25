@@ -386,11 +386,7 @@ fn draft_row(
     let commit = draft.commit_sha.clone();
     let excerpt = excerpt(&draft.body);
     let has_excerpt = !excerpt.is_empty();
-    let lines = draft
-        .anchor
-        .as_ref()
-        .map(|a| (a.path.clone(), a.start_line.min(a.line) as usize));
-    let linked = lines.is_some();
+    let linked = draft.anchor.is_some();
     let message_id = draft.message_id.clone();
     let thread_id = draft.thread_id.clone();
     let test_thread_id = draft.thread_id.clone();
@@ -473,9 +469,8 @@ fn draft_row(
                             .apply_if(!has_location_lines, |s| s.hide())
                     }),
             ))
-            .on_event_stop(el::Click, move |_, _| {
-                let Some((path, line)) = &lines else { return };
-                review_menu::close(state, false);
+            .on_event_stop(el::Click, move |cx, _| {
+                let Some(anchor) = &draft.anchor else { return };
                 // An outdated thread has no card in the code, and its
                 // line numbers are an older commit's: its card on
                 // Conversation is where the draft is. Read at the
@@ -483,6 +478,16 @@ fn draft_row(
                 let outdated = state.comment_threads.with_untracked(|threads| {
                     threads.iter().any(|t| t.id == thread_id && t.outdated)
                 });
+                if crate::ui::OpenIn::for_click(cx) == crate::ui::OpenIn::NewWindow {
+                    return crate::windows::open_code(
+                        state,
+                        crate::review::code_refs::CodeLink::Thread {
+                            id: thread_id.clone(),
+                            anchor: (!outdated).then(|| anchor.clone()),
+                        },
+                    );
+                }
+                review_menu::close(state, false);
                 if outdated {
                     crate::review::notified::go_to(
                         state,
@@ -490,7 +495,8 @@ fn draft_row(
                     );
                 } else {
                     state.reveal_thread(&thread_id);
-                    state.go_to_file(path, Some((line.saturating_sub(1), 0)));
+                    let line = anchor.start_line.min(anchor.line).saturating_sub(1) as usize;
+                    state.go_to_file(&anchor.path, Some((line, 0)));
                 }
             })
             .debug_name("draft-location")

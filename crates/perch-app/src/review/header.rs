@@ -179,8 +179,12 @@ fn item_title(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
         }),
     );
     let id = button.view_id();
-    let toggle = move || {
-        if state.details_open.get_untracked() {
+    let toggle = move |open_in| {
+        if open_in == crate::ui::OpenIn::NewWindow {
+            if let Some(item) = state.item.get_untracked() {
+                crate::windows::open_item(app, &item);
+            }
+        } else if state.details_open.get_untracked() {
             close_details(state, true);
         } else if state.item.with_untracked(Option::is_some) {
             crate::review::review_menu::close(state, false);
@@ -190,8 +194,8 @@ fn item_title(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
             state.details_open.set(true);
         }
     };
-    let button =
-        crate::ui::widgets::on_press(button.debug_name("details-button"), toggle).style(move |s| {
+    let button = crate::ui::widgets::on_link_press(button.debug_name("details-button"), toggle)
+        .style(move |s| {
             s.height(30.0)
                 .min_width(0.0)
                 .padding_horiz(if compact(app) { 3.0 } else { 6.0 })

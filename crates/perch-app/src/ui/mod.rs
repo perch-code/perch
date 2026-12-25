@@ -49,6 +49,43 @@ pub(crate) const OS_MOD: Modifiers = if cfg!(target_os = "macos") {
     Modifiers::CONTROL
 };
 
+/// Where to follow an in-app link. Rich text handles the release directly,
+/// while Floem's Click carries the release as its triggering event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenIn {
+    Here,
+    NewWindow,
+}
+
+impl OpenIn {
+    pub(crate) fn item(
+        self,
+        state: AppState,
+        item: &perch_core::Item,
+        here: impl FnOnce(&perch_core::Item),
+    ) {
+        match self {
+            Self::Here => here(item),
+            Self::NewWindow => crate::windows::open_item(state, item),
+        }
+    }
+
+    pub(crate) fn for_click(cx: &floem::context::EventCx<'_>) -> Self {
+        use floem::event::Event;
+        use floem::ui_events::pointer::{PointerButton, PointerEvent};
+
+        match cx.triggered_by.unwrap_or(&cx.event) {
+            Event::Pointer(PointerEvent::Up(event))
+                if event.button == Some(PointerButton::Primary)
+                    && event.state.modifiers.contains(OS_MOD) =>
+            {
+                Self::NewWindow
+            }
+            _ => Self::Here,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ItemOpen {
     Row,

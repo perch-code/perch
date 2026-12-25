@@ -85,7 +85,7 @@ use crate::theme;
 use crate::ui::link_preview::{self, Preview};
 use crate::ui::menu::{self, open_at, Menu, Shortcut};
 use crate::ui::widgets::{copy_to_clipboard, follow_link, on_press, sidebar_glyph};
-use crate::ui::OS_MOD;
+use crate::ui::{OpenIn, OS_MOD};
 
 /// How long the pointer rests on a link before its destination or preview
 /// card shows.
@@ -148,15 +148,6 @@ enum Hit {
     Citation(usize),
 }
 
-/// Follow a link target: open a URL (in Perch for GitHub items, else in
-/// the browser) or run a local worktree action.
-pub fn follow_target(target: &Target) {
-    match target {
-        Target::Url(url) => follow_link(url),
-        Target::Local { open, .. } => open(),
-    }
-}
-
 /// The tooltip text for a link target: its destination URL (or a refusal
 /// note for non-HTTP(S) schemes) or local path tip.
 pub fn target_tip(target: &Target) -> String {
@@ -180,7 +171,7 @@ pub enum Target {
     /// structured info for its hover preview card.
     Local {
         tip: String,
-        open: Rc<dyn Fn()>,
+        open: Rc<dyn Fn(OpenIn)>,
         link: Option<String>,
         preview: Option<Preview>,
     },
@@ -203,6 +194,17 @@ impl std::fmt::Debug for Target {
 }
 
 impl Target {
+    pub(crate) fn click(&self, cx: &EventCx<'_>) {
+        self.follow(OpenIn::for_click(cx), cx.target.owning_id().window_id());
+    }
+
+    fn follow(&self, open_in: OpenIn, source: Option<floem::window::WindowId>) {
+        match self {
+            Target::Url(url) => follow_link(url, open_in, source),
+            Target::Local { open, .. } => open(open_in),
+        }
+    }
+
     /// The same place, written in the text as `url`: what Copy Link
     /// copies for a link Perch follows here in place of the address.
     pub fn written_as(self, url: String) -> Target {
@@ -219,28 +221,39 @@ impl Target {
         }
     }
 
-    /// Add the link's rows (`Open Link`, `Copy Link`) to `menu`. Returns the
-    /// menu and whether any row was added. A link with no written address adds
-    /// nothing, since its only row would do what a click does.
-    fn add_menu_items(&self, mut menu: Menu) -> (Menu, bool) {
-        let (address, open): (&str, Option<Rc<dyn Fn()>>) = match self {
+    /// Add the link's rows (`Open Link`, `Open in New Window` when Perch
+    /// handles the link, `Copy Link`) to `menu`. Returns the menu and whether
+    /// any row was added. A link with no written address adds nothing, since
+    /// its only row would do what a click does.
+    fn add_menu_items(
+        &self,
+        mut menu: Menu,
+        source: Option<floem::window::WindowId>,
+    ) -> (Menu, bool) {
+        let (address, can_open, opens_in_perch) = match self {
             Target::Url(url) if url.is_empty() => return (menu, false),
             Target::Url(url) => {
-                let to = url.clone();
-                let open = opens(url).then(|| Rc::new(move || follow_link(&to)) as Rc<dyn Fn()>);
-                (url, open)
+                let in_perch = crate::windows::opens_link_in(url, source);
+                (url, opens(url) || in_perch, in_perch)
             }
             Target::Local {
-                link: Some(link),
-                open,
-                ..
-            } => (link, Some(open.clone())),
+                link: Some(link), ..
+            } => (link, true, false),
             Target::Local { link: None, .. } => return (menu, false),
         };
-        if let Some(open) = open {
+        if can_open {
+            let target = self.clone();
             menu = menu.item("Open Link", |item| {
-                item.icon(SidebarIcon::External).action(move || open())
+                item.icon(SidebarIcon::External)
+                    .action(move || target.follow(OpenIn::Here, source))
             });
+            if opens_in_perch {
+                let target = self.clone();
+                menu = menu.item("Open in New Window", |item| {
+                    item.icon(SidebarIcon::NewWindow)
+                        .action(move || target.follow(OpenIn::NewWindow, source))
+                });
+            }
         }
         let copy = address.to_string();
         menu = menu.item("Copy Link", |item| {
@@ -256,7 +269,12 @@ impl Target {
     /// only row would do what a click does.
     #[cfg(test)]
     fn menu(&self) -> Option<Menu> {
-        let (menu, added) = self.add_menu_items(Menu::new());
+        self.menu_in(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn menu_in(&self, source: Option<floem::window::WindowId>) -> Option<Menu> {
+        let (menu, added) = self.add_menu_items(Menu::new(), source);
         added.then_some(menu)
     }
 }
@@ -622,7 +640,7 @@ fn text_menu(
 ) -> Option<Menu> {
     let mut menu = Menu::new();
     if let Some(target) = target {
-        let (built, _) = target.add_menu_items(menu);
+        let (built, _) = target.add_menu_items(menu, anchor.window_id());
         menu = built;
     }
     if selectable {
@@ -2016,7 +2034,7 @@ impl LinkedText {
                 match pressed {
                     Some(hit) if self.hit_at(state.logical_point()) == Some(hit) => {
                         if let Some(target) = self.target_of(hit) {
-                            follow_target(target);
+                            target.click(cx);
                         }
                         EventPropagation::Stop
                     }
@@ -3247,7 +3265,7 @@ mod tests {
                 let counted = counted.clone();
                 Target::Local {
                     tip: "Fix the fox".into(),
-                    open: Rc::new(move || counted.set(counted.get() + 1)),
+                    open: Rc::new(move |_| counted.set(counted.get() + 1)),
                     link: link.map(str::to_string),
                     preview: None,
                 }
@@ -3279,7 +3297,7 @@ mod tests {
             let counted = went.clone();
             let target = Target::Local {
                 tip: "src/fox.rs:3".into(),
-                open: Rc::new(move || counted.set(counted.get() + 1)),
+                open: Rc::new(move |_| counted.set(counted.get() + 1)),
                 link: None,
                 preview: None,
             };
@@ -3394,7 +3412,7 @@ mod tests {
                 dog..TEXT.len(),
                 Target::Local {
                     tip: "dog".into(),
-                    open: Rc::new(move || went.set(true)),
+                    open: Rc::new(move |_| went.set(true)),
                     link: None,
                     preview: None,
                 },

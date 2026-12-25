@@ -22,7 +22,7 @@ use crate::state::{
     AppState, Checked, ServerOffer, ToastKind, ToastOpen, Tone, TrustAsk, TOAST_FADE,
 };
 use crate::theme;
-use crate::ui::{agents, widgets};
+use crate::ui::{agents, widgets, OpenIn};
 
 pub fn toast(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     // The toast on show, with its run: the one fading out, or else the
@@ -102,7 +102,7 @@ pub fn toast(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl
             let clickable = open.is_some();
             let mut card = Container::new(body);
             if let Some(open) = open {
-                card = card.on_event_stop(el::Click, move |_, _| open());
+                card = card.on_event_stop(el::Click, move |cx, _| open(OpenIn::for_click(cx)));
             }
             card.style(move |s| {
                 let s = s
@@ -151,11 +151,14 @@ fn destination(
     backend: Rc<Backend>,
     token: u64,
     open: ToastOpen,
-) -> Rc<dyn Fn()> {
-    Rc::new(move || {
+) -> Rc<dyn Fn(OpenIn)> {
+    Rc::new(move |open_in| {
         state.dismiss_toast(token);
         match &open {
             ToastOpen::Subject { repo, kind, number } => {
+                if open_in == OpenIn::NewWindow {
+                    return crate::windows::open_subject(state, repo, *kind, *number);
+                }
                 let navigation_id = backend.open_subject(repo, *kind, *number);
                 state.begin_open(
                     super::open_box::reading(*kind, state.forge_kind_for_repo(repo)),
