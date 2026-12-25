@@ -253,7 +253,9 @@ pub fn panel(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl
                 .inset_bottom(0.0)
                 .z_index(60)
                 .box_shadow_blur(18.0)
-                .box_shadow_h_offset(-5.0)
+                // Floem halves this offset. Keep the first one-pixel
+                // frame of the slide on whole pixels for tiny-skia.
+                .box_shadow_h_offset(-4.0)
                 .box_shadow_color(theme::shadow()),
         }
     })
