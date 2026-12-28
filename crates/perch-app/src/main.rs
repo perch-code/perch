@@ -360,6 +360,16 @@ fn source_workspace() -> Option<std::path::PathBuf> {
         .then_some(workspace)
 }
 
+/// Default log filter when `RUST_LOG` is unset. `usvg` logs `warn` for
+/// benign quirks in third-party SVGs (such as zero-width `<rect>`s in
+/// shields.io badges and quirks in reviewed `.svg` files), so silence its
+/// warnings while still letting `RUST_LOG` opt back in.
+const DEFAULT_LOG_FILTER: &str = "perch=info,usvg=error,warn";
+
+fn default_log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)
+}
+
 /// The log goes to stderr, for a terminal launch, and to a file a day in
 /// `$PERCH_HOME/logs`, which a Finder launch keeps and a bug report reads. One filter for both; the file gets no colours.
 fn init_logging() {
@@ -369,7 +379,7 @@ fn init_logging() {
 
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "perch=info,warn".into())
+            .unwrap_or_else(|_| default_log_filter())
     };
     // stderr, so logs are not held in a block-buffered stdout when the
     // app is launched with its output redirected to a file.
@@ -391,7 +401,7 @@ fn init_logging() {
 
 #[cfg(test)]
 mod tests {
-    use super::{own_engine, ENGINES};
+    use super::{default_log_filter, own_engine, ENGINES};
 
     /// Every engine the build put in the app is one the app can name: a
     /// platform Perch knows, once, under a whole SHA-256.
@@ -410,5 +420,68 @@ mod tests {
         for engine in &source.carried {
             assert_eq!(engine.build().len(), 12);
         }
+    }
+
+    #[test]
+    fn default_log_filter_silences_usvg_parser_warnings_without_hiding_app_logs() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        use tracing_subscriber::Layer;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let badge = br##"<svg xmlns="http://www.w3.org/2000/svg" width="99" height="20">
+            <rect width="0" height="20" fill="#555555"/>
+            <rect x="0" width="99" height="20" fill="#555555"/>
+        </svg>"##;
+
+        let capture = |filter: tracing_subscriber::EnvFilter| -> String {
+            let buf = Capture::default();
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(buf.clone())
+                .with_filter(filter);
+            let _guard = tracing_subscriber::registry().with(layer).set_default();
+            assert!(
+                crate::review::images::decode(badge, "https://img.shields.io/badge/x").is_some()
+            );
+            tracing::info!(target: "perch", "perch info stays");
+            tracing::warn!(target: "other_crate", "other warn stays");
+            tracing::info!(target: "other_crate", "other info stays hidden");
+            let bytes = buf.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        let noisy = capture(tracing_subscriber::EnvFilter::new("perch=info,warn"));
+        assert!(
+            noisy.contains("usvg::parser::shapes"),
+            "expected usvg warning: {noisy}"
+        );
+
+        let output = capture(default_log_filter());
+        assert!(!output.contains("usvg::"), "usvg warning leaked: {output}");
+        assert!(output.contains("perch info stays"), "{output}");
+        assert!(output.contains("other warn stays"), "{output}");
+        assert!(!output.contains("other info stays hidden"), "{output}");
     }
 }
