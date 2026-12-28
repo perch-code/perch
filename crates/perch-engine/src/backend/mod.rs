@@ -49979,6 +49979,423 @@ esac
     }
 
     #[tokio::test]
+    async fn update_branch_on_a_perch_review_checkout_fast_forwards_and_resets_force_pushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let repo = RepoKey::github("a/b").unwrap();
+        let mut snapshot = pull_seven_on_github(&ctx, dir.path());
+        let bare = ctx.preparer.store().bare_path(&repo);
+        let source = dir.path().join("source");
+        let remote = dir.path().join("remote.git");
+
+        git(
+            &bare,
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                "+refs/pull/7/head:refs/perch/pull/7/head",
+            ],
+        );
+        let worktree = ctx.preparer.store().worktree_path(&repo, "perch/pr-7");
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "perch/pr-7",
+                worktree.to_str().unwrap(),
+                "refs/perch/pull/7/head",
+            ],
+        );
+        let initial_head = snapshot.head_sha.clone();
+
+        // Fast-forward push to refs/pull/7/head.
+        std::fs::write(source.join("three.txt"), "three\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "three"]);
+        let ff_head = git(&source, &["rev-parse", "HEAD"]);
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        snapshot.head_sha = ff_head.clone();
+        let mut item = store_pull_snapshot(&ctx, snapshot.clone());
+        item.checkout = Some(ItemCheckout {
+            branch: "perch/pr-7".into(),
+            base_ref: "main".into(),
+            head_sha: initial_head,
+            path: worktree.clone(),
+            owned: true,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            divergence: None,
+            source: None,
+        });
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        assert_eq!(
+            ctx.item(&item.id).unwrap().divergence().unwrap().label(),
+            "PR head not fetched"
+        );
+
+        open_pull::update_from_pull(&ctx, &item.id, false).await;
+
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::BranchUpdated { .. })));
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), ff_head);
+        assert_eq!(ctx.item(&item.id).unwrap().divergence(), None);
+
+        // Force-push to refs/pull/7/head while `perch/pr-7` is clean at the previous PR head.
+        std::fs::write(source.join("three.txt"), "three-amended\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "--amend", "-m", "three amended"]);
+        let forced_head = git(&source, &["rev-parse", "HEAD"]);
+        assert_ne!(forced_head, ff_head);
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                "--force",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        let mut item = ctx.item(&item.id).unwrap();
+        if let Some(perch_core::ItemSubject::PullRequest(pr)) = item.subject.as_mut() {
+            pr.head_sha = forced_head.clone();
+        }
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        assert_eq!(
+            ctx.item(&item.id).unwrap().divergence().unwrap().label(),
+            "PR head not fetched"
+        );
+
+        open_pull::update_from_pull(&ctx, &item.id, false).await;
+
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::BranchUpdated { .. })));
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), forced_head);
+        assert_eq!(git(&worktree, &["branch", "--show-current"]), "perch/pr-7");
+        assert_eq!(ctx.item(&item.id).unwrap().divergence(), None);
+    }
+
+    #[tokio::test]
+    async fn update_branch_on_a_perch_review_checkout_protects_local_work_and_reports_lagged_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let repo = RepoKey::github("a/b").unwrap();
+        let mut snapshot = pull_seven_on_github(&ctx, dir.path());
+        let bare = ctx.preparer.store().bare_path(&repo);
+        let source = dir.path().join("source");
+        let remote = dir.path().join("remote.git");
+
+        git(
+            &bare,
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                "+refs/pull/7/head:refs/perch/pull/7/head",
+            ],
+        );
+        let worktree = ctx.preparer.store().worktree_path(&repo, "perch/pr-7");
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "perch/pr-7",
+                worktree.to_str().unwrap(),
+                "refs/perch/pull/7/head",
+            ],
+        );
+        let initial_head = snapshot.head_sha.clone();
+
+        // 1. Lagged refs/pull/7/head: PR metadata names a commit that hasn't landed on
+        //    refs/pull/7/head yet.
+        snapshot.head_sha = "f".repeat(40);
+        let mut item = store_pull_snapshot(&ctx, snapshot.clone());
+        item.checkout = Some(ItemCheckout {
+            branch: "perch/pr-7".into(),
+            base_ref: "main".into(),
+            head_sha: initial_head.clone(),
+            path: worktree.clone(),
+            owned: true,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            divergence: None,
+            source: None,
+        });
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+
+        open_pull::update_from_pull(&ctx, &item.id, false).await;
+
+        let failed = received.try_iter().find_map(|e| match e {
+            Event::BranchUpdateFailed { message, .. } => Some(message),
+            _ => None,
+        });
+        assert!(
+            failed
+                .as_deref()
+                .is_some_and(|m| m.contains("expected commit wasn't on it")),
+            "{failed:?}"
+        );
+
+        // 2. Force-push while `perch/pr-7` has uncommitted changes: must refuse, not reset.
+        std::fs::write(source.join("two.txt"), "two-amended\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "--amend", "-m", "two amended"]);
+        let forced_head = git(&source, &["rev-parse", "HEAD"]);
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                "--force",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        std::fs::write(worktree.join("two.txt"), "local-dirty\n").unwrap();
+        let mut item = ctx.item(&item.id).unwrap();
+        if let Some(perch_core::ItemSubject::PullRequest(pr)) = item.subject.as_mut() {
+            pr.head_sha = forced_head.clone();
+        }
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+
+        open_pull::update_from_pull(&ctx, &item.id, false).await;
+
+        let failed = received.try_iter().find_map(|e| match e {
+            Event::BranchUpdateFailed { message, .. } => Some(message),
+            _ => None,
+        });
+        assert!(
+            failed
+                .as_deref()
+                .is_some_and(|m| m.contains("Uncommitted changes")),
+            "{failed:?}"
+        );
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), initial_head);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("two.txt")).unwrap(),
+            "local-dirty\n"
+        );
+
+        // 3. Local commit on `perch/pr-7`: must never be reset away even after
+        //    another force-push to refs/pull/7/head.
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-q", "-m", "local commit"]);
+        let local_commit = git(&worktree, &["rev-parse", "HEAD"]);
+        std::fs::write(source.join("two.txt"), "two-amended-again\n").unwrap();
+        git(&source, &["add", "."]);
+        git(
+            &source,
+            &["commit", "-q", "--amend", "-m", "two amended again"],
+        );
+        let forced_again = git(&source, &["rev-parse", "HEAD"]);
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                "--force",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        let mut item = ctx.item(&item.id).unwrap();
+        if let Some(perch_core::ItemSubject::PullRequest(pr)) = item.subject.as_mut() {
+            pr.head_sha = forced_again;
+        }
+        item.checkout.as_mut().unwrap().head_sha = local_commit.clone();
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+
+        open_pull::update_from_pull(&ctx, &item.id, false).await;
+
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::BranchUpdated { .. })));
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), local_commit);
+        assert_eq!(
+            ctx.item(&item.id).unwrap().divergence().unwrap().label(),
+            "2 unpushed \u{b7} 1 behind PR"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_pushed_review_checkout_recovers_after_cleaning_and_after_bare_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let repo = RepoKey::github("a/b").unwrap();
+        let snapshot = pull_seven_on_github(&ctx, dir.path());
+        let bare = ctx.preparer.store().bare_path(&repo);
+        let source = dir.path().join("source");
+        let remote = dir.path().join("remote.git");
+
+        git(
+            &bare,
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                "+refs/pull/7/head:refs/perch/pull/7/head",
+            ],
+        );
+        let worktree = ctx.preparer.store().worktree_path(&repo, "perch/pr-7");
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "perch/pr-7",
+                worktree.to_str().unwrap(),
+                "refs/perch/pull/7/head",
+            ],
+        );
+        let initial_head = snapshot.head_sha.clone();
+        let mut item = store_pull_snapshot(&ctx, snapshot);
+        item.checkout = Some(ItemCheckout {
+            branch: "perch/pr-7".into(),
+            base_ref: "main".into(),
+            head_sha: initial_head.clone(),
+            path: worktree.clone(),
+            owned: true,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            divergence: None,
+            source: None,
+        });
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+
+        // 1. Dirty worktree on force-push: Update branch refuses, then cleaning
+        //    up and retrying moves the worktree even though refs/perch/pull/7/head
+        //    already advanced during the first attempt.
+        std::fs::write(source.join("two.txt"), "two-forced-1\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "--amend", "-m", "two forced 1"]);
+        let forced_1 = git(&source, &["rev-parse", "HEAD"]);
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                "--force",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        std::fs::write(worktree.join("two.txt"), "dirty\n").unwrap();
+        let mut row = ctx.item(&item.id).unwrap();
+        if let Some(perch_core::ItemSubject::PullRequest(pr)) = row.subject.as_mut() {
+            pr.head_sha = forced_1.clone();
+        }
+        ctx.with_cache(|c| c.update_item(&row)).unwrap().unwrap();
+
+        open_pull::update_from_pull(&ctx, &item.id, false).await;
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::BranchUpdateFailed { .. })));
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), initial_head);
+
+        git(&worktree, &["checkout", "-q", "--", "."]);
+        open_pull::update_from_pull(&ctx, &item.id, false).await;
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::BranchUpdated { .. })));
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), forced_1);
+        assert_eq!(ctx.item(&item.id).unwrap().divergence(), None);
+
+        // 2. Background bare fetch (e.g. inbox summary) advances
+        //    refs/perch/pull/7/head first; Update branch still resets cleanly.
+        std::fs::write(source.join("two.txt"), "two-forced-2\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "--amend", "-m", "two forced 2"]);
+        let forced_2 = git(&source, &["rev-parse", "HEAD"]);
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                "--force",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        let spec = perch_core::ChangeRefSpec::github(7, &forced_2).unwrap();
+        ctx.preparer
+            .prepare_change_bare(&repo, 7, &spec, "main")
+            .await
+            .unwrap();
+        let mut row = ctx.item(&item.id).unwrap();
+        if let Some(perch_core::ItemSubject::PullRequest(pr)) = row.subject.as_mut() {
+            pr.head_sha = forced_2.clone();
+        }
+        ctx.with_cache(|c| c.update_item(&row)).unwrap().unwrap();
+
+        open_pull::update_from_pull(&ctx, &item.id, false).await;
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::BranchUpdated { .. })));
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), forced_2);
+        assert_eq!(ctx.item(&item.id).unwrap().divergence(), None);
+
+        // 3. Reopen path (`prepare`): dirty worktree stays stale on force-push,
+        //    then cleaning and reopening moves cleanly to the new head.
+        std::fs::write(source.join("two.txt"), "two-forced-3\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "--amend", "-m", "two forced 3"]);
+        let forced_3 = git(&source, &["rev-parse", "HEAD"]);
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                "--force",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        std::fs::write(worktree.join("two.txt"), "dirty-again\n").unwrap();
+        let dirty = ctx
+            .preparer
+            .prepare(&repo, 7, &forced_3, "main", "perch/pr-7", |_| {})
+            .await
+            .unwrap();
+        assert_eq!(dirty.stale.as_deref(), Some(forced_3.as_str()));
+        assert_eq!(dirty.head_sha, forced_2);
+
+        git(&worktree, &["checkout", "-q", "--", "."]);
+        let clean = ctx
+            .preparer
+            .prepare(&repo, 7, &forced_3, "main", "perch/pr-7", |_| {})
+            .await
+            .unwrap();
+        assert_eq!(clean.stale, None);
+        assert_eq!(clean.head_sha, forced_3);
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), forced_3);
+    }
+
+    #[tokio::test]
     async fn a_push_in_a_root_never_carries_perchs_token() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();

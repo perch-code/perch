@@ -282,6 +282,15 @@ pub fn home_ref(branch: &str) -> String {
     format!("refs/perch/home/{branch}")
 }
 
+/// The ref recording the pull/merge request head that Perch's review worktree
+/// was last checked out or reset to. Kept separate from
+/// `refs/perch/pull/{number}/head` so background fetches (e.g. summaries) or
+/// a dirty worktree left behind on a force-push don't erase the commit a
+/// subsequent clean retry compares `HEAD` against.
+pub fn pull_checked_out_ref(number: u64) -> String {
+    format!("refs/perch/pull/{number}/checked-out")
+}
+
 /// Where `fetch_pull` also puts a pull request's base, under a name that
 /// says which branch it was fetched from. The branch name is hex so that
 /// `release` and `release/1.0` never make a ref and a directory of one
@@ -696,6 +705,7 @@ impl Preparer {
             }
         };
         let head_sha = fetched_head.as_str();
+        let checked_out = self.pull_checked_out(&bare, number).await;
         let base_local = format!("refs/perch/base/{number}");
 
         let mut merge_base = self.merge_base(&bare, &base_local, head_sha).await?;
@@ -770,7 +780,13 @@ impl Preparer {
             (head_sha.to_string(), None)
         } else if self.is_dirty(&worktree).await?
             || !self
-                .came_from_pull(&worktree, &on_disk, head_sha, previous.as_deref())
+                .came_from_pull(
+                    &worktree,
+                    &on_disk,
+                    head_sha,
+                    previous.as_deref(),
+                    checked_out.as_deref(),
+                )
                 .await
         {
             (on_disk, Some(head_sha.to_string()))
@@ -785,6 +801,10 @@ impl Preparer {
                 .await?;
             (head_sha.to_string(), None)
         };
+
+        if stale.is_none() {
+            self.record_pull_checked_out(&bare, number, &head_sha).await;
+        }
 
         if stale.is_some() {
             let new_merge_base = self.merge_base(&bare, &base_local, &head_sha).await?;
@@ -1796,23 +1816,51 @@ impl Preparer {
     }
 
     /// Whether the commit on disk is one the pull request had: behind its
-    /// new head, or behind the head the last fetch saw, which a force push
-    /// has since replaced. Anything else was committed here, and resetting
-    /// would leave it reachable from nothing but the reflog.
+    /// new head, behind the head the last fetch saw, or behind the pull
+    /// request head this review worktree was last set to (before a force push
+    /// or an intermediate bare fetch moved `refs/perch/pull/<n>/head`).
+    /// Anything else was committed here, and resetting would leave it
+    /// reachable from nothing but the reflog.
     async fn came_from_pull(
         &self,
         worktree: &Path,
         on_disk: &str,
         head: &str,
         previous: Option<&str>,
+        checked_out: Option<&str>,
     ) -> bool {
         if self.is_ancestor(worktree, on_disk, head).await {
             return true;
         }
-        match previous {
-            Some(previous) => self.is_ancestor(worktree, on_disk, previous).await,
+        if let Some(previous) = previous {
+            if self.is_ancestor(worktree, on_disk, previous).await {
+                return true;
+            }
+        }
+        match checked_out {
+            Some(checked_out) => self.is_ancestor(worktree, on_disk, checked_out).await,
             None => false,
         }
+    }
+
+    /// Record `commit` as the pull/merge request head that Perch's review
+    /// worktree for `number` is currently at.
+    pub async fn record_pull_checked_out(&self, bare: &Path, number: u64, commit: &str) {
+        let checked_out_ref = pull_checked_out_ref(number);
+        let _ = self
+            .git
+            .run(
+                Some(bare),
+                ["update-ref", &checked_out_ref, commit],
+                QUERY_TIMEOUT,
+            )
+            .await;
+    }
+
+    /// The pull/merge request head Perch's review worktree for `number` was
+    /// last set to, if recorded.
+    pub async fn pull_checked_out(&self, bare: &Path, number: u64) -> Option<String> {
+        self.resolve(bare, &pull_checked_out_ref(number)).await
     }
 
     /// `git merge-base --is-ancestor a b`: whether `a` is `b` or behind it.
@@ -1914,6 +1962,25 @@ impl Preparer {
         let from = remote.as_str();
         let key = format!("{}:{number}", bare.display());
         let _guard = self.change_fetches.lock(&key).await;
+        // Before overwriting `refs/perch/pull/{number}/head`, seed
+        // `checked-out` once from its prior value if none is recorded yet
+        // (for worktrees created before this ref existed).
+        let checked_out_ref = pull_checked_out_ref(number);
+        if self.resolve(bare, &checked_out_ref).await.is_none() {
+            if let Some(prev) = self
+                .resolve(bare, &format!("refs/perch/pull/{number}/head"))
+                .await
+            {
+                let _ = self
+                    .git
+                    .run(
+                        Some(bare),
+                        ["update-ref", &checked_out_ref, &prev],
+                        QUERY_TIMEOUT,
+                    )
+                    .await;
+            }
+        }
         let fetch = |head: &str| {
             [
                 "fetch".to_string(),

@@ -675,6 +675,14 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
     if ctx.runs.has_active_work(&checkout.path) {
         return Err("A Work run is running here. Wait for the run to finish.".into());
     }
+    let pr_branch = super::change_checkout_branch(
+        ctx.forge_kind_for_repo(&pr.repo),
+        pr.number,
+        Some(&checkout.branch),
+    );
+    let is_review_checkout = in_perchs_clone(&checkout) && checkout.branch == pr_branch;
+    let mut previous = None;
+    let mut checked_out = None;
     let (fetched, target, preparer) = if in_perchs_clone(&checkout) {
         let clone = item.repo.clone();
         let (key, ref_spec) = ctx
@@ -684,16 +692,39 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
             .preparer_for_change(&clone, &pr)
             .await
             .map_err(|e| e.to_string())?;
-        let url = preparer.clone_url(&key).map_err(|e| e.to_string())?;
+        let from = if clone == key {
+            "origin".to_string()
+        } else {
+            preparer.clone_url(&key).map_err(|e| e.to_string())?
+        };
         let bare = preparer.store().bare_path(&clone);
+        let pull_ref = format!("refs/perch/pull/{}/head", pr.number);
+        if is_review_checkout {
+            previous = ctx
+                .preparer
+                .git()
+                .run(
+                    Some(&bare),
+                    [
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("{pull_ref}^{{commit}}"),
+                    ],
+                    QUERY_TIMEOUT,
+                )
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
         let result = preparer
-            .fetch_change(&key, &bare, &url, pr.number, &ref_spec, &pr.base_ref)
+            .fetch_change(&key, &bare, &from, pr.number, &ref_spec, &pr.base_ref)
             .await;
-        (
-            result,
-            format!("refs/perch/pull/{}/head", pr.number),
-            Some((preparer, bare)),
-        )
+        if is_review_checkout && result.is_ok() {
+            checked_out = preparer.pull_checked_out(&bare, pr.number).await;
+        }
+        (result, pull_ref, Some((preparer, bare)))
     } else {
         let head_repo = source_repo(ctx, &pr).await?;
         let remote = remote_for(ctx, &checkout, &head_repo, false).await?;
@@ -734,6 +765,16 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
         .await
         .map(|s| s.trim().to_string())
         .map_err(|e| format!("Couldn't read the worktree: {e}"))?;
+    if in_perchs_clone(&checkout)
+        && head == target
+        && !pr.head_sha.is_empty()
+        && target != pr.head_sha
+    {
+        return Err(format!(
+            "Fetched {}, but the expected commit wasn't on it.",
+            pr.head_ref
+        ));
+    }
     let only_behind = head != target
         && git
             .run(
@@ -748,7 +789,27 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
         && !only_behind
         && head != target
         && !ctx.preparer.is_ancestor(dir, &target, &head).await;
-    if let Some((preparer, bare)) = preparer.filter(|_| only_behind || rebased) {
+    // A Perch-managed review checkout whose pull request was force-pushed has
+    // no commits of its own when HEAD came from the pull request's previous or
+    // recorded checked-out head; reset it cleanly when nothing is uncommitted,
+    // just as reopening it does.
+    let came_from_pull = if !only_behind && !rebased && is_review_checkout && head != target {
+        let from_previous = match previous.as_deref() {
+            Some(prev) => ctx.preparer.is_ancestor(dir, &head, prev).await,
+            None => false,
+        };
+        let from_checked_out = match checked_out.as_deref() {
+            Some(co) => ctx.preparer.is_ancestor(dir, &head, co).await,
+            None => false,
+        };
+        from_previous || from_checked_out
+    } else {
+        false
+    };
+    if let Some((preparer, bare)) = preparer
+        .as_ref()
+        .filter(|_| only_behind || rebased || came_from_pull)
+    {
         // A rebase also reads each replayed commit's tree and its parent.
         // Keep credentials away from the actual merge/rebase and its hooks.
         let replayed = if rebased {
@@ -766,12 +827,12 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
             .chain(replayed.split_ascii_whitespace())
             .collect();
         if let Some(missing) = preparer
-            .missing_blobs(&bare, &revisions)
+            .missing_blobs(bare, &revisions)
             .await
             .map_err(|e| e.to_string())?
         {
             preparer
-                .fetch_missing_blobs(&bare, missing, |_| {})
+                .fetch_missing_blobs(bare, missing, |_| {})
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -796,7 +857,46 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
     if rebased {
         rebase_onto(ctx, item_id, dir, &pr.head_ref, &target).await?;
     }
-    let moved = only_behind || rebased;
+    // Check branch and dirt right before `reset --hard` (after any network
+    // blob fetch) so edits saved during the fetch cannot be overwritten.
+    let reset_review = if came_from_pull {
+        let on_branch = git
+            .run(Some(dir), ["symbolic-ref", "-q", "HEAD"], QUERY_TIMEOUT)
+            .await
+            .is_ok_and(|r| r.trim() == format!("refs/heads/{}", checkout.branch));
+        if !on_branch {
+            false
+        } else {
+            match ctx.preparer.is_dirty(dir).await {
+                Ok(false) => true,
+                Ok(true) => {
+                    return Err(
+                        "Uncommitted changes here would be overwritten by the updated branch. Commit or stash them, then try again."
+                            .into(),
+                    );
+                }
+                Err(e) => return Err(format!("Couldn't read the worktree: {e}")),
+            }
+        }
+    } else {
+        false
+    };
+    if reset_review {
+        git.run(Some(dir), ["reset", "--hard", &target], COMMIT_TIMEOUT)
+            .await
+            .map_err(|e| {
+                tracing::info!(item = item_id, error = %e, "the reset failed");
+                format!("Couldn't update: {}", git_says(e))
+            })?;
+    }
+    let moved = only_behind || rebased || reset_review;
+    if is_review_checkout && (moved || head == target) {
+        if let Some((preparer, bare)) = preparer.as_ref() {
+            preparer
+                .record_pull_checked_out(bare, pr.number, &target)
+                .await;
+        }
+    }
 
     // The row follows the worktree's head, and counts it against the pull
     // request's again; an open review reads the moved head.

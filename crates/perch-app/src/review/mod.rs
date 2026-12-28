@@ -229,10 +229,26 @@ pub(crate) fn refresh(app: AppState, state: ReviewState, backend: &Backend) -> b
     else {
         return false;
     };
-    let moved = floem::reactive::Effect::untrack(|| moved_head(state)).is_some();
+    let reopen = floem::reactive::Effect::untrack(|| {
+        moved_head(state).is_some()
+            || state.item.with(|item| {
+                item.as_ref().is_some_and(|item| {
+                    let left_behind = item.pull_request().is_some_and(|pr| {
+                        state
+                            .stale_head
+                            .with(|stale| stale.as_deref() == Some(pr.head_sha.as_str()))
+                    });
+                    !left_behind
+                        && summary::is_review_checkout(item, state.forge_kind())
+                        && item
+                            .divergence()
+                            .is_some_and(|d| d.ahead.is_none_or(|a| a == 0))
+                })
+            })
+    });
     state.upstream_changed.set(false);
     state.head_moved.set(None);
-    if moved {
+    if reopen {
         let navigation_id = backend.open_item(&item_id);
         app.begin_item_review(
             state,
@@ -250,9 +266,15 @@ pub(crate) fn refresh(app: AppState, state: ReviewState, backend: &Backend) -> b
 pub(crate) fn moved_head(state: ReviewState) -> Option<String> {
     let head = state.head_moved.get()?;
     let behind = state.item.with(|item| {
-        item.as_ref()
-            .and_then(|item| item.checkout.as_ref())
-            .is_some_and(|checkout| checkout.head_sha != head)
+        item.as_ref().is_some_and(|item| {
+            let checkout_differs = item
+                .checkout
+                .as_ref()
+                .is_some_and(|checkout| checkout.head_sha != head);
+            let only_ahead_of_head = item.pull_request().is_some_and(|pr| pr.head_sha == head)
+                && item.divergence().is_some_and(|d| d.behind == Some(0));
+            checkout_differs && !only_ahead_of_head
+        })
     });
     let left_behind = state
         .stale_head

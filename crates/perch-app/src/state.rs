@@ -3200,6 +3200,9 @@ impl AppState {
                                     if head_changed {
                                         review.upstream_changed.set(false);
                                     }
+                                } else if !files_pending && head_changed && !pr.head_sha.is_empty()
+                                {
+                                    review.head_moved.set(Some(pr.head_sha.clone()));
                                 }
                                 if review
                                     .pull_request
@@ -3653,9 +3656,10 @@ impl AppState {
             } => {
                 self.reconcile_browse_with_pull_request(&pull_request, true);
                 if review.is_item(&item_id) {
+                    let files_pending = review.files_pending.with_untracked(Option::is_some);
                     // The row's checkout is not the view's until the files
                     // it is waiting on arrive.
-                    let item = if review.files_pending.with_untracked(Option::is_some) {
+                    let item = if files_pending {
                         Arc::new(perch_core::Item {
                             checkout: None,
                             ..(*item).clone()
@@ -3676,7 +3680,7 @@ impl AppState {
                         if moved {
                             review.upstream_changed.set(false);
                         }
-                    } else if moved {
+                    } else if !files_pending && moved && !pull_request.head_sha.is_empty() {
                         review.head_moved.set(Some(pull_request.head_sha.clone()));
                     }
                     review.item.set(Some(item));
@@ -9656,6 +9660,69 @@ mod tests {
             review,
         );
         assert_eq!(review.head_moved.get().as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn items_before_pull_request_updated_still_marks_head_moved_and_clears_after_rebase() {
+        let app = AppState::new();
+        let review = review_of_pull("wt", 7, "head");
+        let mut item = (*review.item.get().unwrap()).clone();
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pull_request(
+            7, "head", "open",
+        )));
+        item.checkout = Some(perch_core::ItemCheckout {
+            branch: "perch/pr-7".into(),
+            base_ref: "main".into(),
+            head_sha: "head".into(),
+            path: "/x".into(),
+            owned: true,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            source: None,
+            divergence: None,
+        });
+        review.item.set(Some(Arc::new(item.clone())));
+
+        // `install_pull_request_snapshot` always sends `Event::Items` before
+        // `Event::PullRequestUpdated`. The head move must not be lost between them.
+        let newer_pr = pull_request(7, "newer", "open");
+        let mut updated = item.clone();
+        updated.subject = Some(perch_core::ItemSubject::PullRequest(newer_pr.clone()));
+        app.apply_with_review(Event::Items(vec![updated.clone()]), review);
+        app.apply_with_review(
+            Event::PullRequestUpdated {
+                item_id: "wt".into(),
+                item: Arc::new(updated.clone()),
+                pull_request: Arc::new(newer_pr.clone()),
+                merge_attempt_id: None,
+            },
+            review,
+        );
+
+        assert_eq!(review.head_moved.get().as_deref(), Some("newer"));
+        assert_eq!(crate::review::moved_head(review).as_deref(), Some("newer"));
+
+        // Rebasing local commits onto the new head leaves the checkout ahead of
+        // `newer` with `behind == 0`: it is no longer behind the moved head.
+        let mut rebased = updated.clone();
+        let checkout = rebased.checkout.as_mut().unwrap();
+        checkout.head_sha = "rebased".into();
+        checkout.divergence = Some(perch_core::Divergence {
+            head: "rebased".into(),
+            pr_head: "newer".into(),
+            ahead: 1,
+            behind: 0,
+        });
+        app.apply_with_review(Event::Items(vec![rebased]), review);
+        assert_eq!(crate::review::moved_head(review), None);
+
+        // Catching the checkout up to `newer` clears `head_moved`.
+        let mut caught_up = updated;
+        caught_up.checkout.as_mut().unwrap().head_sha = "newer".into();
+        app.apply_with_review(Event::Items(vec![caught_up]), review);
+        assert_eq!(review.head_moved.get(), None);
+        assert_eq!(crate::review::moved_head(review), None);
     }
 
     #[test]

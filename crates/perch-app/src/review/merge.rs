@@ -2438,6 +2438,80 @@ mod tests {
         assert!(named(harness.root_id(), "merge-action:Rebasing…").is_some());
     }
 
+    /// Perch's own review checkout (`perch/pr-N`) is named after the PR rather
+    /// than its head branch, yet Update branch still replaces the disabled
+    /// merge button when the PR head isn't fetched — while never offering
+    /// Rebase if local commits were made on the review branch.
+    #[test]
+    fn a_perch_review_checkout_with_unfetched_head_offers_update_branch_and_not_rebase() {
+        use crate::backend::Command;
+
+        let root = TestRoot::new();
+        let state = review_state(MergeState::Clean, false);
+        state.item.update(|slot| {
+            let mut item = (**slot.as_ref().unwrap()).clone();
+            item.subject = Some(perch_core::ItemSubject::PullRequest(
+                (*pull_request("head-42")).clone(),
+            ));
+            let checkout = item.checkout.as_mut().unwrap();
+            checkout.branch = "perch/pr-42".into();
+            checkout.head_sha = "head-41".into();
+            checkout.owned = true;
+            checkout.source = None;
+            *slot = Some(Arc::new(item));
+        });
+        let (backend, mut commands) = Backend::recording();
+        let view = merge_section(
+            crate::state::AppState::new(),
+            state,
+            Rc::new(backend),
+            RwSignal::new(MergeMethod::Squash),
+            RwSignal::new(false),
+            RwSignal::new(None::<MergeConfirmation>),
+            MessageDraft::new(),
+            Memo::new(|_| false),
+            Memo::new(|_| false),
+            no_resolver(),
+        );
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 600.0);
+        harness.rebuild();
+        harness.paint();
+
+        assert!(named(harness.root_id(), "merge-action:Merge-unavailable").is_none());
+        let update = named(harness.root_id(), "merge-action:Update-branch")
+            .expect("Update branch in the merge box for perch/pr-42");
+        update.request_focus();
+        harness.rebuild();
+        harness.dispatch_event(key(Code::Enter));
+        harness.rebuild();
+        harness.paint();
+
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter().any(
+                |c| matches!(c, Command::UpdateBranch { item_id, rebase: false } if item_id == "item-42")
+            ),
+            "{sent:?}"
+        );
+
+        // Local commits on a Perch review branch must not offer Rebase.
+        state.update_pending.set(false);
+        state.item.update(|slot| {
+            let mut item = (**slot.as_ref().unwrap()).clone();
+            item.checkout.as_mut().unwrap().divergence = Some(perch_core::Divergence {
+                head: "head-41".into(),
+                pr_head: "head-42".into(),
+                ahead: 1,
+                behind: 1,
+            });
+            *slot = Some(Arc::new(item));
+        });
+        harness.rebuild();
+        harness.paint();
+        assert!(named(harness.root_id(), "merge-action:Update-branch").is_none());
+        assert!(named(harness.root_id(), "merge-action:Rebase").is_none());
+    }
+
     /// Conflicts go to an agent by default where one may work, held while
     /// it runs, and to GitHub when the reader picks it beside the button or
     /// no agent may work here.

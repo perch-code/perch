@@ -3095,12 +3095,14 @@ pub(crate) fn push(state: ReviewState, backend: &Backend) {
 }
 
 /// Whether Update branch can bring the worktree to its pull request: the
-/// worktree is on the pull request's branch and has nothing the pull
-/// request lacks, or the pull request's head isn't here to tell.
+/// worktree is on the pull request's branch (or is Perch's own review
+/// checkout for it) and has nothing the pull request lacks, or the pull
+/// request's head isn't here to tell.
 pub(crate) fn can_update(state: ReviewState) -> bool {
+    let forge = state.forge_kind();
     state.item.with(|item| {
         item.as_ref().is_some_and(|item| {
-            on_pull_branch(item)
+            (on_pull_branch(item) || is_review_checkout(item, forge))
                 && item
                     .divergence()
                     .is_some_and(|d| d.ahead.is_none_or(|a| a == 0))
@@ -3128,6 +3130,25 @@ fn on_pull_branch(item: &Item) -> bool {
         .as_ref()
         .zip(item.pull_request())
         .is_some_and(|(c, pr)| c.on_disk && c.branch == pr.head_ref)
+}
+
+/// Whether the item's worktree on disk is Perch's own review checkout
+/// (`perch/pr-N` or `perch/mr-N`) in its managed clone.
+pub(crate) fn is_review_checkout(item: &Item, forge: Option<perch_core::ForgeKind>) -> bool {
+    item.checkout
+        .as_ref()
+        .zip(item.pull_request())
+        .is_some_and(|(c, pr)| {
+            c.on_disk
+                && c.owned
+                && c.source.is_none()
+                && c.branch
+                    == perch_engine::backend::change_checkout_branch(
+                        forge,
+                        pr.number,
+                        Some(&c.branch),
+                    )
+        })
 }
 
 /// Fetch the pull request's head into the worktree and fast-forward to
@@ -7472,6 +7493,123 @@ pub(crate) mod tests {
         app.apply_with_review(crate::backend::Event::OpenItemRefreshed { item_id }, state);
         assert!(!state.item_refreshing.get());
         assert_eq!(state.fetched_at.get(), Some(now));
+    }
+
+    #[test]
+    fn refresh_reopens_a_perch_review_checkout_with_unfetched_head_and_offers_update_branch() {
+        let now: jiff::Timestamp = "2026-09-20T12:15:00Z".parse().unwrap();
+        let app = AppState::new();
+        app.now.set(now);
+        let (backend, mut commands) = Backend::recording();
+        let mut pull = pull_request(812);
+        pull.head_sha = "new-head".into();
+        let (mut harness, state) = pull_request_window(app, pull.clone(), backend);
+        let item_id = state.item.get_untracked().unwrap().id.clone();
+
+        app.apply_with_review(
+            crate::backend::Event::DiscussionReady {
+                item_id: item_id.clone(),
+                discussion: Arc::new(perch_core::Discussion::default()),
+                fetched_at: Some(now),
+            },
+            state,
+        );
+        open_details(&mut harness, state);
+
+        // 1. A root worktree with unpushed commits still only refreshes metadata.
+        state.item.update(|slot| {
+            let mut item = (**slot.as_ref().unwrap()).clone();
+            item.subject = Some(perch_core::ItemSubject::PullRequest(pull.clone()));
+            let checkout = item.checkout.as_mut().unwrap();
+            checkout.branch = pull.head_ref.clone();
+            checkout.owned = false;
+            checkout.source = None;
+            checkout.on_disk = true;
+            checkout.head_sha = "local-head".into();
+            checkout.divergence = Some(perch_core::Divergence {
+                head: "local-head".into(),
+                pr_head: pull.head_sha.clone(),
+                ahead: 1,
+                behind: 0,
+            });
+            *slot = Some(Arc::new(item));
+        });
+        harness.rebuild();
+        harness.paint();
+        press(&mut harness, "as of refresh");
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, crate::backend::Command::RefreshOpenItem { item_id: id } if id == &item_id)),
+            "{sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|c| matches!(c, crate::backend::Command::OpenItem { .. })),
+            "{sent:?}"
+        );
+
+        // 2. A Perch review checkout already left behind by uncommitted edits
+        //    (`stale_head == pr.head_sha`) refreshes metadata without reloading
+        //    the whole review on every Refresh.
+        state.item_refreshing.set(false);
+        state.item.update(|slot| {
+            let mut item = (**slot.as_ref().unwrap()).clone();
+            let checkout = item.checkout.as_mut().unwrap();
+            checkout.branch = "perch/pr-812".into();
+            checkout.head_sha = "old-head".into();
+            checkout.owned = true;
+            checkout.source = None;
+            checkout.on_disk = true;
+            checkout.divergence = None;
+            *slot = Some(Arc::new(item));
+        });
+        state.stale_head.set(Some(pull.head_sha.clone()));
+        harness.rebuild();
+        harness.paint();
+        press(&mut harness, "as of refresh");
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter().any(
+                |c| matches!(c, crate::backend::Command::RefreshOpenItem { item_id: id } if id == &item_id)
+            ),
+            "{sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|c| matches!(c, crate::backend::Command::OpenItem { .. })),
+            "{sent:?}"
+        );
+
+        // 3. Perch's review checkout (`perch/pr-812`) behind the PR head with
+        //    no `stale_head` or `head_moved` set (`PR head not fetched`) offers
+        //    Update branch and reopens via OpenItem on Refresh so git fetches it.
+        state.item_refreshing.set(false);
+        state.stale_head.set(None);
+        harness.rebuild();
+        harness.paint();
+
+        assert!(
+            rect(&harness, "update-branch").width() > 0.0,
+            "Update branch should be shown beside PR head not fetched for perch/pr-812"
+        );
+
+        press(&mut harness, "as of refresh");
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter().any(
+                |c| matches!(c, crate::backend::Command::OpenItem { id, .. } if id == &item_id)
+            ),
+            "{sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|c| matches!(c, crate::backend::Command::RefreshOpenItem { .. })),
+            "{sent:?}"
+        );
     }
 
     #[test]
