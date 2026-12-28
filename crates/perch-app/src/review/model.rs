@@ -1836,13 +1836,9 @@ pub struct ReviewState {
     /// footer, which each want their own, so the card keeps the resize
     /// cursor up itself for the duration.
     pub composer_resizing: RwSignal<bool>,
-    /// The composer's Comment was clicked once and the footer is asking
-    /// whether to post to the pull request; the next Enter or Post does.
-    pub composer_confirming: RwSignal<bool>,
-    /// What the confirm up is for, when `composer_confirming`: closing
-    /// the pull request, with the text as a comment when there is any,
-    /// rather than only posting the text. Read under the confirm only.
-    pub composer_closing: RwSignal<bool>,
+    /// The footer is asking whether to close or decline the item. Enter
+    /// confirms, including the current text as a comment if there is any.
+    pub composer_confirming_close: RwSignal<bool>,
     /// Why an issue closed from the composer is closed: what was last
     /// picked in the close menu, completed until then. It stays with the
     /// item, as github.com's pick stays with the page.
@@ -2297,8 +2293,7 @@ impl ReviewState {
             composer_box: RwSignal::new(None),
             composer_height: RwSignal::new(None),
             composer_resizing: RwSignal::new(false),
-            composer_confirming: RwSignal::new(false),
-            composer_closing: RwSignal::new(false),
+            composer_confirming_close: RwSignal::new(false),
             composer_close_reason: RwSignal::new(Default::default()),
             close_menu: RwSignal::new(None),
             close_duplicate_query: RwSignal::new(String::new()),
@@ -2666,7 +2661,7 @@ impl ReviewState {
             self.hovered_by.set(None);
             self.composer_focused.set(false);
             self.composer_draft.set(String::new());
-            self.composer_confirming.set(false);
+            self.composer_confirming_close.set(false);
             self.posting.set(None);
             self.composer_error.set(None);
             self.expanded.set(std::collections::HashSet::new());
@@ -6135,7 +6130,7 @@ impl ReviewState {
     ) {
         self.composer_draft.set(draft);
         // A confirm or a refusal was about the composer this replaces.
-        self.composer_confirming.set(false);
+        self.composer_confirming_close.set(false);
         self.composer_error.set(None);
         let opening = self.composer_opened.get_untracked() + 1;
         self.composer_opened.set(opening);
@@ -6360,7 +6355,7 @@ impl ReviewState {
             self.forget_composer_rows();
         });
         self.composer_draft.set(String::new());
-        self.composer_confirming.set(false);
+        self.composer_confirming_close.set(false);
         self.composer_error.set(None);
         self.close_menu.set(None);
         // The box goes with the composer and is never told it lost focus,
@@ -6387,13 +6382,11 @@ impl ReviewState {
             }
         });
         self.composer_draft.set(String::new());
-        self.composer_confirming.set(false);
+        self.composer_confirming_close.set(false);
         self.composer_error.set(None);
         self.composer_focused.set(false);
     }
 
-    /// Change where the composer's text goes. The confirm, if one was up,
-    /// was about the old destination and goes.
     /// What a composer starts on: a follow-up on its thread's last run;
     /// a new question on what was last picked on the item, else Work on
     /// a branch Perch made, which is there to be worked on, and Ask on
@@ -6449,13 +6442,14 @@ impl ReviewState {
         }
     }
 
+    /// A change of destination cancels any pending close confirmation.
     pub fn set_destination(&self, destination: Destination) {
         self.composer.update(|c| {
             if let Some(c) = c {
                 c.destination = destination;
             }
         });
-        self.composer_confirming.set(false);
+        self.composer_confirming_close.set(false);
     }
 
     /// The open composer's text is on its way to the pull request's
@@ -6497,7 +6491,7 @@ impl ReviewState {
             .composer
             .with_untracked(|c| c.as_ref().map(|c| c.opening))
             .unwrap_or_default();
-        self.composer_confirming.set(false);
+        self.composer_confirming_close.set(false);
         self.composer_error.set(None);
         self.posting.set(Some(Posting {
             token,
@@ -8829,7 +8823,7 @@ mod tests {
 
         open("a");
         state.open_composer_with(None, None, "Looks good".into(), Destination::GitHub, None);
-        state.composer_confirming.set(true);
+        state.composer_confirming_close.set(true);
 
         open("b");
         state.open_composer(Some("thread".into()), None, String::new(), opus_high());
@@ -8838,7 +8832,7 @@ mod tests {
 
         open("a");
         assert_eq!(state.composer_draft.get(), "Looks good");
-        assert!(!state.composer_confirming.get());
+        assert!(!state.composer_confirming_close.get());
         state.start_posting(1, "Looks good".into());
 
         open("b");

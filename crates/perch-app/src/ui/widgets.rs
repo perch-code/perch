@@ -1163,6 +1163,51 @@ pub fn text_button(
     })
 }
 
+/// A confirmation's question and the detail the reader needs to check.
+/// Both lines can wrap, including long repository and branch names.
+pub(crate) fn confirmation_heading(
+    glyph: impl IntoView + 'static,
+    tint: impl Ink,
+    title: &str,
+    detail: &str,
+) -> impl IntoView {
+    let icon = Container::new(glyph).style(move |s| {
+        s.size(32.0, 32.0)
+            .flex_shrink(0.0_f32)
+            .items_center()
+            .justify_center()
+            .border_radius(16.0)
+            .background(tint().with_alpha(0.09))
+    });
+    let text = Stack::vertical((
+        Label::new(title).style(|s| {
+            s.font_size(theme::TEXT_TITLE)
+                .font_weight(theme::weight_strong())
+                .color(theme::fg())
+                .text_wrap()
+        }),
+        Label::new(detail).style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .color(theme::fg_muted())
+                .text_wrap()
+        }),
+    ))
+    .style(|s| s.flex_col().gap(3.0).min_width(0.0));
+    Stack::horizontal((icon, text)).style(|s| s.items_center().gap(10.0).selectable(false))
+}
+
+/// Keep Cancel and the action together when they wrap under the question.
+pub(crate) fn confirmation_actions(
+    cancel: impl IntoView + 'static,
+    confirm: impl IntoView + 'static,
+) -> impl IntoView {
+    Stack::horizontal((cancel, confirm)).style(|s| {
+        s.gap(8.0)
+            .justify_end()
+            .flex_wrap(floem::style::FlexWrap::Wrap)
+    })
+}
+
 /// A question before a delete, on the notice colours: `question`, what
 /// goes in `what` under it, then `go`, with the trash glyph, and Cancel.
 /// A click inside goes no further. It is named `{name}-confirmation`, its

@@ -5,7 +5,7 @@
 //! the repository's issues; a pull request closes, or closes as an
 //! issue, which unfolds that form.
 //!
-//! The face asks first, on the footer's line, as Comment does. The menu
+//! The face asks for confirmation in the composer's footer. The menu
 //! is drawn over the window, as the `@` list is, so a composer low in
 //! Conversation does not cut it off; a press anywhere else, or a scroll,
 //! puts it away.
@@ -34,7 +34,10 @@ use crate::review::mention::{self, ReferenceHit};
 use crate::review::model::ReviewState;
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::{clickable, sidebar_glyph, state_glyph};
+use crate::ui::widgets::{
+    action_button, clickable, confirmation_actions, confirmation_heading, sidebar_glyph,
+    state_glyph,
+};
 
 /// The menu while it is up: the button's box in the window, which it
 /// hangs from, whether it shows the search for the issue a duplicate
@@ -69,39 +72,37 @@ const DUPLICATE_ROWS: usize = 8;
 const SEARCH_HEIGHT: f64 = 30.0;
 const HEADER_HEIGHT: f64 = 20.0;
 
+/// Keep the final action in sync with edits made while confirming.
+fn action_label(state: ReviewState) -> &'static str {
+    if !state.composer_draft.with(|d| d.trim().is_empty()) {
+        state.presentation().close_with_comment_label()
+    } else if state.issue.with(Option::is_some) {
+        "Close issue"
+    } else {
+        state.presentation().close_change_label()
+    }
+}
+
+fn issue_reason(state: ReviewState) -> Option<IssueCloseReason> {
+    state
+        .supports(perch_forge::ForgeCapabilities::ISSUE_CLOSE_REASONS)
+        .then(|| state.composer_close_reason.get())
+}
+
 /// The face: the glyph of the close it makes and what it says. Tracked.
 fn face(state: ReviewState) -> (SubjectState, String) {
-    let commented = !state.composer_draft.with(|d| d.trim().is_empty());
     if state.issue.with(Option::is_none) {
-        let label = if commented {
-            state.presentation().close_with_comment_label()
-        } else {
-            state.presentation().close_change_label()
-        };
-        return (SubjectState::PrClosed, label.to_string());
+        return (SubjectState::PrClosed, action_label(state).to_string());
     }
-    if !state.supports(perch_forge::ForgeCapabilities::ISSUE_CLOSE_REASONS) {
-        let label = if commented {
-            "Close with comment"
-        } else {
-            "Close issue"
-        };
-        return (SubjectState::IssueClosed, label.to_string());
-    }
-    match state.composer_close_reason.get() {
-        IssueCloseReason::Completed => {
-            let label = if commented {
-                "Close with comment"
-            } else {
-                "Close issue"
-            };
-            (SubjectState::IssueClosed, label.to_string())
+    match issue_reason(state) {
+        None | Some(IssueCloseReason::Completed) => {
+            (SubjectState::IssueClosed, action_label(state).to_string())
         }
-        IssueCloseReason::NotPlanned => (
+        Some(IssueCloseReason::NotPlanned) => (
             SubjectState::IssueNotPlanned,
             "Close as not planned".to_string(),
         ),
-        IssueCloseReason::Duplicate(n) => (
+        Some(IssueCloseReason::Duplicate(n)) => (
             SubjectState::IssueNotPlanned,
             format!("Close as duplicate of #{n}"),
         ),
@@ -113,8 +114,73 @@ fn ask(state: ReviewState) {
     if state.posting.with_untracked(Option::is_some) {
         return;
     }
-    state.composer_closing.set(true);
-    state.composer_confirming.set(true);
+    state.composer_confirming_close.set(true);
+}
+
+/// Name the item and the chosen reason before the repository, so a long
+/// path never hides which issue is being marked as a duplicate.
+fn question(state: ReviewState) -> String {
+    if let Some(pull) = state.pull_request.get() {
+        let action = state.presentation().close_change_label();
+        let number = perch_core::ItemKind::PullRequest.reference(state.forge_kind(), pull.number);
+        return format!("{action} {number}?");
+    }
+    let Some(issue) = state.issue.get() else {
+        return "Close this item?".to_string();
+    };
+    let number = issue.number;
+    match issue_reason(state) {
+        None => format!("Close issue #{number}?"),
+        Some(IssueCloseReason::Completed) => format!("Close issue #{number} as completed?"),
+        Some(IssueCloseReason::NotPlanned) => format!("Close issue #{number} as not planned?"),
+        Some(IssueCloseReason::Duplicate(n)) => {
+            format!("Close issue #{number} as a duplicate of #{n}?")
+        }
+    }
+}
+
+pub(super) fn confirmation(app: AppState, state: ReviewState, send: Rc<dyn Fn()>) -> impl IntoView {
+    let subject = face(state).0;
+    let color = move || icons::state_color(subject);
+    let repo = state.subject_repo();
+    let heading = confirmation_heading(
+        state_glyph(subject, color),
+        color,
+        &question(state),
+        repo.as_ref()
+            .map_or(state.forge_name(), |repo| repo.as_str()),
+    )
+    .style(|s| s.flex_basis(270.0).flex_grow(1.0_f32).min_width(0.0));
+    let cancel = action_button(
+        || "Cancel".to_string(),
+        "composer-cancel-close",
+        false,
+        || true,
+        move || {
+            state.composer_confirming_close.set(false);
+            close(state);
+        },
+    );
+    let confirm = action_button(
+        move || action_label(state).to_string(),
+        "composer-confirm-close",
+        true,
+        move || {
+            state.composer_confirming_close.get()
+                && crate::review::threads::close_offered(app, state)
+        },
+        move || send(),
+    );
+    Stack::horizontal((heading, confirmation_actions(cancel, confirm)))
+        .debug_name("composer-confirm")
+        .style(|s| {
+            s.width_full()
+                .items_center()
+                .justify_end()
+                .flex_wrap(floem::style::FlexWrap::Wrap)
+                .gap(12.0)
+                .margin_top(theme::COMPOSER_GAP)
+        })
 }
 
 /// Put the menu away, and give the composer's box the keyboard back.
@@ -156,7 +222,7 @@ pub fn split_button(app: AppState, state: ReviewState) -> impl IntoView {
         }),
     ))
     .on_event_stop(el::Click, move |_, _| {
-        state.close_menu.set(None);
+        close(state);
         ask(state);
     })
     .style(move |s| {

@@ -1167,8 +1167,8 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                         }
                         // Take back the question under the composer's box, the
                         // text staying where it is.
-                        Code::Escape if review.composer_confirming.get() => {
-                            review.composer_confirming.set(false);
+                        Code::Escape if review.composer_confirming_close.get() => {
+                            review.composer_confirming_close.set(false);
                             return EventPropagation::Stop;
                         }
                         // Close an empty composer, or one editing a draft, whose

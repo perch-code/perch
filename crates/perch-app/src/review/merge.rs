@@ -14,7 +14,9 @@ use floem::event::EventPropagation;
 use floem::peniko::Color;
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
-use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, TextInput};
+use floem::views::{
+    dyn_container, Container, Decorators, Empty, Label, PlaceholderTextClass, Stack, TextInput,
+};
 use floem::AnyView;
 use perch_core::{
     Check, CheckRunState, CheckState, Checks, CommitMessage, Item, MergeMethod, MergeMethods,
@@ -31,8 +33,8 @@ use crate::state::{AppState, Checked};
 use crate::theme;
 use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::widgets::{
-    action_button, checkbox, clickable, error_line, open_in_browser, prose_editor, sidebar_glyph,
-    state_glyph,
+    action_button, checkbox, clickable, confirmation_actions, confirmation_heading, error_line,
+    open_in_browser, prose_editor, sidebar_glyph, state_glyph,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1108,16 +1110,28 @@ fn confirmation_controls(
     pull: Arc<PullRequest>,
 ) -> impl IntoView {
     let with_message = takes_message(request.method);
-    let action = if request.auto_merge {
-        "Queue auto-merge of"
+    let number = perch_core::ItemKind::PullRequest.reference(state.forge_kind(), request.number);
+    let (action, icon, color): (_, _, fn() -> Color) = if request.auto_merge {
+        ("Enable auto-merge for", SidebarIcon::Merge, theme::merged)
+    } else if request.bypass_requirements {
+        (
+            "Bypass rules and merge",
+            SidebarIcon::Warning,
+            theme::closed,
+        )
     } else {
-        "Merge"
+        ("Merge", SidebarIcon::Merge, theme::merged)
     };
-    let summary = format!(
-        "{action} {} into {} using {}?",
-        short_sha(&request.head_sha),
-        pull.base_ref,
-        method_short(request.method),
+    let heading = confirmation_heading(
+        sidebar_glyph(icon, color),
+        color,
+        &format!("{action} {number}?"),
+        &format!(
+            "{} · {} → {}",
+            method_label(request.method),
+            short_sha(&request.head_sha),
+            pull.base_ref,
+        ),
     );
     let cancel = merge_button(
         "Cancel".to_string(),
@@ -1172,15 +1186,13 @@ fn confirmation_controls(
     let fields = if with_message {
         message_fields(state, message).into_any()
     } else {
-        Empty::new().into_any()
+        Empty::new().style(|s| s.hide()).into_any()
     };
 
     Stack::vertical((
-        Label::derived(move || summary.clone())
-            .style(|s| s.font_size(theme::TEXT_META).color(theme::fg_muted())),
+        heading,
         fields,
-        Stack::horizontal((Empty::new().style(|s| s.flex_grow(1.0_f32)), cancel, submit))
-            .style(|s| s.width_full().items_center().gap(8.0)),
+        confirmation_actions(cancel, submit).style(|s| s.width_full()),
     ))
     .style(|s| {
         s.flex_col()
@@ -1209,6 +1221,7 @@ fn message_fields(state: ReviewState, message: MessageDraft) -> impl IntoView {
                 .border_color(theme::border())
                 .border_radius(theme::RADIUS)
                 .focus(|s| s.border_color(theme::accent()))
+                .class(PlaceholderTextClass, |s| s.color(theme::fg_muted()))
         });
 
     let editor = prose_editor(

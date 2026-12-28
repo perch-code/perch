@@ -20,9 +20,7 @@ use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::style::CursorStyle;
 use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
-use perch_core::{
-    Author, CommentMessage, CommentThread, IssueCloseReason, RunRecord, RunStatus, ThreadOrigin,
-};
+use perch_core::{Author, CommentMessage, CommentThread, RunRecord, RunStatus, ThreadOrigin};
 
 pub use perch_engine::review::threads::{
     agent_backend, agent_name, model_label, model_name, run_agent_name,
@@ -41,8 +39,8 @@ use crate::state::AppState;
 use crate::theme;
 use crate::ui::menu::MenuExt;
 use crate::ui::widgets::{
-    action_button, badge, clickable, editor_box, icon_button, name_label, prose_editor,
-    sidebar_glyph, text_button, Name,
+    action_button, badge, clickable, confirmation_actions, confirmation_heading, editor_box,
+    icon_button, name_label, prose_editor, sidebar_glyph, text_button, Name,
 };
 
 /// What an agent run may do past reading, as its hover card says.
@@ -350,8 +348,7 @@ pub fn composer_view(
             let question = read_text();
             // A close needs nothing said, nor does a description, which
             // may be emptied; everything else does.
-            let closing =
-                state.composer_confirming.get_untracked() && state.composer_closing.get_untracked();
+            let closing = state.composer_confirming_close.get_untracked();
             let description = edit_kind.as_ref().is_some_and(EditKind::edits_description);
             if question.trim().is_empty() && !closing && !description {
                 return;
@@ -370,6 +367,24 @@ pub fn composer_view(
             let Some(item_id) = state.item.with(|i| i.as_ref().map(|i| i.id.clone())) else {
                 return;
             };
+            // A close can include a comment. If the item can no longer
+            // be closed, don't send the comment on its own.
+            if closing {
+                if !close_offered(app, state) {
+                    state.composer_confirming_close.set(false);
+                    return;
+                }
+                let body = question.trim().to_string();
+                let token = if state.pull_request.with_untracked(Option::is_some) {
+                    backend.close_pull_request(&item_id, &body)
+                } else {
+                    let reason = state.composer_close_reason.get_untracked();
+                    backend.close_issue(&item_id, &body, reason)
+                };
+                state.last_destination[face.index()].set(Some(composer.destination.clone()));
+                state.start_closing(token, body);
+                return;
+            }
             // A reviewer's words, edited, stay where they are, Perch's. A
             // comment on GitHub shows its new words at once and goes back
             // to GitHub with them, keeping the whitespace it opens with,
@@ -404,41 +419,14 @@ pub fn composer_view(
                 }
                 _ => {}
             }
-            // An issue comment posts at once, so it is asked about first:
-            // the footer names the pull request or issue, and the next
-            // send goes.
-            // A close was asked about when its button was clicked.
+            // Comments and replies go straight to the conversation.
             if composer.destination.is_github() && state.posts_issue_comment(&composer) {
-                if !state.composer_confirming.get_untracked() {
-                    state.composer_closing.set(false);
-                    state.composer_confirming.set(true);
-                    return;
-                }
                 let body = question.trim().to_string();
-                if closing {
-                    if !close_offered(app, state) {
-                        state.composer_closing.set(false);
-                        state.composer_confirming.set(false);
-                        return;
-                    }
-                    let token = if state.pull_request.with_untracked(Option::is_some) {
-                        backend.close_pull_request(&item_id, &body)
-                    } else {
-                        let reason = state.composer_close_reason.get_untracked();
-                        backend.close_issue(&item_id, &body, reason)
-                    };
-                    state.last_destination[face.index()].set(Some(composer.destination.clone()));
-                    state.start_closing(token, body);
-                    return;
-                }
                 let token = backend.post_issue_comment(&item_id, &body);
                 state.last_destination[face.index()].set(Some(composer.destination.clone()));
                 state.start_posting(token, body);
                 return;
             }
-            // A reply under GitHub's thread posts at once too, as
-            // github.com's Reply does, unasked: it lands where it was
-            // written.
             if composer.destination.is_github() && state.posts_reply(&composer) {
                 if let Some(thread_id) = &composer.thread_id {
                     let body = question.trim().to_string();
@@ -595,36 +583,27 @@ pub fn composer_view(
         });
     let key_tabs = tabs.clone();
     let editor = editor
-        // Cmd-Enter sends, before the editor can take it for a line. While
-        // the footer is asking whether to post, Enter alone is the yes;
-        // while the comment goes, the box is read-only and neither sends.
+        // Cmd-Enter sends. Enter alone confirms a close while the
+        // footer is asking. Neither sends while a request is in flight.
         .pre_command(move |cmd| {
             if posting_here_now() {
                 return CommandExecuted::No;
             }
-            if cmd_enter(&cmd) || (plain_enter(&cmd) && state.composer_confirming.get_untracked()) {
+            if cmd_enter(&cmd)
+                || (plain_enter(&cmd) && state.composer_confirming_close.get_untracked())
+            {
                 key_send();
                 return CommandExecuted::Yes;
             }
             CommandExecuted::No
         })
-        // The draft, for Escape and for the root key handler, neither of
-        // which can reach into the document. A change to the text is a
-        // new try, so a refusal under it goes; and there is nothing to
-        // ask about posting once the text is gone.
+        // Escape and the root key handler need the current draft. An
+        // edit also clears the error from the last attempt.
         .update(move |update| {
             if let Some(editor) = update.editor {
-                let text = editor.doc().text().to_string();
-                let empty = text.trim().is_empty();
-                state.composer_draft.set(text);
+                state.composer_draft.set(editor.doc().text().to_string());
                 if state.composer_error.with_untracked(Option::is_some) {
                     state.composer_error.set(None);
-                }
-                if empty
-                    && state.composer_confirming.get_untracked()
-                    && !state.composer_closing.get_untracked()
-                {
-                    state.composer_confirming.set(false);
                 }
             }
         })
@@ -673,8 +652,8 @@ pub fn composer_view(
                         crate::review::close_menu::back(state);
                         return floem::event::EventPropagation::Stop;
                     }
-                    if state.composer_confirming.get_untracked() {
-                        state.composer_confirming.set(false);
+                    if state.composer_confirming_close.get_untracked() {
+                        state.composer_confirming_close.set(false);
                         return floem::event::EventPropagation::Stop;
                     }
                     let editing = state
@@ -1086,24 +1065,15 @@ fn composer_error_line(state: ReviewState) -> impl IntoView {
     )
 }
 
-/// What the composer is in the middle of, for its footer: taking text,
-/// asking whether to post an issue comment, or posting one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FooterMode {
     Ready,
-    Confirming,
+    ConfirmClose,
     Posting,
 }
 
-/// The line under the box: the destination, the effort, a Work run's
-/// approvals and Send. When
-/// Comment was clicked once, the same line asks `Post to
-/// github.com/owner/repo/pull/12?` (or `.../issues/12`) with Post and
-/// Cancel, and after Close
-/// with comment it asks whether to close; while this composer's comment
-/// or close goes, it says so and offers nothing. A reviewer's message
-/// or a comment on GitHub being edited has nowhere else to go, so it has
-/// `save` alone.
+/// The destination and Send share the footer with Close when available.
+/// Only Close asks for confirmation. A pending request replaces the controls.
 fn composer_footer(
     app: AppState,
     state: ReviewState,
@@ -1155,8 +1125,8 @@ fn composer_footer(
     let mode = Memo::new(move |_| {
         if posting() {
             FooterMode::Posting
-        } else if state.composer_confirming.get() {
-            FooterMode::Confirming
+        } else if state.composer_confirming_close.get() {
+            FooterMode::ConfirmClose
         } else {
             FooterMode::Ready
         }
@@ -1182,97 +1152,9 @@ fn composer_footer(
                     .margin_top(theme::COMPOSER_GAP)
             })
             .into_any(),
-            FooterMode::Confirming => Stack::horizontal((
-                Label::derived(move || {
-                    let target = state
-                        .pull_request
-                        .with(|pull| {
-                            pull.as_ref().map(|p| {
-                                (p.repo.clone(), perch_core::ItemKind::PullRequest, p.number)
-                            })
-                        })
-                        .or_else(|| {
-                            state.issue.with(|issue| {
-                                issue.as_ref().map(|i| {
-                                    (i.repo.clone(), perch_core::ItemKind::Issue, i.number)
-                                })
-                            })
-                        })
-                        .map(|(repo, kind, number)| {
-                            app.subject_web_url(&repo, kind, number)
-                                .and_then(|s| {
-                                    s.split_once("://").map(|(_, target)| target.to_owned())
-                                })
-                                .unwrap_or_else(|| {
-                                    format!(
-                                        "{}{}",
-                                        repo.display_name(),
-                                        kind.reference(app.forge_kind_for_repo(&repo), number)
-                                    )
-                                })
-                        })
-                        .unwrap_or_else(|| state.forge_name().to_owned());
-                    // An issue says why it closes, but for completed, the
-                    // close GitHub takes a plain one for.
-                    let why = if state.issue.with(Option::is_some) {
-                        match state.composer_close_reason.get() {
-                            IssueCloseReason::Completed => String::new(),
-                            IssueCloseReason::NotPlanned => " as not planned".to_string(),
-                            IssueCloseReason::Duplicate(n) => format!(" as a duplicate of #{n}"),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let decline = declining(state);
-                    if !state.composer_closing.get() {
-                        format!("Post to {target}?")
-                    } else if state.composer_draft.with(|d| d.trim().is_empty()) {
-                        format!(
-                            "{} {target}{why}?",
-                            if decline { "Decline" } else { "Close" }
-                        )
-                    } else {
-                        format!(
-                            "Comment on and {} {target}{why}?",
-                            if decline { "decline" } else { "close" }
-                        )
-                    }
-                })
-                .style(|s| {
-                    s.font_size(theme::TEXT_META)
-                        .font_weight(theme::weight_emphasis())
-                        .color(theme::fg())
-                        .text_ellipsis()
-                        .min_width(0.0)
-                        .selectable(false)
-                })
-                .debug_name("composer-confirm"),
-                Empty::new().style(|s| s.flex_grow(1.0_f32)),
-                text_button(
-                    || "Cancel".to_string(),
-                    SidebarIcon::Close,
-                    move || state.composer_confirming.set(false),
-                )
-                .debug_name("composer-cancel-post"),
-                send_button(
-                    move || {
-                        if state.composer_closing.get() {
-                            if declining(state) { "Decline" } else { "Close" }.to_string()
-                        } else {
-                            "Post".to_string()
-                        }
-                    },
-                    send.clone(),
-                )
-                .debug_name("composer-post"),
-            ))
-            .style(|s| {
-                s.items_center()
-                    .width_full()
-                    .gap(6.0)
-                    .margin_top(theme::COMPOSER_GAP)
-            })
-            .into_any(),
+            FooterMode::ConfirmClose => {
+                crate::review::close_menu::confirmation(app, state, send.clone()).into_any()
+            }
             FooterMode::Posting => Stack::horizontal((
                 Label::derived(move || {
                     let (closing, applying, sending) = state.posting.with(|p| {
@@ -1353,9 +1235,6 @@ pub(crate) fn pull_request_close_offered(app: AppState, state: ReviewState) -> b
         && super::summary::may_change_state(app, state)
 }
 
-/// What the send does, on its button: `Send` to an agent, `Add to
-/// review` for a draft, `Comment` for an issue comment that posts at
-/// once. Tracked over the composer.
 /// Whether the open item takes Work runs: a worktree of the reader's own,
 /// or a pull request they opened, on disk, and not a past review's
 /// snapshot, which is read-only.
@@ -1560,9 +1439,6 @@ fn send_label(state: ReviewState) -> String {
 
 /// The one high-contrast action in the composer, matching Codex's dark
 /// primary controls while the model and effort remain quiet selectors.
-/// `Send` to an agent; `Add to review` when the text is bound for GitHub;
-/// `Reply` under GitHub's thread; `Comment`, then `Post`, for an issue
-/// comment.
 pub(crate) fn send_button(
     label: impl Fn() -> String + 'static,
     on_click: Rc<dyn Fn()>,
@@ -3241,13 +3117,14 @@ fn delete_confirmation(
             // Let the actions move together below the explanation in a
             // narrow pane, keeping Delete at the right edge in either case.
             Stack::horizontal((
-                delete_explanation(title, detail)
-                    .style(|s| s.flex_basis(320.0).flex_grow(1.0_f32).min_width(0.0)),
-                Stack::horizontal((cancel, delete)).style(|s| {
-                    s.gap(8.0)
-                        .justify_end()
-                        .flex_wrap(floem::style::FlexWrap::Wrap)
-                }),
+                confirmation_heading(
+                    sidebar_glyph(SidebarIcon::Trash, theme::closed),
+                    theme::closed,
+                    title,
+                    detail,
+                )
+                .style(|s| s.flex_basis(320.0).flex_grow(1.0_f32).min_width(0.0)),
+                confirmation_actions(cancel, delete),
             ))
             .debug_name("delete-thread-confirmation")
             .on_event_stop(el::Click, |_, _| {})
@@ -3270,32 +3147,6 @@ fn delete_confirmation(
     // Hidden rather than empty while nothing is asked, so it takes no
     // share of the card's gap.
     .style(move |s| s.width_full().apply_if(!asking.get(), |s| s.hide()))
-}
-
-fn delete_explanation(title: &'static str, detail: &'static str) -> impl IntoView {
-    let icon = Container::new(sidebar_glyph(SidebarIcon::Trash, theme::closed)).style(|s| {
-        s.size(32.0, 32.0)
-            .flex_shrink(0.0_f32)
-            .items_center()
-            .justify_center()
-            .border_radius(16.0)
-            .background(theme::closed().with_alpha(0.09))
-    });
-    let text = Stack::vertical((
-        Label::new(title).style(|s| {
-            s.font_size(theme::TEXT_TITLE)
-                .font_weight(theme::weight_strong())
-                .color(theme::fg())
-                .text_wrap()
-        }),
-        Label::new(detail).style(|s| {
-            s.font_size(theme::TEXT_BADGE)
-                .color(theme::fg_muted())
-                .text_wrap()
-        }),
-    ))
-    .style(|s| s.flex_col().gap(3.0).min_width(0.0));
-    Stack::horizontal((icon, text)).style(|s| s.items_center().gap(10.0))
 }
 
 /// The `...` at the end of a thread's header, and the menu under it,
@@ -5459,6 +5310,7 @@ pub fn reply_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use perch_core::IssueCloseReason;
 
     #[test]
     fn opening_and_dismissing_approval_options_grants_nothing() {
@@ -11023,7 +10875,7 @@ mod tests {
     /// In the composer over a pull request's timeline GitHub is offered
     /// and posts an issue comment: under a thread that is on GitHub it is
     /// a reply that posts at once, under one of Perch's own with no lines
-    /// it is an issue comment too, and on an issue it is not offered.
+    /// it is an issue comment too, and on an issue it posts there.
     #[test]
     fn github_is_offered_at_the_foot_of_a_pull_request_and_posts_at_once() {
         let state = state_with_pull_request();
@@ -11079,14 +10931,10 @@ mod tests {
         assert!(state.posts_issue_comment(&on_issue));
     }
 
-    /// With GitHub picked in Conversation's composer the button reads
-    /// Comment. The first send asks, naming the pull request, and Escape
-    /// takes the question back with the text intact; the next send, Enter
-    /// alone, posts. The box is still while the comment goes, a refusal
-    /// gives the text back with the reason under it, and a comment that
-    /// posted closes the composer. The next composer there is an agent's again.
+    /// Comment and the send shortcut both post on the first press.
+    /// The box is still until the answer. A refusal keeps the text for retry.
     #[test]
-    fn an_issue_comment_asks_once_posts_on_enter_and_keeps_the_text_when_refused() {
+    fn a_conversation_comment_posts_at_once_and_keeps_the_text_when_refused() {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = state_with_pull_request();
@@ -11107,37 +10955,7 @@ mod tests {
         let text_box = state.composer_box.get().expect("the box registered itself");
         assert!(harness.is_focused(text_box));
 
-        // The first send asks.
         harness.dispatch_event(enter(crate::ui::OS_MOD));
-        harness.rebuild();
-        harness.paint();
-        assert!(
-            commands.try_recv().is_err(),
-            "nothing posted before the yes"
-        );
-        assert!(state.composer_confirming.get());
-        let root_id = harness.root_id();
-        assert!(find(root_id, "Post to github.com/acme/repo/pull/42?").is_some());
-        assert!(find(root_id, "composer-post").is_some());
-        assert!(
-            find(root_id, "Label: \"Comment\"").is_none(),
-            "the send gave way to the ask"
-        );
-
-        // Escape takes it back, text and all.
-        harness.dispatch_event(escape());
-        harness.rebuild();
-        harness.paint();
-        assert!(!state.composer_confirming.get());
-        assert!(state.composer.get().is_some(), "the composer stays");
-        assert_eq!(state.composer_draft.get(), "Looks good");
-        assert!(find(harness.root_id(), "Label: \"Comment\"").is_some());
-
-        // Enter alone is the yes.
-        harness.dispatch_event(enter(crate::ui::OS_MOD));
-        harness.rebuild();
-        assert!(state.composer_confirming.get());
-        harness.dispatch_event(enter(Modifiers::empty()));
         harness.rebuild();
         harness.paint();
         let token = match commands.try_recv() {
@@ -11150,14 +10968,14 @@ mod tests {
                 assert_eq!(body, "Looks good");
                 token
             }
-            other => panic!("Enter did not post: {other:?}"),
+            other => panic!("Cmd-Enter did not post: {other:?}"),
         };
         assert_eq!(
             state.composer_draft.get(),
             "Looks good",
             "Enter did not break the line"
         );
-        assert!(!state.composer_confirming.get());
+        assert!(!state.composer_confirming_close.get());
         let posting = state.posting.get().expect("the comment is in flight");
         assert_eq!(posting.token, token);
         assert_eq!(posting.body, "Looks good");
@@ -11212,17 +11030,15 @@ mod tests {
         );
         assert!(shown(&harness, "composer-close"), "and so is the close");
 
-        // Clicking Comment asks, clicking Post posts, and this time it lands.
+        // One click retries the comment.
         click(&mut harness, "composer-send");
-        assert!(state.composer_confirming.get());
-        assert!(commands.try_recv().is_err());
-        click(&mut harness, "composer-post");
+        assert!(!state.composer_confirming_close.get());
         let token = match commands.try_recv() {
             Ok(Command::PostIssueComment { token, body, .. }) => {
                 assert_eq!(body, "Looks good");
                 token
             }
-            other => panic!("Post did not post: {other:?}"),
+            other => panic!("Comment did not post: {other:?}"),
         };
         assert!(
             state.composer_error.get().is_none(),
@@ -11278,7 +11094,7 @@ mod tests {
         harness.rebuild();
         harness.paint();
         assert!(
-            !state.composer_confirming.get(),
+            !state.composer_confirming_close.get(),
             "a reply is not asked about"
         );
         let token = match commands.try_recv() {
@@ -11361,14 +11177,12 @@ mod tests {
             commands.try_recv().is_err(),
             "nothing closed before the yes"
         );
-        assert!(state.composer_confirming.get());
-        assert!(find(
-            harness.root_id(),
-            "Comment on and close github.com/acme/repo/pull/42?"
-        )
-        .is_some());
+        assert!(state.composer_confirming_close.get());
+        assert!(shown(&harness, "Close pull request #42?"));
+        assert!(shown(&harness, "github.com/acme/repo"));
+        assert!(shown(&harness, "Close with comment"));
 
-        click(&mut harness, "composer-post");
+        click(&mut harness, "composer-confirm-close");
         let token = match commands.try_recv() {
             Ok(Command::ClosePullRequest {
                 item_id,
@@ -11457,6 +11271,11 @@ mod tests {
         assert!(find(harness.root_id(), "Label: \"Close issue\"").is_some());
         assert!(!shown(&harness, "close-ways"));
 
+        click(&mut harness, "subject-close");
+        assert!(shown(&harness, "Close issue #43 as completed?"));
+        click(&mut harness, "composer-cancel-close");
+        assert!(commands.try_recv().is_err());
+
         click(&mut harness, "subject-close-menu");
         assert!(shown(&harness, "close-ways"));
         assert!(shown(&harness, "close-as-completed"));
@@ -11481,12 +11300,8 @@ mod tests {
         assert!(commands.try_recv().is_err(), "a pick closes nothing");
         assert!(find(harness.root_id(), "Label: \"Close as not planned\"").is_some());
         click(&mut harness, "subject-close");
-        assert!(find(
-            harness.root_id(),
-            "Close github.com/acme/repo/issues/43 as not planned?"
-        )
-        .is_some());
-        click(&mut harness, "composer-post");
+        assert!(find(harness.root_id(), "Close issue #43 as not planned?").is_some());
+        click(&mut harness, "composer-confirm-close");
         let token = match commands.try_recv() {
             Ok(Command::CloseIssue {
                 item_id,
@@ -11528,12 +11343,8 @@ mod tests {
         assert!(!shown(&harness, "close-duplicate-row:50"));
         click(&mut harness, "close-duplicate-row:12");
         assert!(!shown(&harness, "close-ways"));
-        assert!(find(
-            harness.root_id(),
-            "Close github.com/acme/repo/issues/43 as a duplicate of #12?"
-        )
-        .is_some());
-        click(&mut harness, "composer-post");
+        assert!(find(harness.root_id(), "Close issue #43 as a duplicate of #12?").is_some());
+        click(&mut harness, "composer-confirm-close");
         match commands.try_recv() {
             Ok(Command::CloseIssue { reason, .. }) => {
                 assert_eq!(reason, IssueCloseReason::Duplicate(12))
@@ -11595,14 +11406,14 @@ mod tests {
 
     /// A pull request's menu has Close pull request and Close as issue…,
     /// which unfolds the form without sending anything; no reasons. The
-    /// yes under the ask reads Close.
+    /// confirmation names the pull request.
     #[test]
     fn a_pull_requests_menu_closes_it_or_closes_it_as_an_issue() {
         let root = TestRoot::new();
         let app = AppState::new();
         app.viewer.set(Some(("octocat".into(), String::new())));
         let state = state_with_pull_request();
-        state.open_composer(None, None, String::new(), sonnet_medium());
+        state.open_composer(None, None, "Superseded".into(), sonnet_medium());
         state.set_destination(Destination::GitHub);
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut harness = with_close_menu(root, app, state, Rc::new(backend), 800.0);
@@ -11623,13 +11434,74 @@ mod tests {
             .with(|d| d.get(&item_id).is_some_and(|d| d.unfolded)));
 
         click(&mut harness, "subject-close");
-        assert!(find(harness.root_id(), "Label: \"Close\"").is_some());
+        assert!(shown(&harness, "Close pull request #42?"));
 
-        // Not for a reader who may not close the pull request.
+        // If the reader loses permission, Enter cannot close or post
+        // the accompanying comment on its own.
         app.viewer.set(Some(("reader".into(), String::new())));
         harness.rebuild();
         harness.paint();
+        harness.dispatch_event(enter(Modifiers::empty()));
+        harness.rebuild();
+        assert!(!state.composer_confirming_close.get());
         assert!(!shown(&harness, "subject-close"));
+        assert_eq!(state.composer_draft.get(), "Superseded");
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_confirmation_uses_each_forges_terminology_and_item_number() {
+        use perch_core::ForgeKind;
+        use perch_forge::{ForgeAuthStatus, ForgeCapabilities, ForgeSnapshot, ForgeSummary};
+
+        for (kind, question, action) in [
+            (
+                ForgeKind::GitLab,
+                "Close merge request !42?",
+                "Close with comment",
+            ),
+            (
+                ForgeKind::BitbucketDataCenter,
+                "Decline pull request #42?",
+                "Decline with comment",
+            ),
+        ] {
+            let root = TestRoot::new();
+            let app = AppState::new();
+            let state = state_with_item().with_forges(app);
+            let mut pull = pull();
+            pull.repo = perch_core::RepoKey::new("forge.example", "acme/repo").unwrap();
+            app.apply(crate::backend::Event::Forges(
+                ForgeSnapshot::from_summaries(vec![ForgeSummary {
+                    id: perch_core::ForgeId::new("test").unwrap(),
+                    kind,
+                    host: pull.repo.host().into(),
+                    web_base_path: None,
+                    plain_http: false,
+                    capabilities: ForgeCapabilities::CHANGE_CLOSE
+                        | ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE,
+                    experimental: false,
+                    auth_status: ForgeAuthStatus::Connected {
+                        viewer: Some(pull.author_login.clone()),
+                    },
+                    viewer_identity: None,
+                }]),
+            ));
+            state.pull_request.set(Some(Arc::new(pull)));
+            state.open_composer(None, None, "Superseded".into(), sonnet_medium());
+            state.set_destination(Destination::GitHub);
+            let (backend, mut commands) = Backend::recording();
+            let mut harness = with_close_menu(root, app, state, Rc::new(backend), 480.0);
+            click(&mut harness, "subject-close");
+            assert!(shown(&harness, question));
+            assert!(shown(&harness, action));
+            assert!(commands.try_recv().is_err());
+            click(&mut harness, "composer-confirm-close");
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::ClosePullRequest { body, .. }) if body == "Superseded"
+            ));
+        }
     }
 
     /// With both closes offered, the footer keeps to the card in the
@@ -11666,6 +11538,25 @@ mod tests {
                     .iter()
                     .all(|r| (r.center().y - rects[0].center().y).abs() < 2.0));
             }
+
+            click(&mut harness, "subject-close");
+            let rect = |name| {
+                find(harness.root_id(), name)
+                    .unwrap()
+                    .get_visual_rect_no_clip()
+            };
+            let title = rect("Close pull request #42?");
+            let repo = rect("github.com/acme/repo");
+            let cancel = rect("composer-cancel-close");
+            let confirm = rect("composer-confirm-close");
+            assert!(title.y1 <= repo.y0);
+            assert!(cancel.x1 < confirm.x0 && confirm.x1 <= width);
+            assert!((cancel.center().y - confirm.center().y).abs() < 2.0);
+            if width == 480.0 {
+                assert!(repo.y1 < cancel.y0, "actions wrap under the question");
+            } else {
+                assert!(title.x1 < cancel.x0 && cancel.y0 < repo.y1);
+            }
         }
     }
 
@@ -11688,45 +11579,51 @@ mod tests {
         assert!(find(harness.root_id(), "Label: \"Close pull request\"").is_some());
 
         click(&mut harness, "subject-close");
-        assert!(find(harness.root_id(), "Close github.com/acme/repo/pull/42?").is_some());
-        click(&mut harness, "composer-post");
+        assert!(shown(&harness, "Close pull request #42?"));
+        assert!(commands.try_recv().is_err());
+        harness.dispatch_event(enter(Modifiers::empty()));
+        harness.rebuild();
         match commands.try_recv() {
             Ok(Command::ClosePullRequest { body, .. }) => assert_eq!(body, ""),
             other => panic!("Close did not close: {other:?}"),
         }
     }
 
-    /// Cancel under the ask gives the footer back, and picking a
-    /// destination while asking drops the ask, since it was about the
-    /// old one.
+    /// A cancelled close keeps the draft and restores ordinary editing.
     #[test]
-    fn cancel_and_a_new_destination_take_the_ask_back() {
+    fn escape_cancel_and_a_new_destination_cancel_the_close() {
         let root = TestRoot::new();
         let app = AppState::new();
+        app.viewer.set(Some(("octocat".into(), String::new())));
         let state = state_with_pull_request();
         state.open_composer(None, None, "Looks good".into(), sonnet_medium());
         state.set_destination(Destination::GitHub);
-        let composer = state.composer.get().unwrap();
         let (backend, mut commands) = crate::backend::Backend::recording();
-        let view = composer_view(app, state, Rc::new(backend), composer, ThreadFace::Card);
-        let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
-        harness.rebuild();
-        harness.paint();
+        let mut harness = with_close_menu(root, app, state, Rc::new(backend), 800.0);
 
-        click(&mut harness, "composer-send");
-        assert!(state.composer_confirming.get());
-        click(&mut harness, "composer-cancel-post");
-        assert!(!state.composer_confirming.get());
+        click(&mut harness, "subject-close");
+        assert!(state.composer_confirming_close.get());
+        click(&mut harness, "composer-cancel-close");
+        assert!(!state.composer_confirming_close.get());
         assert_eq!(state.composer_draft.get(), "Looks good");
-        assert!(find(harness.root_id(), "Label: \"Comment\"").is_some());
+        assert!(shown(&harness, "Label: \"Comment\""));
 
-        click(&mut harness, "composer-send");
-        assert!(state.composer_confirming.get());
+        click(&mut harness, "subject-close");
+        harness.dispatch_event(escape());
+        harness.rebuild();
+        assert!(!state.composer_confirming_close.get());
+        assert_eq!(state.composer_draft.get(), "Looks good");
+        harness.dispatch_event(enter(Modifiers::empty()));
+        harness.rebuild();
+        assert_eq!(state.composer_draft.get(), "Looks good\n");
+
+        click(&mut harness, "subject-close");
+        assert!(state.composer_confirming_close.get());
         state.set_destination(Destination::agent(sonnet_medium()));
         harness.rebuild();
         harness.paint();
-        assert!(!state.composer_confirming.get());
-        assert!(find(harness.root_id(), "Label: \"Send\"").is_some());
+        assert!(!state.composer_confirming_close.get());
+        assert!(shown(&harness, "Label: \"Send\""));
         assert!(commands.try_recv().is_err(), "nothing was posted");
     }
 
@@ -11740,7 +11637,7 @@ mod tests {
         let state = state_with_pull_request();
         state.open_composer(None, None, "Looks good".into(), sonnet_medium());
         state.set_destination(Destination::GitHub);
-        state.composer_confirming.set(true);
+        state.composer_confirming_close.set(true);
         state
             .composer_error
             .set(Some("GitHub could not post the comment: 403".into()));
@@ -11752,7 +11649,7 @@ mod tests {
             Destination::agent(sonnet_medium()),
             None,
         );
-        assert!(!state.composer_confirming.get());
+        assert!(!state.composer_confirming_close.get());
         assert!(state.composer_error.get().is_none());
 
         let composer = state.composer.get().unwrap();
@@ -11763,7 +11660,7 @@ mod tests {
         harness.paint();
         let root_id = harness.root_id();
         assert!(find(root_id, "Label: \"Send\"").is_some());
-        assert!(find(root_id, "composer-post").is_none());
+        assert!(find(root_id, "composer-confirm-close").is_none());
         assert!(find(root_id, "composer-error").is_none());
         harness.dispatch_event(enter(Modifiers::empty()));
         harness.rebuild();
@@ -11810,25 +11707,19 @@ mod tests {
         assert_eq!(state.composer_draft.get(), "A third");
     }
 
-    /// With the ask up, emptying the box takes the ask down: there is no
-    /// comment left to post.
     #[test]
-    fn emptying_the_box_takes_the_ask_back() {
+    fn emptying_the_draft_updates_the_close_and_cannot_post_an_empty_comment() {
         let root = TestRoot::new();
         let app = AppState::new();
+        app.viewer.set(Some(("octocat".into(), String::new())));
         let state = state_with_pull_request();
         state.open_composer(None, None, "x".into(), sonnet_medium());
         state.set_destination(Destination::GitHub);
-        let composer = state.composer.get().unwrap();
-        let (backend, _commands) = crate::backend::Backend::recording();
-        let view = composer_view(app, state, Rc::new(backend), composer, ThreadFace::Card);
-        let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
-        harness.rebuild();
-        harness.paint();
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        let mut harness = with_close_menu(root, app, state, Rc::new(backend), 800.0);
 
-        harness.dispatch_event(enter(crate::ui::OS_MOD));
-        harness.rebuild();
-        assert!(state.composer_confirming.get());
+        click(&mut harness, "subject-close");
+        assert!(shown(&harness, "Close with comment"));
         harness.dispatch_event(key(
             Key::Named(NamedKey::Backspace),
             Code::Backspace,
@@ -11837,8 +11728,14 @@ mod tests {
         harness.rebuild();
         harness.paint();
         assert_eq!(state.composer_draft.get(), "");
-        assert!(!state.composer_confirming.get());
-        assert!(find(harness.root_id(), "Label: \"Comment\"").is_some());
+        assert!(state.composer_confirming_close.get());
+        assert!(shown(&harness, "Label: \"Close pull request\""));
+        click(&mut harness, "composer-cancel-close");
+        click(&mut harness, "composer-send");
+        harness.dispatch_event(enter(crate::ui::OS_MOD));
+        harness.rebuild();
+        assert!(!state.composer_confirming_close.get());
+        assert!(commands.try_recv().is_err());
     }
 
     /// The lines wrap inside the box's padding, and the box's border takes

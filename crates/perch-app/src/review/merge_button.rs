@@ -775,6 +775,8 @@ mod tests {
         // The box's own merge asks to be confirmed, with the commit's
         // title and message to edit.
         click(&mut harness, "merge-action:Squash-and-merge");
+        assert!(label(&harness, "Merge #812?"));
+        assert!(label(&harness, "Squash and merge · h → main"));
         assert!(named(harness.root_id(), "merge-action:Confirm-merge").is_some());
         assert!(named(harness.root_id(), "merge-commit-title").is_some());
 

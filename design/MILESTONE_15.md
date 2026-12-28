@@ -229,13 +229,11 @@ available again, lists a draft whose commit is not the head with
 ### Issue comments
 
 The composer at the foot of the conversation pane offers GitHub as a
-destination too. Sending posts at once through a new `create_issue_comment`,
-`POST /issues/{n}/comments`, with a confirm in the composer's own
-footer, `Post to github.com/owner/repo/pull/12?`, that one click or
-Enter accepts. There is no draft. The message shows as pending, with the
-send button disabled, until the answer arrives, then as the reader's
-comment with the returned id. On failure the text is back in the
-composer with the error under it.
+destination too. Clicking `Comment` or using the send shortcut posts at
+once through `create_issue_comment` (`POST /issues/{n}/comments`).
+The footer shows `Posting…` until GitHub responds. On success the
+comment appears with the reader's name and the returned id. On failure
+the composer keeps the text and shows the error underneath.
 
 A reply to an issue comment or a review summary goes the same way, since
 GitHub has no threads there: it posts as a new issue comment, and Perch
@@ -346,8 +344,8 @@ reply, one for an issue comment.
 4. The client's `comments` array and `reply_to_review_comment`. The
    form lists drafts, the count on the button, `Discard all`. Submission,
    reconciliation, the stale-commit note. Commit.
-5. `create_issue_comment`, the conversation pane's GitHub destination,
-   the confirm, the pending state. Commit.
+5. `create_issue_comment`, the conversation pane's GitHub destination
+   and the pending state. Commit.
 6. `Post to GitHub` on agent and finding messages. Commit.
 7. README: a Posting section saying what posts when, that drafts are
    local and github.com does not show them, and that agent answers never
@@ -376,7 +374,7 @@ Against a pull request with review comments from someone else:
   Change a word, send. A draft. Claude's message is unchanged.
 - Ask Claude about the pull request at the foot of the conversation.
   Hover its answer, `Post to GitHub`. The composer holds its text and
-  the send reads `Comment`. Send, confirm: an issue comment, and
+  the send reads `Comment`. Click it once to post an issue comment.
   Claude's message is unchanged.
 - Open Submit review. Both drafts are listed with their locations.
   Pick `Comment`, submit. The pills go; each comment keeps the reader's
@@ -390,11 +388,10 @@ Against a pull request with review comments from someone else:
   commit it was written on.
 - Go offline. Write a draft. It saves. Open Submit review: unavailable.
   Come back online: available, the draft listed.
-- At the foot of the conversation, pick GitHub, type, `Comment`. The
-  confirm names the pull request. Accept. The message reads pending
-  for a moment, then it is a comment with the reader's avatar. Refresh
-  github.com: it is there. Pick Claude instead and send: an agent
-  thread, as today, private.
+- At the foot of the conversation, pick GitHub, type a message and click
+  `Comment`. The footer reads `Posting…` for a moment, then the comment
+  appears with the reader's avatar. Refresh github.com to see it there.
+  Pick Claude and send another message. The agent thread stays private.
 - Reply under an issue comment with GitHub picked. It posts as a new
   issue comment, not threaded.
 - Every message to an agent, in every thread, is inset in a thread with
@@ -424,8 +421,8 @@ Against a pull request with review comments from someone else:
 - Do not mark an agent's message as the source of a draft, or draw a
   draft differently because it started as one. Once the reader sends
   it, it is theirs.
-- Do not confirm a draft. Confirm an issue comment, which posts, and the
-  review, which the form already does.
+- Skip confirmation when saving a draft or posting an issue comment.
+  The review form confirms submission of the review.
 - Do not send an agent message to GitHub because the destination was
   GitHub last time in another thread. The default is per follow-up
   first and remembered per face second.
