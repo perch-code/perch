@@ -363,11 +363,49 @@ fn source_workspace() -> Option<std::path::PathBuf> {
 /// Default log filter when `RUST_LOG` is unset. `usvg` logs `warn` for
 /// benign quirks in third-party SVGs (such as zero-width `<rect>`s in
 /// shields.io badges and quirks in reviewed `.svg` files), so silence its
-/// warnings while still letting `RUST_LOG` opt back in.
+/// warnings by default even when `RUST_LOG` sets a broad level, while still
+/// letting an explicit `usvg=...` directive opt back in.
 const DEFAULT_LOG_FILTER: &str = "perch=info,usvg=error,warn";
 
-fn default_log_filter() -> tracing_subscriber::EnvFilter {
-    tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    let raw = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
+    log_filter_from(raw.as_deref())
+}
+
+fn log_filter_from(raw: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let Some(raw) = raw else {
+        return tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER);
+    };
+    let Ok(filter) = tracing_subscriber::EnvFilter::try_new(raw) else {
+        return tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER);
+    };
+    if !enables_default_warn(&filter) {
+        return filter;
+    }
+    tracing_subscriber::EnvFilter::try_new(format!("usvg=error,{raw}")).unwrap_or(filter)
+}
+
+/// Whether `filter` has a targetless default directive at `WARN` or more
+/// verbose (`warn`, `info`, `debug`, `trace`), which would otherwise turn
+/// `usvg`'s parser warnings back on under `RUST_LOG`.
+fn enables_default_warn(filter: &tracing_subscriber::EnvFilter) -> bool {
+    let formatted = filter.to_string();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (i, ch) in formatted.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if matches!(&formatted[start..i], "warn" | "info" | "debug" | "trace") {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    matches!(&formatted[start..], "warn" | "info" | "debug" | "trace")
 }
 
 /// The log goes to stderr, for a terminal launch, and to a file a day in
@@ -375,24 +413,18 @@ fn default_log_filter() -> tracing_subscriber::EnvFilter {
 fn init_logging() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    use tracing_subscriber::Layer;
 
-    let filter = || {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| default_log_filter())
-    };
+    let filter = log_filter();
     // stderr, so logs are not held in a block-buffered stdout when the
     // app is launched with its output redirected to a file.
-    let stderr = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_filter(filter());
+    let stderr = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     let file = log_file::appender(&log_file::dir()).ok().map(|file| {
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_writer(file)
-            .with_filter(filter())
     });
     tracing_subscriber::registry()
+        .with(filter)
         .with(stderr)
         .with(file)
         .init();
@@ -401,7 +433,7 @@ fn init_logging() {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_log_filter, own_engine, ENGINES};
+    use super::{log_filter_from, own_engine, ENGINES};
 
     /// Every engine the build put in the app is one the app can name: a
     /// platform Perch knows, once, under a whole SHA-256.
@@ -423,12 +455,11 @@ mod tests {
     }
 
     #[test]
-    fn default_log_filter_silences_usvg_parser_warnings_without_hiding_app_logs() {
+    fn log_filter_silences_usvg_parser_warnings_across_default_and_rust_log() {
         use std::io;
         use std::sync::{Arc, Mutex};
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
-        use tracing_subscriber::Layer;
 
         #[derive(Clone, Default)]
         struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -455,33 +486,115 @@ mod tests {
             <rect x="0" width="99" height="20" fill="#555555"/>
         </svg>"##;
 
-        let capture = |filter: tracing_subscriber::EnvFilter| -> String {
-            let buf = Capture::default();
-            let layer = tracing_subscriber::fmt::layer()
+        let capture_both = |filter: tracing_subscriber::EnvFilter| -> (String, String) {
+            let stderr_buf = Capture::default();
+            let file_buf = Capture::default();
+            let stderr = tracing_subscriber::fmt::layer()
+                .without_time()
                 .with_ansi(false)
-                .with_writer(buf.clone())
-                .with_filter(filter);
-            let _guard = tracing_subscriber::registry().with(layer).set_default();
+                .with_writer(stderr_buf.clone());
+            let file = Some(
+                tracing_subscriber::fmt::layer()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(file_buf.clone()),
+            );
+            let _guard = tracing_subscriber::registry()
+                .with(filter)
+                .with(stderr)
+                .with(file)
+                .set_default();
             assert!(
                 crate::review::images::decode(badge, "https://img.shields.io/badge/x").is_some()
             );
+            tracing::error!(target: "usvg::parser::shapes", "usvg error stays when enabled");
             tracing::info!(target: "perch", "perch info stays");
             tracing::warn!(target: "other_crate", "other warn stays");
             tracing::info!(target: "other_crate", "other info stays hidden");
-            let bytes = buf.0.lock().unwrap().clone();
-            String::from_utf8(bytes).unwrap()
+            let to_str = |buf: Capture| String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            (to_str(stderr_buf), to_str(file_buf))
         };
 
-        let noisy = capture(tracing_subscriber::EnvFilter::new("perch=info,warn"));
+        let (noisy, _) = capture_both(tracing_subscriber::EnvFilter::new("perch=info,warn"));
         assert!(
-            noisy.contains("usvg::parser::shapes"),
+            noisy.contains("usvg::parser::shapes: Rect '' has an invalid 'width' value"),
             "expected usvg warning: {noisy}"
         );
 
-        let output = capture(default_log_filter());
-        assert!(!output.contains("usvg::"), "usvg warning leaked: {output}");
-        assert!(output.contains("perch info stays"), "{output}");
-        assert!(output.contains("other warn stays"), "{output}");
-        assert!(!output.contains("other info stays hidden"), "{output}");
+        // Default (RUST_LOG unset) and broad RUST_LOG directives silence usvg warnings
+        // on both layers while preserving usvg errors and non-usvg logs.
+        for raw in [
+            None,
+            Some("warn"),
+            Some("info"),
+            Some("INFO"),
+            Some("perch=info,warn"),
+            Some("perch=debug,warn"),
+            Some("invalid[directive"),
+        ] {
+            let (stderr, file) = capture_both(log_filter_from(raw));
+            assert_eq!(stderr, file, "raw={raw:?}");
+            assert!(
+                !stderr.contains("Rect '' has an invalid 'width' value"),
+                "usvg warning leaked for raw={raw:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains("usvg error stays when enabled"),
+                "usvg error lost for raw={raw:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains("other warn stays"),
+                "other warn lost for raw={raw:?}: {stderr}"
+            );
+            if matches!(
+                raw,
+                None | Some("info")
+                    | Some("INFO")
+                    | Some("perch=info,warn")
+                    | Some("perch=debug,warn")
+                    | Some("invalid[directive")
+            ) {
+                assert!(
+                    stderr.contains("perch info stays"),
+                    "perch info lost for raw={raw:?}: {stderr}"
+                );
+            }
+            if matches!(
+                raw,
+                None | Some("warn")
+                    | Some("perch=info,warn")
+                    | Some("perch=debug,warn")
+                    | Some("invalid[directive")
+            ) {
+                assert!(
+                    !stderr.contains("other info stays hidden"),
+                    "other info leaked for raw={raw:?}: {stderr}"
+                );
+            }
+        }
+
+        // Explicit usvg directives in RUST_LOG opt back in.
+        for raw in [
+            "usvg=warn",
+            "info,usvg=warn",
+            "usvg=warn,warn",
+            "warn,usvg::parser::shapes=warn",
+            "warn,usvg",
+        ] {
+            let (stderr, _) = capture_both(log_filter_from(Some(raw)));
+            assert!(
+                stderr.contains("Rect '' has an invalid 'width' value"),
+                "explicit opt-in failed for raw={raw:?}: {stderr}"
+            );
+        }
+
+        // Filters that do not enable default WARN never have usvg=error turned on.
+        for raw in ["", "off", "perch=debug", "warn,off", "warn,usvg=off"] {
+            let (stderr, _) = capture_both(log_filter_from(Some(raw)));
+            assert!(
+                !stderr.contains("usvg::"),
+                "usvg should stay off for raw={raw:?}: {stderr}"
+            );
+        }
     }
 }
