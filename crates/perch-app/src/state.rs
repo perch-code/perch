@@ -3589,14 +3589,7 @@ impl AppState {
                     status_generation >= review.pull_request_status_generation.get_untracked();
                 if review.is_item(&item_id) && is_current_subject && is_current_generation {
                     review.pull_request_status_generation.set(status_generation);
-                    // Reading before the overview goes: nothing here is
-                    // batched, so the other way round there is a moment
-                    // with no overview and nothing being read, in which
-                    // what is kept while reading (the bar's Merge, the
-                    // summary's status glyphs) lets go and its popover shuts.
-                    review.pull_request_overview_loading.set(true);
-                    review.pull_request_overview.set(None);
-                    review.pull_request_overview_error.set(None);
+                    review.clear_pull_request_overview(true);
                 }
             }
             Event::PullRequestOverviewReady {
@@ -3701,13 +3694,9 @@ impl AppState {
                     // or checks changed without the head moving. Never leave
                     // the old live authorization snapshot enabled while its
                     // replacement is being fetched.
-                    // Reading first, as for PullRequestOverviewLoading, so
-                    // what is kept while reading holds through the swap.
-                    review
-                        .pull_request_overview_loading
-                        .set(pull_request.is_open() && !review.offline.get_untracked());
-                    review.pull_request_overview.set(None);
-                    review.pull_request_overview_error.set(None);
+                    review.clear_pull_request_overview(
+                        pull_request.is_open() && !review.offline.get_untracked(),
+                    );
                 }
             }
             Event::PullRequestMergeStarted {

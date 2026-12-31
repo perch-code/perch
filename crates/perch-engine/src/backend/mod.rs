@@ -3070,24 +3070,31 @@ struct PullRequestStatusRequests {
 
 impl PullRequestStatusRequests {
     fn begin(&self, item_id: &str) -> u64 {
-        let Ok(mut latest) = self.latest.lock() else {
-            return 0;
-        };
-        let generation = latest
-            .get(item_id)
-            .copied()
-            .unwrap_or_default()
-            .saturating_add(1);
-        latest.insert(item_id.to_string(), generation);
-        generation
+        self.advance(item_id, None).unwrap_or_default()
     }
 
-    fn is_current(&self, item_id: &str, generation: u64) -> bool {
+    /// A background read advances only when the status it started from
+    /// is still current. Check and increment under the same lock.
+    fn advance(&self, item_id: &str, expected: Option<u64>) -> Option<u64> {
+        let mut latest = self.latest.lock().ok()?;
+        let generation = latest.entry(item_id.to_string()).or_default();
+        if expected.is_some_and(|seen| seen != *generation) {
+            return None;
+        }
+        *generation = generation.saturating_add(1);
+        Some(*generation)
+    }
+
+    fn current(&self, item_id: &str) -> u64 {
         self.latest
             .lock()
             .ok()
             .and_then(|latest| latest.get(item_id).copied())
-            == Some(generation)
+            .unwrap_or_default()
+    }
+
+    fn is_current(&self, item_id: &str, generation: u64) -> bool {
+        generation != 0 && self.current(item_id) == generation
     }
 }
 
@@ -11123,6 +11130,20 @@ impl Ctx {
             .is_some_and(|g| g.as_ref().is_some_and(|c| c.item_id == item_id))
     }
 
+    /// Whether this window still shows the same pull request at this head.
+    fn shows_pull_request(&self, item_id: &str, pr: &PullRequest) -> bool {
+        self.slot.lock().ok().is_some_and(|slot| {
+            slot.as_ref()
+                .filter(|open| open.item_id == item_id)
+                .and_then(|open| open.pull_request.as_ref())
+                .is_some_and(|current| {
+                    current.repo == pr.repo
+                        && current.number == pr.number
+                        && current.head_sha == pr.head_sha
+                })
+        })
+    }
+
     /// Hold one item's lifecycle. A subject, when needed, is locked first.
     /// The pull request takeover takes two item locks in ID order.
     async fn lock_item(&self, item_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -14111,8 +14132,6 @@ async fn fetch_checks_after_with_delays(
     replaced_head: Option<&str>,
     delays: &[Duration],
 ) -> bool {
-    let view = ctx.view_for(item_id);
-    let ctx = &view;
     let head = pr.head_sha.as_str();
     let reader = ForgeReader::new(ctx, &pr.repo, ItemKind::PullRequest, pr.number);
     let stale_before_push = replaced_head.filter(|old| *old != head);
@@ -14148,6 +14167,10 @@ async fn fetch_checks_after_with_delays(
             return false;
         }
     };
+    // The window that began the read may have left the item while
+    // another window still waits for the result.
+    let view = ctx.view_for(item_id);
+    let ctx = &view;
     match result {
         Ok(overview) if overview.head_sha == head => {
             publish_pull_request_overview(ctx, item_id, pr, status_generation, overview);
@@ -15558,7 +15581,7 @@ async fn assignable_users(ctx: &Ctx, repo: &RepoKey, number: u64, kind: Option<I
 /// will not take without refusing, so a login missing from the answer is
 /// a notice too. One change at a time, as the Assign menu sends several.
 async fn set_assigned(ctx: &Ctx, item_id: &str, login: &str, assign: bool) {
-    let _one_at_a_time = ctx.assignments.lock().await;
+    let one_at_a_time = ctx.assignments.lock().await;
     let Some(item) = ctx.item(item_id) else {
         return;
     };
@@ -15619,7 +15642,10 @@ async fn set_assigned(ctx: &Ctx, item_id: &str, login: &str, assign: bool) {
                 pr.updated_at
                     .map_or(assigned.updated_at, |at| at.max(assigned.updated_at)),
             );
-            install_pull_request_snapshot(ctx, item_id, pr, None);
+            if install_pull_request_snapshot(ctx, item_id, pr, None).is_some() {
+                drop(one_at_a_time);
+                refresh_open_overview(ctx, item_id).await;
+            }
         }
         None => {}
     }
@@ -15792,7 +15818,7 @@ async fn requestable_reviewers(ctx: &Ctx, repo: &RepoKey, number: u64) {
 /// their request, and put GitHub's answer in the item. One change at a
 /// time, as the Request menu sends several.
 async fn set_requested_reviewer(ctx: &Ctx, item_id: &str, login: &str, request: bool) {
-    let _one_at_a_time = ctx.reviewer_requests.lock().await;
+    let one_at_a_time = ctx.reviewer_requests.lock().await;
     let Some(item) = ctx.item(item_id) else {
         return;
     };
@@ -15860,7 +15886,10 @@ async fn set_requested_reviewer(ctx: &Ctx, item_id: &str, login: &str, request: 
         if let Some(updated_at) = requested.updated_at {
             pr.updated_at = Some(pr.updated_at.map_or(updated_at, |at| at.max(updated_at)));
         }
-        install_pull_request_snapshot(ctx, item_id, pr, None);
+        if install_pull_request_snapshot(ctx, item_id, pr, None).is_some() {
+            drop(one_at_a_time);
+            refresh_open_overview(ctx, item_id).await;
+        }
     }
 }
 
@@ -16414,6 +16443,8 @@ fn push_new_comment(
 /// Read the open pull request's checks and merge status again, as an open
 /// does, under a status generation of its own.
 async fn refresh_open_overview(ctx: &Ctx, item_id: &str) {
+    let view = ctx.view_for(item_id);
+    let ctx = &view;
     let pull_request = ctx.slot.lock().ok().and_then(|slot| {
         slot.as_ref()
             .filter(|open| open.item_id == item_id)
@@ -17201,7 +17232,9 @@ async fn show_posted_comment(
 /// answer and a merge state from before it.
 async fn set_draft(ctx: &Ctx, item_id: &str, draft: bool) {
     if change_draft(ctx, item_id, draft).await {
-        refresh_open_item(ctx, item_id).await;
+        // A refresh already in progress may have delivered its status
+        // before the draft changed. This read must run even then.
+        refresh_open_item_inner(&ctx.view_for(item_id), item_id).await;
     }
     if ctx.is_open(item_id) {
         let _ = ctx.events.send(Event::DraftSet {
@@ -17537,8 +17570,9 @@ async fn change_state_on_github(
                 reopened
             });
             ctx.forget_item_reads(item_id);
-            let installed = install_pull_request_snapshot(ctx, item_id, reopened, None);
-            refetch_closed_discussion(ctx, item_id, installed).await;
+            if let Some((_, pr)) = install_pull_request_snapshot(ctx, item_id, reopened, None) {
+                refresh_open_pull_details(ctx, item_id, &pr, None, &[]).await;
+            }
             Ok(format!(
                 "Reopened {}{}",
                 pull.repo.display_name(),
@@ -18064,6 +18098,8 @@ fn validate_merge_attempt(
 
 /// Keep the durable row, open backend slot, sidebar and review signals on the
 /// same REST snapshot. A concurrently stored newer snapshot always wins.
+/// For an open pull request the update clears live merge permissions, so
+/// the caller must follow it with an overview read.
 fn install_pull_request_snapshot(
     ctx: &Ctx,
     item_id: &str,
@@ -20030,7 +20066,8 @@ async fn refresh_open_item_outcome(ctx: &Ctx, item_id: &str) -> RefreshOutcome {
     if let Ok(mut s) = ctx.refreshing.lock() {
         s.remove(item_id);
     };
-    if ctx.is_open(item_id) {
+    // Another window may have joined this refresh before this one left.
+    if ctx.is_open_anywhere(item_id) {
         let _ = ctx.events.send(Event::OpenItemRefreshed {
             item_id: item_id.to_string(),
         });
@@ -20057,6 +20094,9 @@ async fn refresh_open_item_inner_outcome(ctx: &Ctx, item_id: &str) -> RefreshOut
     if let Some(pr) = pull_request {
         // Read the snapshot first so checks are requested for its current head.
         let Some(source) = ForgeReader::new(ctx, &pr.repo, ItemKind::PullRequest, pr.number) else {
+            // Settle the merge status even if the connection was removed
+            // between a change to the pull request and its refresh.
+            refresh_open_overview(ctx, item_id).await;
             return RefreshOutcome {
                 answered: false,
                 discussion_fetched: false,
@@ -20113,17 +20153,7 @@ async fn refresh_open_pull_details(
 ) -> bool {
     let view = ctx.view_for(item_id);
     let ctx = &view;
-    let still_current = ctx.slot.lock().ok().is_some_and(|slot| {
-        slot.as_ref()
-            .filter(|open| open.item_id == item_id)
-            .and_then(|open| open.pull_request.as_ref())
-            .is_some_and(|current| {
-                current.repo == pr.repo
-                    && current.number == pr.number
-                    && current.head_sha == pr.head_sha
-            })
-    });
-    if !still_current {
+    if !ctx.shows_pull_request(item_id, pr) {
         return false;
     }
     let status_generation = begin_pull_request_status(ctx, item_id, pr);
@@ -22780,6 +22810,9 @@ fn refetch_opened_pull_request<'a>(
     Box::pin(async move {
         let Some(reader) = ForgeReader::new(ctx, &shown.repo, ItemKind::PullRequest, shown.number)
         else {
+            // The connection disappeared after the kept item opened.
+            // Settle its pending status through the usual failure event.
+            refresh_open_overview(ctx, item_id).await;
             return;
         };
         let pr = match reader.pull().await {
@@ -22837,19 +22870,7 @@ fn refetch_opened_pull_request<'a>(
                 shown
             }
         };
-        if !ctx.is_open(item_id) {
-            return;
-        }
-        let status_generation = begin_pull_request_status(ctx, item_id, &pr);
-        // Begun once nothing can turn back, so a read under way is not
-        // turned away for one that never happens. A snapshot read sent
-        // before a change is not taken as current by the discussion: the
-        // change forgets it, sent or not.
-        let discussion_generation = ctx.discussion_requests.begin(item_id);
-        tokio::join!(
-            fetch_discussion(ctx, item_id, &pr, discussion_generation),
-            fetch_checks(ctx, item_id, &pr, status_generation),
-        );
+        refresh_open_pull_details(ctx, item_id, &pr, None, &[]).await;
     })
 }
 
@@ -32236,6 +32257,12 @@ mod tests {
         assert!(requests.is_current("first", second));
         assert!(requests.is_current("other", other));
         assert!(!requests.is_current("missing", 1));
+
+        // A watch that started before the second read cannot overtake it.
+        assert_eq!(requests.advance("first", Some(first)), None);
+        assert!(requests.is_current("first", second));
+        assert_eq!(requests.advance("first", Some(second)), Some(3));
+        assert!(!requests.is_current("first", second));
     }
 
     #[test]
@@ -41286,6 +41313,9 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
                 ("DELETE", "/repos/a/b/issues/9/assignees") => ("200 OK", answer(9, &[])),
                 // Nobody GitHub will assign: the issue as it was.
                 ("POST", "/repos/a/b/issues/9/assignees") => ("201 Created", answer(9, &[])),
+                ("POST", "/graphql") if body.contains("query PullRequestOverview") => {
+                    ("200 OK", FAILING_RUN.replace("h7", "h9"))
+                }
                 _ => ("404 Not Found", "{}".to_string()),
             }
         });
@@ -41330,6 +41360,9 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
             events.iter().any(|e| matches!(e, Event::PullRequestUpdated { pull_request, .. } if pull_request.assignees.is_empty())),
             "{events:?}"
         );
+        assert!(events.iter().any(|e| matches!(
+            e, Event::PullRequestOverviewReady { number: 9, overview, .. } if overview.head_sha == "h9"
+        )));
 
         set_assigned(&ctx, &pull.id, "stranger", true).await;
         assert_eq!(notices(&received), ["GitHub did not assign stranger"]);
@@ -41384,6 +41417,9 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
                 ("DELETE", "/repos/a/b/pulls/9/requested_reviewers") => ("200 OK", answer(&[])),
                 // Someone GitHub will not request: the PR as it was.
                 ("POST", "/repos/a/b/pulls/9/requested_reviewers") => ("201 Created", answer(&[])),
+                ("POST", "/graphql") if body.contains("query PullRequestOverview") => {
+                    ("200 OK", FAILING_RUN.replace("h7", "h9"))
+                }
                 _ => ("404 Not Found", "{}".to_string()),
             }
         });
@@ -41414,6 +41450,9 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
             )),
             "{events:?}"
         );
+        assert!(events.iter().any(|e| matches!(
+            e, Event::PullRequestOverviewReady { number: 9, overview, .. } if overview.head_sha == "h9"
+        )));
         assert!(
             !events.iter().any(|e| matches!(e, Event::Notice(_))),
             "{events:?}"
@@ -41671,6 +41710,9 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
         let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refusing = refuse.clone();
         let (base, _) = serve_by_body(move |method, path, _, body| match (method, path) {
+            ("POST", "/graphql") if body.contains("query PullRequestOverview") => {
+                ("200 OK", FAILING_RUN.replace("h7", "h9"))
+            }
             ("POST", "/graphql") if body.contains("pullRequest(number") => (
                 "200 OK",
                 r#"{"data":{"repository":{"pullRequest":{"id":"PR_9","isDraft":true}}}}"#
@@ -41716,6 +41758,9 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
         );
 
         refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+        // A refresh that already read the old status is still fetching
+        // the discussion when the reader marks the pull request ready.
+        ctx.refreshing.lock().unwrap().insert(pull.id.clone());
         set_draft(&ctx, &pull.id, false).await;
         assert!(!ctx.item(&pull.id).unwrap().pull_request().unwrap().draft);
         let events: Vec<Event> = received.try_iter().collect();
@@ -41726,6 +41771,9 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
             )),
             "{events:?}"
         );
+        assert!(events.iter().any(|e| matches!(
+            e, Event::PullRequestOverviewReady { number: 9, overview, .. } if overview.head_sha == "h9"
+        )));
         assert!(
             matches!(events.last(), Some(Event::DraftSet { .. })),
             "{events:?}"
@@ -41909,6 +41957,34 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
             ),
             "{events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn reopening_a_pull_request_refreshes_its_merge_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _) = serve_by_body(|method, path, _, body| match (method, path) {
+            ("PATCH", "/repos/a/b/pulls/7") => ("200 OK", opened_pull(7, "h7", "open")),
+            ("POST", "/graphql") if body.contains("query PullRequestOverview") => {
+                ("200 OK", FAILING_RUN.to_string())
+            }
+            _ => ("404 Not Found", "{}".to_string()),
+        });
+        let (ctx, events) = ctx(dir.path(), &base, &[]);
+        let mut pr = pull_request(7);
+        pr.state = "closed".into();
+        let item = store_pull_snapshot(&ctx, pr);
+        open_in_slot(&ctx, &item);
+
+        change_state(&ctx, &item.id, StateChange::Reopen).await;
+        assert!(ctx
+            .item(&item.id)
+            .unwrap()
+            .pull_request()
+            .unwrap()
+            .is_open());
+        assert!(events.try_iter().any(|e| matches!(
+            e, Event::PullRequestOverviewReady { number: 7, overview, .. } if overview.head_sha == "h7"
+        )));
     }
 
     /// The state pill closes an issue and reopens it, each time keeping
@@ -44678,6 +44754,76 @@ echo '{"id":100,"result":{"stopReason":"end_turn"}}'
         ));
         assert_eq!(items_sent(&received), 0);
         assert_eq!(paths.lock().unwrap().as_slice(), ["/graphql"]);
+    }
+
+    #[tokio::test]
+    async fn merge_status_reaches_the_window_still_showing_the_pull_request() {
+        for (kept, leave_during) in [
+            (true, "/repos/a/b/pulls/7"),
+            (true, "/graphql"),
+            (false, "/graphql"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = View::new(1);
+            let second = View::new(2);
+            let leaving = first.slot.clone();
+            let (base, _) = serve_by_body(move |_, path, _, body| {
+                let answer = match path {
+                    "/repos/a/b/pulls/7" => opened_pull(7, "h7", "open"),
+                    "/graphql" if body.contains("query PullRequestOverview") => FAILING_RUN.into(),
+                    _ => return ("404 Not Found", "{}".into()),
+                };
+                if path == leave_during {
+                    *leaving.lock().unwrap() = None;
+                }
+                ("200 OK", answer)
+            });
+            let (ctx, events) = ctx(dir.path(), &base, &[]);
+            let item = store_pull(&ctx, 7);
+            let reader = ctx.in_view(&first);
+            open_in_slot(&reader, &item);
+            open_in_slot(&ctx.in_view(&second), &item);
+            ctx.views.lock().unwrap().extend([first, second]);
+
+            if kept {
+                let shown = Arc::new(item.pull_request().unwrap().clone());
+                refetch_opened_pull_request(&reader, &item.id, shown, None, 0).await;
+            } else {
+                refresh_open_item_by_reader(&reader, &item.id).await;
+            }
+            assert!(!reader.is_open(&item.id));
+            let events = events.try_iter().collect::<Vec<_>>();
+            assert!(events.iter().any(|e| matches!(
+                e, Event::PullRequestOverviewReady { number: 7, overview, .. } if overview.head_sha == "h7"
+            )), "left during {leave_during}");
+            if !kept {
+                assert!(events.iter().any(|e| matches!(
+                    e, Event::OpenItemRefreshed { item_id } if item_id == &item.id
+                )));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_pull_request_finishes_loading_on_open_and_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        // A kept item whose provider was removed from the configuration.
+        let mut pr = pull_request(7);
+        pr.repo = "gitlab.example/team/private".parse().unwrap();
+        assert!(ForgeReader::new(&ctx, &pr.repo, ItemKind::PullRequest, pr.number).is_none());
+        let item = store_pull_snapshot(&ctx, pr.clone());
+        open_in_slot(&ctx, &item);
+        let failed = |generation| {
+            events.try_iter().any(|e| matches!(
+                e, Event::PullRequestOverviewFailed { number: 7, head_sha, status_generation, .. }
+                    if head_sha == "h7" && status_generation == generation
+            ))
+        };
+        refetch_opened_pull_request(&ctx, &item.id, Arc::new(pr), None, 0).await;
+        assert!(failed(1));
+        refresh_open_item_by_reader(&ctx, &item.id).await;
+        assert!(failed(2));
     }
 
     /// The merge form's commit message is made from the description, so

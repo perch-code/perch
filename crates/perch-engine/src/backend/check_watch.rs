@@ -210,21 +210,30 @@ async fn read_again(ctx: &Ctx, item_id: &str, pr: &PullRequest) -> bool {
         return false;
     };
     let key = SubjectKey::new(repo, ItemKind::PullRequest, pr.number);
-    let status_generation = ctx.status_requests.begin(item_id);
+    // A watch can fail silently or find another head. Supersede a
+    // visible refresh only once we have an overview to put in its place.
+    let seen = ctx.status_requests.current(item_id);
     let version = forge.credential_version();
     let result = forge.fetch_change_overview(&key).await;
+    let view = ctx.view_for(item_id);
+    let ctx = &view;
     if version != forge.credential_version()
         || ctx.with_current_forges(&connections, || ()).is_none()
-        || !ctx.status_requests.is_current(item_id, status_generation)
-        || !ctx.is_open_anywhere(item_id)
+        || !ctx.shows_pull_request(item_id, pr)
     {
         return false;
     }
     match result {
         Ok(overview) if overview.head_sha == pr.head_sha => {
+            let Some(status_generation) = ctx.status_requests.advance(item_id, Some(seen)) else {
+                return false;
+            };
             publish_pull_request_overview(ctx, item_id, pr, status_generation, overview);
         }
         Ok(_) => {
+            if ctx.status_requests.current(item_id) != seen {
+                return false;
+            }
             let _ = ctx.events.send(Event::OpenItemChanged {
                 item_id: item_id.to_string(),
             });
@@ -517,7 +526,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_again_returns_false_when_closed_or_superseded() {
+    async fn a_failed_watch_read_leaves_the_open_status_request_current() {
         use crate::backend::tests::{ctx, nowhere, open_in_slot, store_pull};
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _rx) = ctx(dir.path(), &nowhere(), &[]);
@@ -527,9 +536,11 @@ mod tests {
         // Not open anywhere -> must return false so the watch validator is not advanced.
         assert!(!read_again(&ctx, &item.id, &pr).await);
 
-        // Open, then superseded -> still returns false (network call fails or is superseded).
+        // The watch logs a failure without sending an event. The open's
+        // read must still be able to settle the loading state.
         open_in_slot(&ctx, &item);
-        let _ = ctx.status_requests.begin(&item.id);
+        let generation = crate::backend::begin_pull_request_status(&ctx, &item.id, &pr);
         assert!(!read_again(&ctx, &item.id, &pr).await);
+        assert!(ctx.status_requests.is_current(&item.id, generation));
     }
 }

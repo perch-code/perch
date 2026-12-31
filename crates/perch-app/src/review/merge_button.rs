@@ -969,6 +969,50 @@ mod tests {
         still_open(&harness, state, "a status refresh");
     }
 
+    /// A remote engine can exit while the laptop sleeps. The same window
+    /// and pull request then get generation one from a new engine.
+    #[test]
+    fn the_merge_box_accepts_the_first_status_after_an_engine_restart() {
+        use crate::backend::Event;
+
+        let (mut harness, app, state) = window(pull_request(812), Some(overview()));
+        state.pull_request_status_generation.set(10);
+        click(&mut harness, "merge-button");
+        assert!(label(&harness, "Ready to merge"));
+
+        crate::windows::reopen_item(app, state, &Backend::detached(), "halo");
+        assert!(state.pull_request_overview.with_untracked(Option::is_none));
+        assert!(state.checks.with_untracked(Option::is_some));
+        app.apply_with_review(
+            Event::PullRequestUpdated {
+                item_id: "pr".into(),
+                item: state.item.get_untracked().unwrap(),
+                pull_request: Arc::new(pull_request(812)),
+                merge_attempt_id: None,
+            },
+            state,
+        );
+        settle(&mut harness);
+        assert!(label(&harness, "Checking merge requirements"));
+
+        let mut fresh = overview();
+        fresh.merge_state = MergeState::Blocked;
+        app.apply_with_review(
+            Event::PullRequestOverviewReady {
+                item_id: "pr".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
+                number: 812,
+                status_generation: 1,
+                overview: Arc::new(fresh),
+            },
+            state,
+        );
+        settle(&mut harness);
+        assert!(label(&harness, "Merging is blocked"));
+        assert!(!state.pull_request_overview_loading.get_untracked());
+        assert_eq!(state.pull_request_status_generation.get_untracked(), 1);
+    }
+
     /// A merge that fails after the box was shut opens it to say why, but
     /// leaves the keyboard where the reader has it.
     #[test]

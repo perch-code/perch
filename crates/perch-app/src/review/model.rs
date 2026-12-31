@@ -1512,8 +1512,8 @@ pub struct ReviewState {
     pub pull_request_overview: RwSignal<Option<Arc<PullRequestOverview>>>,
     pub pull_request_overview_loading: RwSignal<bool>,
     pub pull_request_overview_error: RwSignal<Option<String>>,
-    /// Latest live status cycle accepted for the open pull request. Merge UI
-    /// uses this to discard consent captured against an older rules snapshot.
+    /// Latest status cycle for this pull request on the connected engine.
+    /// Merge UI uses this to discard consent given under earlier rules.
     pub pull_request_status_generation: RwSignal<u64>,
     /// State of the deliberate, confirmed merge mutation.
     pub merge_pending: RwSignal<bool>,
@@ -2577,9 +2577,7 @@ impl ReviewState {
             self.resolving.set(HashMap::new());
             self.suggestion_commits.set(HashMap::new());
             self.checks.set(None);
-            self.pull_request_overview.set(None);
-            self.pull_request_overview_loading.set(false);
-            self.pull_request_overview_error.set(None);
+            self.clear_pull_request_overview(false);
             self.pull_request_status_generation.set(0);
             self.merge_pending.set(false);
             self.merge_error.set(None);
@@ -2697,6 +2695,14 @@ impl ReviewState {
             // repository.
             self.mentions.reset();
         });
+    }
+
+    /// Drop live merge permissions. Mark a refresh before clearing the
+    /// overview so the bar can keep the Merge button and its popover.
+    pub(crate) fn clear_pull_request_overview(&self, loading: bool) {
+        self.pull_request_overview_loading.set(loading);
+        self.pull_request_overview.set(None);
+        self.pull_request_overview_error.set(None);
     }
 
     /// Prepare to install an accepted live result. Agent history navigation

@@ -884,6 +884,13 @@ pub(crate) fn reopen_item(state: AppState, review: ReviewState, backend: &Backen
     };
     let navigation_id = backend.open_item(&item_id);
     if showing.as_deref() == Some(item_id.as_str()) {
+        // This path keeps the checkout and drafts. Status generations,
+        // though, belong to the engine, which may have restarted at one.
+        // Discard its old permissions while the open fetches fresh ones.
+        if review.pull_request.with_untracked(Option::is_some) {
+            review.pull_request_status_generation.set(0);
+            review.clear_pull_request_overview(true);
+        }
         state.expect_item_navigation(&item_id, navigation_id);
         return;
     }
